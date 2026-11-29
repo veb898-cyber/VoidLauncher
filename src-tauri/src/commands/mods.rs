@@ -2620,14 +2620,18 @@ where
 
     if let Err(error) = write_sidecar() {
         let _ = std::fs::remove_file(dest);
-        crate::instances::restore_stashed_files(stashed);
+        let content_restore = crate::instances::restore_stashed_files_checked(stashed);
         let metadata_restore = content::restore_sidecars(content_dir, &snapshots);
+        let content_note = content_restore
+            .err()
+            .map(|restore| format!("content restore failed: {restore}"))
+            .unwrap_or_else(|| "previous content was restored".to_string());
         let metadata_note = metadata_restore
             .err()
             .map(|restore| format!("; metadata restore failed: {restore}"))
             .unwrap_or_default();
         return Err(format!(
-            "Installed file could not be recorded; previous content was restored{metadata_note}: {error}"
+            "Installed file could not be recorded; {content_note}{metadata_note}: {error}"
         ));
     }
 
@@ -2675,6 +2679,45 @@ struct StagedInstallFile(PathBuf);
 impl Drop for StagedInstallFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        // The verified downloader intentionally retains resumable partials
+        // when its future is cancelled. Batch installs use one-off UUID
+        // staging destinations, so those sidecars cannot be resumed and
+        // must be removed with the owning staging file.
+        let _ = std::fs::remove_file(append_path_suffix(&self.0, ".part"));
+        let _ = std::fs::remove_file(append_path_suffix(&self.0, ".part.meta"));
+    }
+}
+
+fn append_path_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod staged_install_cleanup_tests {
+    use super::{append_path_suffix, StagedInstallFile};
+
+    #[test]
+    fn dropping_batch_staging_removes_download_partials() {
+        let dir = std::env::temp_dir().join(format!(
+            "voidlauncher-staged-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join(".voidlauncher-install-test.part");
+        let partial = append_path_suffix(&staging, ".part");
+        let metadata = append_path_suffix(&staging, ".part.meta");
+        std::fs::write(&staging, b"staging").unwrap();
+        std::fs::write(&partial, b"partial").unwrap();
+        std::fs::write(&metadata, b"resume metadata").unwrap();
+
+        drop(StagedInstallFile(staging.clone()));
+
+        assert!(!staging.exists());
+        assert!(!partial.exists());
+        assert!(!metadata.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -3069,22 +3112,6 @@ async fn download_to_folder_inner(
         let _ = std::fs::remove_file(&staging);
         return Err(e);
     }
-    // The network wait happened while the installed set was untouched. Check
-    // again immediately before parking any installed files or publishing the
-    // verified candidate.
-    if let Some(expected) = expected_mod_snapshot.as_deref() {
-        let instance =
-            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
-        let actual =
-            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
-        if actual != expected {
-            let _ = std::fs::remove_file(&staging);
-            return Err(
-                "Installed mods changed after compatibility review; review the install again"
-                    .to_string(),
-            );
-        }
-    }
     // A verified file is only a successful install once its metadata is
     // recorded. If the sidecar cannot be written, commit_verified_install
     // removes this file and restores the parked old file(s) and sidecar bytes.
@@ -3108,6 +3135,21 @@ async fn download_to_folder_inner(
             return Err(error);
         }
     };
+    // The network wait and candidate re-hash happened while the installed set
+    // was untouched. Check again immediately before parking any installed
+    // files or publishing the verified candidate.
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
+    }
     // Park both the tracked old file and any untracked file already occupying
     // the new name only after the candidate is downloaded and verified.
     let mut stashed: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -3116,8 +3158,11 @@ async fn download_to_folder_inner(
             Ok(files) => stashed.extend(files),
             Err(error) => {
                 let _ = std::fs::remove_file(&staging);
-                crate::instances::restore_stashed_files(&stashed);
-                return Err(error);
+                let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+                    .err()
+                    .map(|restore| format!("; restoring previously parked files failed: {restore}"))
+                    .unwrap_or_default();
+                return Err(format!("{error}{restore_note}"));
             }
         }
     }
@@ -3126,15 +3171,23 @@ async fn download_to_folder_inner(
             Ok(more) => stashed.extend(more),
             Err(error) => {
                 let _ = std::fs::remove_file(&staging);
-                crate::instances::restore_stashed_files(&stashed);
-                return Err(error);
+                let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+                    .err()
+                    .map(|restore| format!("; restoring previously parked files failed: {restore}"))
+                    .unwrap_or_default();
+                return Err(format!("{error}{restore_note}"));
             }
         }
     }
     if let Err(error) = std::fs::rename(&staging, &dest) {
         let _ = std::fs::remove_file(&staging);
-        crate::instances::restore_stashed_files(&stashed);
-        return Err(format!("Failed to publish verified content: {error}"));
+        let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+            .err()
+            .map(|restore| format!("; restoring parked content failed: {restore}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "Failed to publish verified content: {error}{restore_note}"
+        ));
     }
     let replaced_file = old_filename.clone();
     commit_verified_install(
@@ -7899,6 +7952,40 @@ displayName="Autochef's Delight"
             "old sidecar bytes must be restored"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_failure_reports_when_content_restore_is_blocked() {
+        let dir = test_dir("verified-sidecar-rollback-blocked");
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let target = mods.join("demo.jar");
+        std::fs::write(&target, b"old-content").unwrap();
+        let stashed = crate::instances::stash_old_content_files(&mods, "demo.jar").unwrap();
+        std::fs::create_dir(&target).unwrap();
+
+        let error = commit_verified_install(
+            &mods,
+            &target,
+            "demo.jar",
+            Some("demo.jar"),
+            &stashed,
+            || Err(std::io::Error::other("injected sidecar failure")),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("content restore failed"), "got: {error}");
+        assert!(
+            !error.contains("previous content was restored"),
+            "a failed restore must not be reported as successful"
+        );
+        assert_eq!(
+            std::fs::read(mods.join(format!("demo.jar{}", crate::instances::STASH_SUFFIX)))
+                .unwrap(),
+            b"old-content",
+            "the original bytes remain recoverable in the stash"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

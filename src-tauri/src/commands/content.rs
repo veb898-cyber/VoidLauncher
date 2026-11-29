@@ -115,9 +115,16 @@ pub(crate) fn advance_install_batch_snapshot(
     let mut expected = previous.clone();
     if let Some((file_name, sha256, replaced_file)) = installed_mod {
         if let Some(replaced_file) = replaced_file {
-            expected.remove(replaced_file);
+            remove_mod_enabled_disabled_pair(&mut expected, replaced_file);
         }
+        let destination_existed = previous.contains_key(file_name);
         expected.remove(file_name);
+        // The transaction parks the destination's disabled twin only when
+        // the destination itself exists (that is the condition used before
+        // calling stash_old_content_files). Preserve an orphan twin otherwise.
+        if destination_existed {
+            remove_mod_enabled_disabled_twin(&mut expected, file_name);
+        }
         expected.insert(file_name.to_string(), sha256.to_string());
     }
     if &expected != actual {
@@ -128,11 +135,53 @@ pub(crate) fn advance_install_batch_snapshot(
     Ok(expected)
 }
 
+fn remove_mod_enabled_disabled_pair(
+    entries: &mut std::collections::BTreeMap<String, String>,
+    name: &str,
+) {
+    entries.remove(name);
+    remove_mod_enabled_disabled_twin(entries, name);
+}
+
+fn remove_mod_enabled_disabled_twin(
+    entries: &mut std::collections::BTreeMap<String, String>,
+    name: &str,
+) {
+    let twin = if let Some(enabled) = name.strip_suffix(".disabled") {
+        enabled.to_string()
+    } else if name.ends_with(".jar") {
+        format!("{name}.disabled")
+    } else {
+        return;
+    };
+    entries.remove(&twin);
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallCompatibilityReport {
     pub report: CompatibilityReport,
     pub snapshot_fingerprint: String,
+    pub candidate_metadata_warnings: Vec<CandidateMetadataWarning>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CandidateMetadataIssue {
+    InvalidPlanMetadata,
+    ProviderLookupFailed,
+    CandidateUnavailable,
+    InvalidChecksum,
+    DownloadOrChecksumFailed,
+    CacheUnavailable,
+    CachePublishFailed,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateMetadataWarning {
+    pub candidate_name: String,
+    pub issue: CandidateMetadataIssue,
 }
 
 /// Analyze the complete resolver-produced install plan before touching the
@@ -157,7 +206,7 @@ pub async fn cmd_analyze_install_compatibility(
         let usable_path = if cache_available {
             materialize_candidate_metadata(&candidate, &cache_dir, &curseforge_api_key).await
         } else {
-            None
+            Err(CandidateMetadataIssue::CacheUnavailable)
         };
         materialized.push((candidate, usable_path));
     }
@@ -172,18 +221,33 @@ async fn materialize_candidate_metadata(
     candidate: &content::PlanItem,
     cache_dir: &std::path::Path,
     curseforge_api_key: &str,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, CandidateMetadataIssue> {
     if candidate.provider == "curseforge" {
-        let project_id = candidate.project_id.parse::<u64>().ok()?;
-        let file_id = candidate.file.file_id.as_deref()?.parse::<u64>().ok()?;
-        crate::content_install::ensure_api_key(curseforge_api_key).ok()?;
+        let project_id = candidate
+            .project_id
+            .parse::<u64>()
+            .map_err(|_| CandidateMetadataIssue::InvalidPlanMetadata)?;
+        let file_id = candidate
+            .file
+            .file_id
+            .as_deref()
+            .ok_or(CandidateMetadataIssue::InvalidPlanMetadata)?
+            .parse::<u64>()
+            .map_err(|_| CandidateMetadataIssue::InvalidPlanMetadata)?;
+        crate::content_install::ensure_api_key(curseforge_api_key)
+            .map_err(|_| CandidateMetadataIssue::ProviderLookupFailed)?;
         let response = crate::curseforge::get_files_by_ids(&[file_id], curseforge_api_key)
             .await
-            .ok()?;
-        let file = response.into_iter().find(|file| {
-            file.id == file_id && file.mod_id == project_id && file.is_available != Some(false)
-        })?;
-        let sha1 = file.sha1_hash()?;
+            .map_err(|_| CandidateMetadataIssue::ProviderLookupFailed)?;
+        let file = response
+            .into_iter()
+            .find(|file| {
+                file.id == file_id && file.mod_id == project_id && file.is_available != Some(false)
+            })
+            .ok_or(CandidateMetadataIssue::CandidateUnavailable)?;
+        let sha1 = file
+            .sha1_hash()
+            .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
         if !candidate
             .file
             .sha1
@@ -191,15 +255,20 @@ async fn materialize_candidate_metadata(
             .is_some_and(|expected| expected.eq_ignore_ascii_case(sha1))
             || !crate::download::is_valid_asset_hash(sha1)
         {
-            return None;
+            return Err(CandidateMetadataIssue::InvalidChecksum);
         }
-        let path = candidate_cache_path(cache_dir, sha1).ok()?;
+        let path = candidate_cache_path(cache_dir, sha1)
+            .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
         if cached_candidate_is_valid(cache_dir, &path, sha1) {
-            return Some(path);
+            return Ok(path);
         }
-        let staging = CandidateCacheStage::create(cache_dir).ok()?;
+        let staging = CandidateCacheStage::create(cache_dir)
+            .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
         let staged_jar = staging.path.join("candidate.jar");
-        let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
+        let hash = crate::integrity::HashSpec::from_sha1(sha1)
+            .ok()
+            .flatten()
+            .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
         crate::curseforge::download_cf_native(
             project_id,
             file_id,
@@ -210,24 +279,35 @@ async fn materialize_candidate_metadata(
             curseforge_api_key,
         )
         .await
-        .ok()?;
-        return publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1);
+        .map_err(|_| CandidateMetadataIssue::DownloadOrChecksumFailed)?;
+        return publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1)
+            .ok_or(CandidateMetadataIssue::CachePublishFailed);
     }
-    let sha1 = candidate.file.sha1.as_deref()?;
+    let sha1 = candidate
+        .file
+        .sha1
+        .as_deref()
+        .ok_or(CandidateMetadataIssue::InvalidPlanMetadata)?;
     if !crate::download::is_valid_asset_hash(sha1) || candidate.file.url.is_empty() {
-        return None;
+        return Err(CandidateMetadataIssue::InvalidPlanMetadata);
     }
-    let path = candidate_cache_path(cache_dir, sha1).ok()?;
+    let path = candidate_cache_path(cache_dir, sha1)
+        .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
     if cached_candidate_is_valid(cache_dir, &path, sha1) {
-        return Some(path);
+        return Ok(path);
     }
-    let staging = CandidateCacheStage::create(cache_dir).ok()?;
+    let staging = CandidateCacheStage::create(cache_dir)
+        .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
     let staged_jar = staging.path.join("candidate.jar");
-    let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
+    let hash = crate::integrity::HashSpec::from_sha1(sha1)
+        .ok()
+        .flatten()
+        .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
     crate::download::download_file_verified(&candidate.file.url, &staged_jar, &hash)
         .await
-        .ok()?;
+        .map_err(|_| CandidateMetadataIssue::DownloadOrChecksumFailed)?;
     publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1)
+        .ok_or(CandidateMetadataIssue::CachePublishFailed)
 }
 
 fn ensure_candidate_cache_dir(data_dir: &Path, cache_dir: &Path) -> std::io::Result<()> {
@@ -326,7 +406,7 @@ fn publish_candidate_cache_file(
 fn analyze_install_candidates(
     config: &AppConfig,
     instance_name: &str,
-    candidates: Vec<(content::PlanItem, Option<PathBuf>)>,
+    candidates: Vec<(content::PlanItem, Result<PathBuf, CandidateMetadataIssue>)>,
 ) -> Result<InstallCompatibilityReport, String> {
     let instances_dir = config.instances_dir();
     let instance =
@@ -341,7 +421,8 @@ fn analyze_install_candidates(
         crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
             .unwrap_or_default();
     let mut parsed = Vec::with_capacity(candidates.len());
-    for (candidate, cached_path) in candidates {
+    let mut candidate_metadata_warnings = Vec::new();
+    for (candidate, cached_result) in candidates {
         let provider = match candidate.provider.as_str() {
             "modrinth" | "curseforge" => candidate.provider.as_str(),
             _ => "modrinth",
@@ -359,7 +440,7 @@ fn analyze_install_candidates(
             enabled: true,
             installed_at: None,
         };
-        let metadata = cached_path.as_ref().map(|path| {
+        let metadata = cached_result.as_ref().ok().map(|path| {
             crate::commands::mods::parse_candidate_mod_metadata(
                 path,
                 &format!("planned:{}:{}", provider, candidate.project_id),
@@ -368,6 +449,12 @@ fn analyze_install_candidates(
                 &instance,
             )
         });
+        if let Err(issue) = cached_result {
+            candidate_metadata_warnings.push(CandidateMetadataWarning {
+                candidate_name: candidate.name.clone(),
+                issue,
+            });
+        }
         parsed.push((
             file,
             metadata.unwrap_or_else(|| crate::commands::mods::ModMetadata {
@@ -401,6 +488,7 @@ fn analyze_install_candidates(
     Ok(InstallCompatibilityReport {
         report,
         snapshot_fingerprint: before,
+        candidate_metadata_warnings,
     })
 }
 
@@ -1423,6 +1511,72 @@ mod tests {
             ("external.jar".into(), "external-hash".into()),
         ]);
         assert!(advance_install_batch_snapshot(&expected, &external_change, None,).is_err());
+    }
+
+    #[test]
+    fn install_batch_delta_accepts_replacement_of_enabled_and_disabled_twin() {
+        let previous = std::collections::BTreeMap::from([
+            ("old.jar".into(), "old-hash".into()),
+            ("old.jar.disabled".into(), "disabled-hash".into()),
+        ]);
+        let actual = std::collections::BTreeMap::from([("new.jar".into(), "new-hash".into())]);
+
+        assert_eq!(
+            advance_install_batch_snapshot(
+                &previous,
+                &actual,
+                Some(("new.jar", "new-hash", Some("old.jar"))),
+            )
+            .expect("the transaction parks both old enabled states"),
+            actual
+        );
+    }
+
+    #[test]
+    fn unavailable_candidate_metadata_is_reported_as_unknown_with_a_safe_reason() {
+        let (_temp, config, name) = compatibility_fixture();
+        let candidate = content::PlanItem {
+            project_id: "project-1".into(),
+            version_id: "version-1".into(),
+            name: "Example Mod".into(),
+            version_label: "1.0".into(),
+            icon_url: None,
+            file: content::PlanFile {
+                url: "https://example.invalid/mod.jar".into(),
+                filename: "example.jar".into(),
+                sha1: Some("a".repeat(40)),
+                file_id: None,
+            },
+            depth: 0,
+            required_by: vec![],
+            is_root: true,
+            provider: "modrinth".into(),
+        };
+
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![(
+                candidate,
+                Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
+            )],
+        )
+        .unwrap();
+
+        assert!(!result.report.complete);
+        assert!(result.report.findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.code == "metadata_incomplete"
+        }));
+        assert_eq!(result.candidate_metadata_warnings.len(), 1);
+        assert_eq!(
+            result.candidate_metadata_warnings[0].candidate_name,
+            "Example Mod"
+        );
+        assert!(matches!(
+            result.candidate_metadata_warnings[0].issue,
+            CandidateMetadataIssue::DownloadOrChecksumFailed
+        ));
     }
 
     #[test]

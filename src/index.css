@@ -3220,6 +3220,13 @@ html:not([data-theme='lg']) .settings-page--active {
   border-top: 1px solid var(--surface-border);
 }
 .content-compatibility-review__finding p { margin: 4px 0; }
+.content-compatibility-review__metadata-warnings {
+  margin: var(--space-sm) 0 0;
+  padding-left: 20px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-compatibility-review__metadata-warnings li + li { margin-top: 4px; }
 
 .content-conflict-report__head {
   display: flex;

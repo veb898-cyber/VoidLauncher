@@ -162,7 +162,22 @@ interface InstallCompatibilityFinding {
   affectedModIds: string[];
 }
 interface InstallCompatibility {
-  report: { complete: boolean; filesAnalyzed: number; findings: InstallCompatibilityFinding[] };
+  report: {
+    complete: boolean;
+    filesAnalyzed: number;
+    findings: InstallCompatibilityFinding[];
+    candidateMetadataWarnings: {
+      candidateName: string;
+      issue:
+        | 'invalidPlanMetadata'
+        | 'providerLookupFailed'
+        | 'candidateUnavailable'
+        | 'invalidChecksum'
+        | 'downloadOrChecksumFailed'
+        | 'cacheUnavailable'
+        | 'cachePublishFailed';
+    }[];
+  };
   snapshotFingerprint: string;
 }
 
@@ -1650,6 +1665,16 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                       <details><summary>{t('content.install_compat_why')}</summary><p>{finding.basis}</p></details>
                     </article>)}
                   {!installCompatibility.report.complete && <p role="status">{t('content.install_compat_incomplete')}</p>}
+                  {installCompatibility.report.candidateMetadataWarnings.length > 0 && (
+                    <ul className="content-compatibility-review__metadata-warnings">
+                      {installCompatibility.report.candidateMetadataWarnings.map((warning, index) => (
+                        <li key={`${warning.candidateName}-${index}`}>
+                          <strong>{warning.candidateName}:</strong>{' '}
+                          {t(`content.install_compat_metadata_${warning.issue}`)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </details>
                 {confirmedCount > 0 && <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginTop: 'var(--space-sm)' }}>
                   <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => setAllowConfirmedConflicts(event.target.checked)} />
