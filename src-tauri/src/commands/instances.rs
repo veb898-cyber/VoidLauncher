@@ -1521,15 +1521,30 @@ mod instance_name_tests {
         let temp = temp_dir("world_guard_race");
         let state = test_app_state(&temp);
         let barrier = std::sync::Barrier::new(2);
+        let reservations_acquired = std::sync::Barrier::new(2);
 
         let (launch_won, world_won) = std::thread::scope(|scope| {
             let launch = scope.spawn(|| {
                 barrier.wait();
-                state.launches.begin_launch("Worlds").is_ok()
+                let reservation = state.launches.begin_launch("Worlds");
+                let won = reservation.is_ok();
+                // Keep a successful reservation until the other operation has
+                // attempted its acquisition. Otherwise the world guard is
+                // dropped at the end of `.is_ok()` and the test can observe
+                // both operations succeeding sequentially.
+                reservations_acquired.wait();
+                if let Ok(token) = reservation {
+                    state.launches.release("Worlds", token);
+                }
+                won
             });
             let world = scope.spawn(|| {
                 barrier.wait();
-                super::acquire_world_mutation_guard(&state, "Worlds").is_ok()
+                let reservation = super::acquire_world_mutation_guard(&state, "Worlds");
+                let won = reservation.is_ok();
+                reservations_acquired.wait();
+                drop(reservation);
+                won
             });
             (
                 launch.join().expect("launch thread"),
@@ -1540,6 +1555,10 @@ mod instance_name_tests {
         assert_ne!(
             launch_won, world_won,
             "exactly one of the launch and the world operation must reserve the instance"
+        );
+        assert!(
+            !state.launches.is_busy("Worlds"),
+            "the winning operation must release its reservation after the test"
         );
         let _ = std::fs::remove_dir_all(&temp);
     }
