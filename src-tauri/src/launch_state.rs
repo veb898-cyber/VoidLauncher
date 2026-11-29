@@ -602,6 +602,7 @@ mod tests {
                 let _guard = guard;
                 started_tx.send(()).ok();
                 release_rx.blocking_recv().ok();
+                drop(_guard);
                 done_tx.send(()).ok();
             })
             .await
