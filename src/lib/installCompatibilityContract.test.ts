@@ -17,13 +17,14 @@ const validResponse = {
   },
   snapshotFingerprint: 'snapshot-hash',
   candidateMetadataWarnings: [{ candidateName: 'Example Mod', issue: 'downloadOrChecksumFailed' }],
+  preInstallFindings: [],
 };
 
 describe('parseInstallCompatibility', () => {
   it('accepts the backend response shape and preserves unknown findings and warnings', () => {
     const parsed = parseInstallCompatibility(validResponse);
 
-    expect(parsed.candidateMetadataWarnings).toEqual(validResponse.candidateMetadataWarnings);
+    expect(parsed.candidateMetadataWarnings).toMatchObject(validResponse.candidateMetadataWarnings);
     expect(parsed.report.findings[0]).toMatchObject({ status: 'unknown', code: 'metadata_incomplete' });
   });
 

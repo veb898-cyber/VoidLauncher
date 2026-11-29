@@ -1620,6 +1620,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             </p>}
             {installCompatibility && <InstallCompatibilityResults
               report={installCompatibility.report}
+              preInstallFindings={installCompatibility.preInstallFindings}
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}
               onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}

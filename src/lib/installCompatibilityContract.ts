@@ -21,7 +21,23 @@ export interface InstallCompatibilityFinding {
 
 export interface CandidateMetadataWarning {
   candidateName: string;
+  candidateVersion?: string | null;
   issue: CandidateMetadataIssue;
+}
+
+export type PreInstallFindingKind = 'duplicate' | 'dependency' | 'incompatibility' | 'loader' | 'metadata' | 'other';
+export interface PreInstallMod {
+  name: string;
+  role: 'candidate' | 'installed';
+  versions: string[];
+}
+export interface PreInstallFinding {
+  status: InstallCompatibilityStatus;
+  kind: PreInstallFindingKind;
+  source: PreInstallMod | null;
+  related: PreInstallMod[];
+  participants: PreInstallMod[];
+  requirement: string | null;
 }
 
 export interface InstallCompatibility {
@@ -32,6 +48,7 @@ export interface InstallCompatibility {
   };
   snapshotFingerprint: string;
   candidateMetadataWarnings: CandidateMetadataWarning[];
+  preInstallFindings: PreInstallFinding[];
 }
 
 const metadataIssues = new Set<CandidateMetadataIssue>([
@@ -43,6 +60,7 @@ const metadataIssues = new Set<CandidateMetadataIssue>([
   'cacheUnavailable',
   'cachePublishFailed',
 ]);
+const preInstallKinds = new Set<PreInstallFindingKind>(['duplicate', 'dependency', 'incompatibility', 'loader', 'metadata', 'other']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -107,7 +125,37 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
     }
     return {
       candidateName: requireString(warning.candidateName, `${path}.candidateName`),
+      candidateVersion: warning.candidateVersion == null ? null : requireString(warning.candidateVersion, `${path}.candidateVersion`),
       issue: warning.issue as CandidateMetadataIssue,
+    };
+  });
+
+  if (!Array.isArray(value.preInstallFindings)) {
+    throw new Error('Invalid compatibility response: preInstallFindings must be an array.');
+  }
+  const parseMod = (item: unknown, path: string): PreInstallMod => {
+    if (!isRecord(item)) throw new Error(`Invalid compatibility response: ${path} must be an object.`);
+    if (item.role !== 'candidate' && item.role !== 'installed') throw new Error(`Invalid compatibility response: ${path}.role is unsupported.`);
+    return {
+      name: requireString(item.name, `${path}.name`),
+      role: item.role,
+      versions: requireStringArray(item.versions, `${path}.versions`),
+    };
+  };
+  const preInstallFindings = value.preInstallFindings.map((item, index): PreInstallFinding => {
+    const path = `preInstallFindings[${index}]`;
+    if (!isRecord(item)) throw new Error(`Invalid compatibility response: ${path} must be an object.`);
+    if (item.status !== 'confirmed' && item.status !== 'potential' && item.status !== 'unknown') throw new Error(`Invalid compatibility response: ${path}.status is unsupported.`);
+    if (typeof item.kind !== 'string' || !preInstallKinds.has(item.kind as PreInstallFindingKind)) throw new Error(`Invalid compatibility response: ${path}.kind is unsupported.`);
+    if (item.source !== null && item.source !== undefined && !isRecord(item.source)) throw new Error(`Invalid compatibility response: ${path}.source is invalid.`);
+    if (!Array.isArray(item.related) || !Array.isArray(item.participants)) throw new Error(`Invalid compatibility response: ${path} participant lists are invalid.`);
+    return {
+      status: item.status,
+      kind: item.kind as PreInstallFindingKind,
+      source: item.source == null ? null : parseMod(item.source, `${path}.source`),
+      related: item.related.map((mod, modIndex) => parseMod(mod, `${path}.related[${modIndex}]`)),
+      participants: item.participants.map((mod, modIndex) => parseMod(mod, `${path}.participants[${modIndex}]`)),
+      requirement: item.requirement == null ? null : requireString(item.requirement, `${path}.requirement`),
     };
   });
 
@@ -119,6 +167,7 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
     },
     snapshotFingerprint: value.snapshotFingerprint,
     candidateMetadataWarnings,
+    preInstallFindings,
   };
 }
 

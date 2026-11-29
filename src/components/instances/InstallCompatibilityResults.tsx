@@ -4,10 +4,13 @@ import type {
   CandidateMetadataWarning,
   InstallCompatibility,
   InstallCompatibilityFinding,
+  PreInstallFinding,
+  PreInstallMod,
 } from '../../lib/installCompatibilityContract';
 
 interface Props {
   report: InstallCompatibility['report'];
+  preInstallFindings: PreInstallFinding[];
   candidateMetadataWarnings: CandidateMetadataWarning[];
   allowConfirmedConflicts: boolean;
   onAllowConfirmedConflictsChange: (allow: boolean) => void;
@@ -15,74 +18,47 @@ interface Props {
 
 type ReviewStatus = 'confirmed' | 'potential' | 'incomplete' | 'clear';
 
-interface FindingGroup {
-  status: InstallCompatibilityFinding['status'];
-  explanation: string;
-  relatedFiles: Map<string, string[]>;
-}
-
-function explainFinding(finding: InstallCompatibilityFinding, t: ReturnType<typeof useT>): string {
-  if (finding.code === 'loader_mismatch') return t('content.install_compat_reason_loader_mismatch');
-  if (finding.code === 'incompatibility_unverified') return t('content.install_compat_reason_unverified_range');
-
-  let explanation = finding.explanation;
-  for (const modId of finding.affectedModIds) {
-    if (modId) explanation = explanation.split(modId).join(t('content.install_compat_mod_reference'));
-  }
-  return explanation.replace(/`[^`]*`/g, t('content.install_compat_mod_reference'));
-}
-
-function groupFindings(findings: InstallCompatibilityFinding[], t: ReturnType<typeof useT>): FindingGroup[] {
-  const groups = new Map<string, FindingGroup>();
-  for (const finding of findings) {
-    const explanation = explainFinding(finding, t);
-    const key = `${finding.status}\u0000${explanation}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = { status: finding.status, explanation, relatedFiles: new Map() };
-      groups.set(key, group);
-    }
-
-    const relatedFiles = [...new Set(finding.affectedFiles.filter(Boolean))].sort();
-    const filesKey = relatedFiles.join('\u0000');
-    if (!group.relatedFiles.has(filesKey)) group.relatedFiles.set(filesKey, relatedFiles);
-  }
-  return [...groups.values()];
-}
-
-function getReviewStatus(
-  report: InstallCompatibility['report'],
-  candidateMetadataWarnings: CandidateMetadataWarning[],
-): ReviewStatus {
+function getReviewStatus(report: InstallCompatibility['report'], warnings: CandidateMetadataWarning[]): ReviewStatus {
   if (report.findings.some((finding) => finding.status === 'confirmed')) return 'confirmed';
   if (report.findings.some((finding) => finding.status === 'potential')) return 'potential';
-  if (
-    !report.complete
-    || candidateMetadataWarnings.length > 0
-    || report.findings.some((finding) => finding.status === 'unknown')
-  ) return 'incomplete';
+  if (!report.complete || warnings.length > 0 || report.findings.some((finding) => finding.status === 'unknown')) return 'incomplete';
   return 'clear';
+}
+
+function groupFindings(findings: PreInstallFinding[]): PreInstallFinding[] {
+  const unique = new Map<string, PreInstallFinding>();
+  for (const finding of findings) {
+    const key = JSON.stringify(finding);
+    if (!unique.has(key)) unique.set(key, finding);
+  }
+  return [...unique.values()];
+}
+
+function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
+  const name = mod.name || t('content.install_compat_unknown_mod');
+  const versions = [...new Set(mod.versions.filter(Boolean))];
+  const version = versions.length ? ` (${versions.join(', ')})` : '';
+  const role = t(`content.install_compat_role_${mod.role}`);
+  return `${name}${version} — ${role}`;
 }
 
 export function InstallCompatibilityResults({
   report,
+  preInstallFindings,
   candidateMetadataWarnings,
   allowConfirmedConflicts,
   onAllowConfirmedConflictsChange,
 }: Props) {
   const t = useT();
   const status = getReviewStatus(report, candidateMetadataWarnings);
-  const findings = groupFindings(report.findings, t);
   const statusText = t(`content.install_compat_status_${status}`);
   const statusDescription = t(`content.install_compat_description_${status}`);
-  const StatusIcon = status === 'confirmed'
-    ? AlertTriangle
-    : status === 'clear' ? CheckCircle2 : HelpCircle;
-
+  const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
+  const visibleFindings = groupFindings(preInstallFindings);
   const statusGroups: InstallCompatibilityFinding['status'][] = ['confirmed', 'potential', 'unknown'];
   const groups = statusGroups.flatMap((findingStatus) => {
-    const matches = findings.filter((group) => group.status === findingStatus);
-    return matches.length > 0 ? [{ status: findingStatus, findings: matches }] : [];
+    const matches = visibleFindings.filter((finding) => finding.status === findingStatus);
+    return matches.length ? [{ status: findingStatus, findings: matches }] : [];
   });
   const hasDetails = groups.length > 0 || candidateMetadataWarnings.length > 0;
 
@@ -100,40 +76,35 @@ export function InstallCompatibilityResults({
       <div className="content-compatibility-review__detail-list">
         {groups.map((group) => <section key={group.status} className="content-compatibility-review__group">
           <h4>{t(`content.install_compat_group_${group.status}`)}</h4>
-          {group.findings.map((finding, index) => <article
-            key={`${group.status}-${index}`}
-            className="content-compatibility-review__finding"
-          >
-            <p>{finding.explanation || t('content.install_compat_general_finding')}</p>
-            {[...finding.relatedFiles.values()].filter((files) => files.length > 0).map((files) => (
-              <p className="content-compatibility-review__related-mods" key={files.join('\u0000')}>
-                <span>{t('content.install_compat_affected_mods')}</span>{' '}
-                {files.length === 2 ? files.join(' ↔ ') : files.join(' · ')}
-              </p>
-            ))}
+          {group.findings.map((finding, index) => <article key={`${group.status}-${index}`} className="content-compatibility-review__finding">
+            <p>{t(`content.install_compat_kind_${finding.kind}`)}</p>
+            {finding.source && <p className="content-compatibility-review__related-mods">{modLabel(finding.source, t)}</p>}
+            {finding.related.length > 0 && <p className="content-compatibility-review__related-mods">
+              <span>{t('content.install_compat_related_to')}</span>{' '}{finding.related.map((mod) => modLabel(mod, t)).join(' · ')}
+            </p>}
+            {finding.participants.length > 1 && <p className="content-compatibility-review__related-mods">
+              <span>{t('content.install_compat_group_participants')}</span>{' '}{finding.participants.map((mod) => modLabel(mod, t)).join(' · ')}
+            </p>}
+            {finding.requirement && <p className="content-compatibility-review__related-mods">
+              <span>{t('content.install_compat_requirement')}</span>{' '}{finding.requirement}
+            </p>}
           </article>)}
         </section>)}
 
         {candidateMetadataWarnings.length > 0 && <section className="content-compatibility-review__group">
           <h4>{t('content.install_compat_unverified_candidates')}</h4>
           <ul className="content-compatibility-review__metadata-warnings">
-            {candidateMetadataWarnings.map((warning, index) => (
-              <li key={`${warning.candidateName}-${index}`}>
-                <strong>{warning.candidateName}:</strong>{' '}
-                {t(`content.install_compat_metadata_${warning.issue}`)}
-              </li>
-            ))}
+            {candidateMetadataWarnings.map((warning, index) => <li key={`${warning.candidateName}-${index}`}>
+              <strong>{warning.candidateName}{warning.candidateVersion ? ` (${warning.candidateVersion})` : ''}:</strong>{' '}
+              {t(`content.install_compat_metadata_${warning.issue}`)}
+            </li>)}
           </ul>
         </section>}
       </div>
     </details>}
 
     {status === 'confirmed' && <label className="content-compatibility-review__override">
-      <input
-        type="checkbox"
-        checked={allowConfirmedConflicts}
-        onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)}
-      />
+      <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
       <span>{t('content.install_compat_override')}</span>
     </label>}
   </section>;

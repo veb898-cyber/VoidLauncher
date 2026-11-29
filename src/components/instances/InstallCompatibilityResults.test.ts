@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { useLanguageStore } from '../../stores/languageStore';
 import { en } from '../../lib/i18n/en';
 import { ru } from '../../lib/i18n/ru';
-import type { InstallCompatibility, InstallCompatibilityFinding } from '../../lib/installCompatibilityContract';
+import type { InstallCompatibility, InstallCompatibilityFinding, PreInstallFinding } from '../../lib/installCompatibilityContract';
 import { InstallCompatibilityResults } from './InstallCompatibilityResults';
 
 function finding(
@@ -27,17 +27,27 @@ function renderResult(
   findings: InstallCompatibilityFinding[],
   complete = true,
   includeMetadataWarning = false,
+  preInstallFindings?: PreInstallFinding[],
 ): string {
   useLanguageStore.setState({ language: 'en' });
   const value: InstallCompatibility = {
     report: { complete, filesAnalyzed: 3, findings },
     snapshotFingerprint: 'sensitive-snapshot-hash',
     candidateMetadataWarnings: includeMetadataWarning
-      ? [{ candidateName: 'Example Mod', issue: 'downloadOrChecksumFailed' }]
+      ? [{ candidateName: 'Example Mod', candidateVersion: '1.0', issue: 'downloadOrChecksumFailed' }]
       : [],
+    preInstallFindings: preInstallFindings ?? findings.map((item) => ({
+      status: item.status,
+      kind: item.code === 'loader_mismatch' ? 'loader' : 'dependency',
+      source: { name: 'Example Mod', role: 'candidate', versions: ['1.2'] },
+      related: [{ name: 'Installed Library', role: 'installed', versions: ['2.0'] }],
+      participants: [],
+      requirement: '>= 2.0',
+    })),
   };
   return renderToStaticMarkup(createElement(InstallCompatibilityResults, {
     report: value.report,
+    preInstallFindings: value.preInstallFindings,
     candidateMetadataWarnings: value.candidateMetadataWarnings,
     allowConfirmedConflicts: false,
     onAllowConfirmedConflictsChange: () => {},
@@ -66,6 +76,10 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_reason_loader_mismatch',
       'content.install_compat_reason_unverified_range',
       'content.install_compat_override',
+      'content.install_compat_kind_dependency',
+      'content.install_compat_kind_loader',
+      'content.install_compat_role_candidate',
+      'content.install_compat_role_installed',
     ] as const;
 
     for (const key of keys) {
@@ -92,14 +106,14 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('replaces raw loader declarations with a short user-facing explanation', () => {
+  it('shows structured loader findings without raw declaration details', () => {
     const html = renderResult([finding('potential', {
       code: 'loader_mismatch',
       explanation: 'This file declares ["Fabric"], while the instance uses Forge.',
       affectedModIds: [],
     })]);
 
-    expect(html).toContain('This mod may not support the loader used by this instance.');
+    expect(html).toContain('This mod may not support the instance loader.');
     expect(html).not.toContain('Fabric');
     expect(html).not.toContain('declares');
   });
@@ -123,7 +137,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('The selected mods passed checks for known conflicts with installed mods.');
   });
 
-  it('keeps details collapsed and groups repeated explanations without exposing technical fields', () => {
+  it('keeps details collapsed and shows readable candidate and installed versions', () => {
     const html = renderResult([
       finding('confirmed', { affectedFiles: ['Example Mod.jar'] }),
       finding('confirmed', { affectedFiles: ['Another Mod.jar'] }),
@@ -132,13 +146,21 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('<details class="content-compatibility-review__details">');
     expect(html).not.toContain('<details class="content-compatibility-review__details" open');
     expect(html).toContain('<summary>More details</summary>');
-    expect(html.match(/The dependency cannot be satisfied/g)).toHaveLength(1);
-    expect(html).toContain('Example Mod.jar');
-    expect(html).toContain('Another Mod.jar');
+    expect(html).toContain('A dependency requirement may not be satisfied.');
+    expect(html).toContain('Example Mod (1.2) — selected');
+    expect(html).toContain('Installed Library (2.0) — installed');
+    expect(html).toContain('&gt;= 2.0');
     expect(html).not.toContain('example_internal_id');
     expect(html).not.toContain('dependency_requirement_mismatch');
     expect(html).not.toContain('sensitive-snapshot-hash');
     expect(html).not.toContain('mod dependency details contain an internal identifier');
+  });
+
+  it('excludes installed-only findings when no candidate-attributed details exist', () => {
+    const html = renderResult([finding('confirmed')], true, false, []);
+    expect(html).toContain('Conflicts detected');
+    expect(html).not.toContain('Example Mod (1.2)');
+    expect(html).not.toContain('More details');
   });
 
   it('shows candidate verification warnings only inside the collapsed details', () => {

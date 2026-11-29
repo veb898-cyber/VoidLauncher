@@ -131,6 +131,46 @@ pub struct InstallCompatibilityReport {
     pub report: CompatibilityReport,
     pub snapshot_fingerprint: String,
     pub candidate_metadata_warnings: Vec<CandidateMetadataWarning>,
+    pub pre_install_findings: Vec<PreInstallFinding>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreInstallFinding {
+    pub status: crate::compatibility::CompatibilityStatus,
+    pub kind: PreInstallFindingKind,
+    pub source: Option<PreInstallMod>,
+    pub related: Vec<PreInstallMod>,
+    /// Multi-participant findings (such as duplicate mod IDs) stay a group;
+    /// they are never expanded into every possible pair.
+    pub participants: Vec<PreInstallMod>,
+    pub requirement: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreInstallFindingKind {
+    Duplicate,
+    Dependency,
+    Incompatibility,
+    Loader,
+    Metadata,
+    Other,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreInstallMod {
+    pub name: String,
+    pub role: PreInstallModRole,
+    pub versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreInstallModRole {
+    Candidate,
+    Installed,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -149,6 +189,7 @@ pub enum CandidateMetadataIssue {
 #[serde(rename_all = "camelCase")]
 pub struct CandidateMetadataWarning {
     pub candidate_name: String,
+    pub candidate_version: Option<String>,
     pub issue: CandidateMetadataIssue,
 }
 
@@ -420,6 +461,7 @@ fn analyze_install_candidates(
         if let Err(issue) = cached_result {
             candidate_metadata_warnings.push(CandidateMetadataWarning {
                 candidate_name: candidate.name.clone(),
+                candidate_version: Some(candidate.version_label.clone()),
                 issue,
             });
         }
@@ -447,6 +489,8 @@ fn analyze_install_candidates(
         ));
     }
     let report = analyze_planned_mods(&instance, &installed, &installed_metadata, &parsed);
+    let pre_install_findings =
+        build_pre_install_findings(&report, &installed, &installed_metadata, &parsed);
     let after = mod_snapshot_fingerprint(&mods_dir)?;
     if before != after {
         return Err(
@@ -457,7 +501,218 @@ fn analyze_install_candidates(
         report,
         snapshot_fingerprint: before,
         candidate_metadata_warnings,
+        pre_install_findings,
     })
+}
+
+fn build_pre_install_findings(
+    report: &CompatibilityReport,
+    installed: &[InstalledContent],
+    installed_metadata: &[crate::commands::mods::ModMetadata],
+    candidates: &[(InstalledContent, crate::commands::mods::ModMetadata)],
+) -> Vec<PreInstallFinding> {
+    let mut display = HashMap::<String, PreInstallMod>::new();
+    let mut display_identity = HashMap::<String, String>::new();
+    let mut candidate_files = HashSet::<String>::new();
+    let by_filename: HashMap<_, _> = installed_metadata
+        .iter()
+        .map(|item| (item.filename.as_str(), item))
+        .collect();
+    for file in installed {
+        let meta = by_filename.get(file.filename.as_str()).copied();
+        display.insert(
+            file.filename.clone(),
+            PreInstallMod {
+                name: file
+                    .project_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        meta.map(|item| item.name.clone())
+                            .filter(|name| !name.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| file.filename.clone()),
+                role: PreInstallModRole::Installed,
+                versions: meta
+                    .filter(|item| item.version_known)
+                    .map(|item| vec![item.version.clone()])
+                    .unwrap_or_default(),
+            },
+        );
+        display_identity.insert(
+            file.filename.clone(),
+            file.project_id
+                .as_ref()
+                .or_else(|| meta.and_then(|item| item.project_id.as_ref()))
+                .map_or_else(
+                    || file.filename.clone(),
+                    |project_id| format!("{}:{project_id}", file.provider),
+                ),
+        );
+    }
+    for (file, metadata) in candidates {
+        candidate_files.insert(file.filename.clone());
+        display.insert(
+            file.filename.clone(),
+            PreInstallMod {
+                name: file
+                    .project_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| (!metadata.name.trim().is_empty()).then(|| metadata.name.clone()))
+                    .unwrap_or_else(|| file.filename.clone()),
+                role: PreInstallModRole::Candidate,
+                versions: file
+                    .version_number
+                    .clone()
+                    .filter(|version| !version.trim().is_empty())
+                    .into_iter()
+                    .collect(),
+            },
+        );
+        display_identity.insert(
+            file.filename.clone(),
+            file.project_id.as_ref().map_or_else(
+                || file.filename.clone(),
+                |project_id| format!("{}:{project_id}", file.provider),
+            ),
+        );
+    }
+
+    report
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let candidate_participates = finding
+                .affected_files
+                .iter()
+                .any(|name| candidate_files.contains(name));
+            if !candidate_participates {
+                return None;
+            }
+
+            let mut affected: Vec<_> = finding
+                .affected_files
+                .iter()
+                .filter_map(|filename| display.get(filename).map(|item| (filename, item.clone())))
+                .collect();
+            affected.sort_by(|a, b| a.0.cmp(b.0));
+            affected.dedup_by(|a, b| a.0 == b.0);
+            let participants = merge_pre_install_mods(
+                affected.iter().map(|(filename, _)| filename.as_str()),
+                &display,
+                &display_identity,
+            );
+            let provider_names: HashSet<_> = finding
+                .dependency
+                .as_ref()
+                .into_iter()
+                .flat_map(|detail| {
+                    detail
+                        .providers
+                        .iter()
+                        .map(|provider| provider.filename.as_str())
+                })
+                .collect();
+            let source = if finding.code == "duplicate_mod_id" {
+                None
+            } else {
+                finding
+                    .affected_files
+                    .iter()
+                    .find(|name| !provider_names.contains(name.as_str()))
+                    .and_then(|name| display.get(name))
+                    .cloned()
+            };
+            let related = if finding.code == "duplicate_mod_id" {
+                Vec::new()
+            } else if let Some(detail) = finding.dependency.as_ref() {
+                merge_pre_install_mods(
+                    detail
+                        .providers
+                        .iter()
+                        .filter(|provider| finding.affected_files.contains(&provider.filename))
+                        .map(|provider| provider.filename.as_str()),
+                    &display,
+                    &display_identity,
+                )
+            } else {
+                let source_file = finding
+                    .affected_files
+                    .iter()
+                    .find(|name| !provider_names.contains(name.as_str()));
+                merge_pre_install_mods(
+                    finding
+                        .affected_files
+                        .iter()
+                        .filter(|name| source_file.is_none_or(|source| *name != source))
+                        .map(String::as_str),
+                    &display,
+                    &display_identity,
+                )
+            };
+            let kind = match finding.code.as_str() {
+                "duplicate_mod_id" => PreInstallFindingKind::Duplicate,
+                "missing_dependency"
+                | "dependency_requirement_mismatch"
+                | "dependency_disabled" => PreInstallFindingKind::Dependency,
+                "dependency_version_mismatch"
+                | "dependency_version_unknown"
+                | "dependency_version_unverified"
+                | "dependency_kind_unknown"
+                | "dependency_side_unknown"
+                | "recommended_dependency_missing" => PreInstallFindingKind::Dependency,
+                "declared_conflict" | "declared_incompatibility" | "incompatibility_unverified" => {
+                    PreInstallFindingKind::Incompatibility
+                }
+                "loader_mismatch"
+                | "loader_dependency_mismatch"
+                | "loader_dependency_unavailable"
+                | "loader_compatibility_unknown" => PreInstallFindingKind::Loader,
+                "metadata_unavailable" | "metadata_incomplete" => PreInstallFindingKind::Metadata,
+                _ => PreInstallFindingKind::Other,
+            };
+            let requirement = finding.dependency.as_ref().and_then(|detail| {
+                detail.requirement.clone().or_else(|| {
+                    (!detail.alternatives.is_empty()).then(|| detail.alternatives.join(" or "))
+                })
+            });
+            Some(PreInstallFinding {
+                status: finding.status,
+                kind,
+                source,
+                related,
+                participants,
+                requirement,
+            })
+        })
+        .collect()
+}
+
+fn merge_pre_install_mods<'a>(
+    files: impl Iterator<Item = &'a str>,
+    display: &HashMap<String, PreInstallMod>,
+    display_identity: &HashMap<String, String>,
+) -> Vec<PreInstallMod> {
+    let mut merged = std::collections::BTreeMap::<String, PreInstallMod>::new();
+    for filename in files {
+        let (Some(item), Some(identity)) = (display.get(filename), display_identity.get(filename))
+        else {
+            continue;
+        };
+        let key = format!("{:?}:{identity}", item.role);
+        let grouped = merged.entry(key).or_insert_with(|| PreInstallMod {
+            name: item.name.clone(),
+            role: item.role,
+            versions: Vec::new(),
+        });
+        for version in &item.versions {
+            if !grouped.versions.contains(version) {
+                grouped.versions.push(version.clone());
+            }
+        }
+    }
+    merged.into_values().collect()
 }
 
 /// Content folders a content command may touch (mirrors the frontend maps).
@@ -1336,8 +1591,10 @@ mod tests {
                 findings: vec![],
             },
             snapshot_fingerprint: "snapshot-hash".into(),
+            pre_install_findings: vec![],
             candidate_metadata_warnings: vec![CandidateMetadataWarning {
                 candidate_name: "Example Mod".into(),
+                candidate_version: Some("1.0".into()),
                 issue: CandidateMetadataIssue::DownloadOrChecksumFailed,
             }],
         };
@@ -1355,6 +1612,7 @@ mod tests {
         assert_eq!(value["report"]["filesAnalyzed"], 1);
         assert!(value["report"]["findings"].is_array());
         assert!(value["report"].get("candidateMetadataWarnings").is_none());
+        assert!(value["preInstallFindings"].is_array());
     }
 
     #[cfg(unix)]
@@ -1532,14 +1790,168 @@ mod tests {
                 && finding.code == "metadata_incomplete"
         }));
         assert_eq!(result.candidate_metadata_warnings.len(), 1);
+        assert!(result.pre_install_findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.source.as_ref().is_some_and(|mod_item| {
+                    mod_item.name == "Example Mod"
+                        && mod_item.role == PreInstallModRole::Candidate
+                        && mod_item.versions == ["1.0"]
+                })
+        }));
         assert_eq!(
             result.candidate_metadata_warnings[0].candidate_name,
             "Example Mod"
+        );
+        assert_eq!(
+            result.candidate_metadata_warnings[0]
+                .candidate_version
+                .as_deref(),
+            Some("1.0")
         );
         assert!(matches!(
             result.candidate_metadata_warnings[0].issue,
             CandidateMetadataIssue::DownloadOrChecksumFailed
         ));
+    }
+
+    fn test_installed_file(filename: &str, project_name: &str) -> InstalledContent {
+        InstalledContent {
+            filename: filename.into(),
+            content_type: "mod".into(),
+            provider: "modrinth".into(),
+            project_id: None,
+            version_id: None,
+            file_id: None,
+            project_name: Some(project_name.into()),
+            version_number: None,
+            hash: None,
+            enabled: true,
+            installed_at: None,
+        }
+    }
+
+    fn test_mod_metadata(
+        filename: &str,
+        name: &str,
+        version: &str,
+    ) -> crate::commands::mods::ModMetadata {
+        crate::commands::mods::ModMetadata {
+            filename: filename.into(),
+            name: name.into(),
+            version: version.into(),
+            mod_id: None,
+            authors: vec![],
+            homepage: None,
+            provider: "modrinth".into(),
+            loaders: vec![],
+            version_known: true,
+            enabled: true,
+            file_size: 1,
+            icon: None,
+            slug: None,
+            project_id: None,
+            slug_verified: false,
+            mod_entries: vec![],
+            metadata_complete: true,
+        }
+    }
+
+    fn test_finding(
+        code: &str,
+        affected_files: &[&str],
+    ) -> crate::compatibility::CompatibilityFinding {
+        crate::compatibility::CompatibilityFinding {
+            code: code.into(),
+            status: crate::compatibility::CompatibilityStatus::Confirmed,
+            source: "descriptor".into(),
+            basis: "test only".into(),
+            explanation: "not used for display".into(),
+            affected_files: affected_files.iter().map(|name| (*name).into()).collect(),
+            affected_mod_ids: vec!["internal-id".into()],
+            dependency: None,
+        }
+    }
+
+    #[test]
+    fn pre_install_findings_filter_existing_only_and_attribute_candidate_pairs_by_file() {
+        let installed = vec![test_installed_file("library.jar", "Installed Library")];
+        let installed_metadata = vec![test_mod_metadata("library.jar", "Parsed Library", "2.0")];
+        let candidate_file = InstalledContent {
+            filename: "planned:modrinth:candidate".into(),
+            project_name: Some("Selected Mod".into()),
+            version_number: Some("1.4".into()),
+            ..test_installed_file("unused.jar", "")
+        };
+        let candidate_meta = test_mod_metadata("planned:modrinth:candidate", "Selected Mod", "1.4");
+        let candidate = vec![(candidate_file, candidate_meta)];
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 2,
+            findings: vec![
+                test_finding("duplicate_mod_id", &["library.jar"]),
+                test_finding(
+                    "dependency_version_mismatch",
+                    &["planned:modrinth:candidate", "library.jar"],
+                ),
+            ],
+        };
+
+        let findings =
+            build_pre_install_findings(&report, &installed, &installed_metadata, &candidate);
+        assert_eq!(
+            findings.len(),
+            1,
+            "pre-existing installed-only finding is excluded"
+        );
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "Selected Mod");
+        assert_eq!(findings[0].source.as_ref().unwrap().versions, ["1.4"]);
+        assert_eq!(findings[0].related[0].name, "Installed Library");
+        assert_eq!(findings[0].related[0].role, PreInstallModRole::Installed);
+    }
+
+    #[test]
+    fn pre_install_duplicate_is_a_single_group_without_fabricated_pairs() {
+        let candidate_files = [
+            "planned:modrinth:one-v1",
+            "planned:modrinth:one-v2",
+            "planned:curseforge:two",
+        ];
+        let candidates: Vec<_> = candidate_files
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut file = test_installed_file(name, name);
+                file.version_number = Some(if index == 0 { "1.0" } else { "2.0" }.into());
+                file.project_id = Some(
+                    if index < 2 {
+                        "same-project"
+                    } else {
+                        "other-project"
+                    }
+                    .into(),
+                );
+                if index == 2 {
+                    file.provider = "curseforge".into();
+                }
+                (file, test_mod_metadata(name, name, "1"))
+            })
+            .collect();
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 3,
+            findings: vec![test_finding("duplicate_mod_id", &candidate_files)],
+        };
+
+        let findings = build_pre_install_findings(&report, &[], &[], &candidates);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, PreInstallFindingKind::Duplicate);
+        assert!(findings[0].source.is_none());
+        assert_eq!(findings[0].participants.len(), 2);
+        assert!(findings[0]
+            .participants
+            .iter()
+            .any(|participant| participant.versions == ["1.0", "2.0"]));
+        assert!(findings[0].related.is_empty());
     }
 
     #[test]
