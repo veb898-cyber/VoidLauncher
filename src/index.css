@@ -3207,6 +3207,20 @@ html:not([data-theme='lg']) .settings-page--active {
   background: var(--danger-bg);
 }
 
+.content-compatibility-review {
+  margin-bottom: var(--space-md);
+  padding: 10px 12px;
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+  background: var(--surface-glass);
+}
+.content-compatibility-review__finding {
+  margin-top: var(--space-sm);
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--surface-border);
+}
+.content-compatibility-review__finding p { margin: 4px 0; }
+
 .content-conflict-report__head {
   display: flex;
   align-items: center;
@@ -5389,7 +5403,7 @@ input[type="range"]:active::-moz-range-thumb {
       .selection-bar, .game-logs-picker-panel, .floating-menu, .floating-menu .btn--ghost,
       .game-logs-picker-trigger,
       .glass-card, .empty-state, .instance-list, .tabs__indicator,
-      .install-overlay__sheet, .content-detail-panel, .content-conflict-report,
+      .install-overlay__sheet, .content-detail-panel, .content-conflict-report, .content-compatibility-review,
       .settings-section, .log-container,
       .content-manager__pane, .content-manager__pane .btn--ghost, .content-actions .btn--ghost,
       .btn--secondary, .btn--danger, .segmented, .input, .search-bar,
@@ -5428,7 +5442,7 @@ input[type="range"]:active::-moz-range-thumb {
       .selection-bar, .game-logs-picker-panel, .floating-menu, .floating-menu .btn--ghost,
       .game-logs-picker-trigger,
       .glass-card, .empty-state, .instance-list, .tabs__indicator,
-      .install-overlay__sheet, .content-detail-panel, .content-conflict-report,
+      .install-overlay__sheet, .content-detail-panel, .content-conflict-report, .content-compatibility-review,
       .settings-section, .log-container,
       .content-manager__pane, .content-manager__pane .btn--ghost, .content-actions .btn--ghost,
       .btn--secondary, .btn--danger, .segmented, .input, .search-bar,
@@ -6552,6 +6566,13 @@ html[data-theme='lg'] body.app-frozen .titlebar::after {
     0 10px 24px -18px rgb(4, 6, 12, 0.55);
   backdrop-filter: blur(14px) saturate(var(--lg-sat));
   -webkit-backdrop-filter: blur(14px) saturate(var(--lg-sat));
+}
+
+[data-theme='lg'] .content-compatibility-review {
+  background: var(--lg-fill);
+  backdrop-filter: blur(14px) saturate(var(--lg-sat));
+  -webkit-backdrop-filter: blur(14px) saturate(var(--lg-sat));
+  box-shadow: var(--lg-rim-ring);
 }
 
 [data-theme='lg'] .content-conflict-report__title {

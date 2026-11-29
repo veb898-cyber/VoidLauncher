@@ -2658,6 +2658,7 @@ pub async fn cmd_download_to_folder(
     expected_sha1: String,
     file_id: Option<String>,
     request_id: Option<String>,
+    expected_mod_snapshot: Option<String>,
 ) -> Result<String, String> {
     validate_instance_name(&instance_name)?;
     let _guard =
@@ -2701,6 +2702,19 @@ pub async fn cmd_download_to_folder(
         let config = state.config.lock().map_err(|e| e.to_string())?;
         (config.instances_dir(), config.curseforge_api_key.clone())
     };
+
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
+    }
 
     // Provider metadata is the source of truth for URL, file identity, size
     // and checksum. The frontend only supplies the selection identifiers and
@@ -2793,6 +2807,18 @@ pub async fn cmd_download_to_folder(
     // old file so a failed download or sidecar write can restore whichever
     // content the user had before this attempt.
     let dest_existed = dest.exists();
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
+    }
     // Park the tracked old file and any untracked file already occupying the
     // new name. A later sidecar failure must be able to restore both, not just
     // the file the sidecar index knew about.
@@ -4083,6 +4109,45 @@ fn read_mod_meta_from_jar(path: &std::path::Path) -> ModMetaResult {
 
     // Fallback: extract name from filename
     fallback_meta_from_filename(path)
+}
+
+/// Parse a verified, not-yet-installed candidate with the same descriptor and
+/// nested-JAR parser used by installed mods.
+pub(crate) fn parse_candidate_mod_metadata(
+    path: &std::path::Path,
+    filename: &str,
+    provider: &str,
+    project_id: &str,
+    instance: &instances::Instance,
+) -> ModMetadata {
+    let parsed = read_mod_meta_from_jar(path);
+    let loader = match instance.loader {
+        instances::LoaderType::Fabric => Some("fabric"),
+        instances::LoaderType::Forge => Some("forge"),
+        instances::LoaderType::NeoForge => Some("neoforge"),
+        instances::LoaderType::Vanilla => Some("vanilla"),
+    };
+    let (raw_version, known) = parsed.version_for(loader, Some(&instance.mc_version));
+    let version = normalize_mod_version(&raw_version, Some(&instance.mc_version), loader);
+    ModMetadata {
+        filename: filename.to_string(),
+        name: parsed.name.clone(),
+        version,
+        mod_id: parsed.slug.clone(),
+        authors: parsed.authors.clone(),
+        homepage: parsed.homepage.clone(),
+        provider: provider.to_string(),
+        loaders: parsed.loaders.clone(),
+        version_known: known,
+        enabled: true,
+        file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        icon: None,
+        slug: Some(project_id.to_string()),
+        project_id: Some(project_id.to_string()),
+        slug_verified: true,
+        mod_entries: parsed.mod_entries.clone(),
+        metadata_complete: parsed.metadata_complete,
+    }
 }
 
 const MAX_NESTED_JAR_BYTES: u64 = 64 * 1024 * 1024;

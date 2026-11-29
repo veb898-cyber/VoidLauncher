@@ -3,7 +3,7 @@
 //! compatibility classification replacing the old per-mod frontend polling.
 
 use crate::commands::instances::validate_instance_name;
-use crate::compatibility::{analyze_installed_mods, CompatibilityReport};
+use crate::compatibility::{analyze_installed_mods, analyze_planned_mods, CompatibilityReport};
 use crate::config::AppConfig;
 use crate::content::{
     self, DepEdge, GraphInput, InstalledContent, InstalledProject, PlanFile, ProjectKey,
@@ -13,6 +13,7 @@ use crate::content::{
 use crate::instances;
 use crate::modrinth;
 use crate::AppState;
+use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use tauri::State;
@@ -47,6 +48,214 @@ fn analyze_instance_compatibility(
     let metadata = crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
         .map_err(|error| error.to_string())?;
     Ok(analyze_installed_mods(&instance, &installed, &metadata))
+}
+
+/// Hash the exact enabled and disabled JAR bytes used by installation review.
+/// Filenames and contents both participate so replacements and renames invalidate it.
+pub fn mod_snapshot_fingerprint(mods_dir: &std::path::Path) -> Result<String, String> {
+    let mut entries = Vec::new();
+    match std::fs::read_dir(mods_dir) {
+        Ok(dir) => {
+            for item in dir {
+                let item = item.map_err(|e| e.to_string())?;
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !(name.ends_with(".jar") || name.ends_with(".jar.disabled")) {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err(format!("Mod snapshot contains a non-regular file: {name}"));
+                }
+                let digest = crate::download::hash_file_sha256(&path).map_err(|e| e.to_string())?;
+                entries.push((name, digest));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    entries.sort();
+    let canonical = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
+    Ok(hex::encode(sha2::Sha256::digest(canonical)))
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCompatibilityReport {
+    pub report: CompatibilityReport,
+    pub snapshot_fingerprint: String,
+}
+
+/// Analyze the complete resolver-produced install plan before touching the
+/// instance. Candidate archives are kept in a SHA-1-addressed cache outside
+/// the instance and parsed by the installed-mod parser.
+#[tauri::command]
+pub async fn cmd_analyze_install_compatibility(
+    state: State<'_, AppState>,
+    instance_name: String,
+    candidates: Vec<content::PlanItem>,
+) -> Result<InstallCompatibilityReport, String> {
+    validate_instance_name(&instance_name)?;
+    if candidates.is_empty() || candidates.len() > 128 {
+        return Err("Invalid compatibility candidate batch size".to_string());
+    }
+    let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let cache_dir = config.data_dir.join("compatibility-candidates");
+    let cache_available = std::fs::create_dir_all(&cache_dir).is_ok();
+    let curseforge_api_key = config.curseforge_api_key.clone();
+    let mut materialized = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let usable_path = if cache_available {
+            materialize_candidate_metadata(&candidate, &cache_dir, &curseforge_api_key).await
+        } else {
+            None
+        };
+        materialized.push((candidate, usable_path));
+    }
+    tokio::task::spawn_blocking(move || {
+        analyze_install_candidates(&config, &instance_name, materialized)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn materialize_candidate_metadata(
+    candidate: &content::PlanItem,
+    cache_dir: &std::path::Path,
+    curseforge_api_key: &str,
+) -> Option<PathBuf> {
+    if candidate.provider == "curseforge" {
+        let project_id = candidate.project_id.parse::<u64>().ok()?;
+        let file_id = candidate.file.file_id.as_deref()?.parse::<u64>().ok()?;
+        crate::content_install::ensure_api_key(curseforge_api_key).ok()?;
+        let response = crate::curseforge::get_files_by_ids(&[file_id], curseforge_api_key)
+            .await
+            .ok()?;
+        let file = response.into_iter().find(|file| {
+            file.id == file_id && file.mod_id == project_id && file.is_available != Some(false)
+        })?;
+        let sha1 = file.sha1_hash()?;
+        if !candidate
+            .file
+            .sha1
+            .as_deref()
+            .is_some_and(|expected| expected.eq_ignore_ascii_case(sha1))
+            || !crate::download::is_valid_asset_hash(sha1)
+        {
+            return None;
+        }
+        let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
+        if crate::download::verify_sha1(&path, sha1).unwrap_or(false) {
+            return Some(path);
+        }
+        let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
+        crate::curseforge::download_cf_native(
+            project_id,
+            file_id,
+            &file.file_name,
+            &hash,
+            Some(file.file_length),
+            &path,
+            curseforge_api_key,
+        )
+        .await
+        .ok()?;
+        return Some(path);
+    }
+    let sha1 = candidate.file.sha1.as_deref()?;
+    if !crate::download::is_valid_asset_hash(sha1) || candidate.file.url.is_empty() {
+        return None;
+    }
+    let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
+    if crate::download::verify_sha1(&path, sha1).unwrap_or(false) {
+        return Some(path);
+    }
+    let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
+    crate::download::download_file_verified(&candidate.file.url, &path, &hash)
+        .await
+        .ok()?;
+    Some(path)
+}
+
+fn analyze_install_candidates(
+    config: &AppConfig,
+    instance_name: &str,
+    candidates: Vec<(content::PlanItem, Option<PathBuf>)>,
+) -> Result<InstallCompatibilityReport, String> {
+    let instances_dir = config.instances_dir();
+    let instance =
+        instances::get_instance(&instances_dir, instance_name).map_err(|e| e.to_string())?;
+    let mods_dir = instance.mods_dir(&instances_dir);
+    let before = mod_snapshot_fingerprint(&mods_dir)?;
+    let installed = content::list_installed(&mods_dir, "mod");
+    // A local parser/cache failure must lower report completeness rather than
+    // prevent the user from seeing an explicit unknown result. The analyzer
+    // emits unknown findings for every installed file without metadata.
+    let installed_metadata =
+        crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
+            .unwrap_or_default();
+    let mut parsed = Vec::with_capacity(candidates.len());
+    for (candidate, cached_path) in candidates {
+        let provider = match candidate.provider.as_str() {
+            "modrinth" | "curseforge" => candidate.provider.as_str(),
+            _ => "modrinth",
+        };
+        let file = InstalledContent {
+            filename: format!("planned:{}:{}", provider, candidate.project_id),
+            content_type: "mod".to_string(),
+            provider: provider.to_string(),
+            project_id: Some(candidate.project_id.clone()),
+            version_id: Some(candidate.version_id.clone()),
+            file_id: candidate.file.file_id.clone(),
+            project_name: Some(candidate.name.clone()),
+            version_number: Some(candidate.version_label.clone()),
+            hash: candidate.file.sha1.clone(),
+            enabled: true,
+            installed_at: None,
+        };
+        let metadata = cached_path.as_ref().map(|path| {
+            crate::commands::mods::parse_candidate_mod_metadata(
+                path,
+                &format!("planned:{}:{}", provider, candidate.project_id),
+                provider,
+                &candidate.project_id,
+                &instance,
+            )
+        });
+        parsed.push((
+            file,
+            metadata.unwrap_or_else(|| crate::commands::mods::ModMetadata {
+                filename: format!("planned:{}:{}", provider, candidate.project_id),
+                name: candidate.name,
+                version: candidate.version_label,
+                mod_id: None,
+                authors: vec![],
+                homepage: None,
+                provider: provider.to_string(),
+                loaders: vec![],
+                version_known: false,
+                enabled: true,
+                file_size: 0,
+                icon: None,
+                slug: None,
+                project_id: Some(candidate.project_id),
+                slug_verified: true,
+                mod_entries: vec![],
+                metadata_complete: false,
+            }),
+        ));
+    }
+    let report = analyze_planned_mods(&instance, &installed, &installed_metadata, &parsed);
+    let after = mod_snapshot_fingerprint(&mods_dir)?;
+    if before != after {
+        return Err(
+            "Installed mods changed during compatibility analysis; analyze again".to_string(),
+        );
+    }
+    Ok(InstallCompatibilityReport {
+        report,
+        snapshot_fingerprint: before,
+    })
 }
 
 /// Analyze installed mods locally using cached JAR metadata. This is separate
@@ -949,6 +1158,26 @@ mod tests {
         assert!(report.complete);
         assert_eq!(report.files_analyzed, 0);
         assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn mod_snapshot_fingerprint_tracks_jar_names_and_contents() {
+        let (_temp, config, name) = compatibility_fixture();
+        let mods = config
+            .instances_dir()
+            .join(&name)
+            .join(".minecraft")
+            .join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let empty = mod_snapshot_fingerprint(&mods).unwrap();
+        std::fs::write(mods.join("first.jar"), b"one").unwrap();
+        let first = mod_snapshot_fingerprint(&mods).unwrap();
+        assert_ne!(empty, first);
+        std::fs::write(mods.join("first.jar"), b"two").unwrap();
+        let changed = mod_snapshot_fingerprint(&mods).unwrap();
+        assert_ne!(first, changed);
+        std::fs::rename(mods.join("first.jar"), mods.join("renamed.jar")).unwrap();
+        assert_ne!(changed, mod_snapshot_fingerprint(&mods).unwrap());
     }
 
     #[test]

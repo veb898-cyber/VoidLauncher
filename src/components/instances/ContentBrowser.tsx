@@ -28,6 +28,7 @@ import {
 } from '../../lib/contentProviders';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { batchImportToastType } from '../../lib/localImport';
+import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
 import { formatBytes } from '../../lib/format';
 import {
   fileProgressPercent,
@@ -151,6 +152,20 @@ interface Resolution {
   unresolved: UnresolvedDep[];
 }
 
+interface InstallCompatibilityFinding {
+  code: string;
+  status: 'confirmed' | 'potential' | 'unknown';
+  source: string;
+  basis: string;
+  explanation: string;
+  affectedFiles: string[];
+  affectedModIds: string[];
+}
+interface InstallCompatibility {
+  report: { complete: boolean; filesAnalyzed: number; findings: InstallCompatibilityFinding[] };
+  snapshotFingerprint: string;
+}
+
 /** A hung resolver must not block the confirm view forever: after this
  *  budget the Install button unlocks with an error toast (owner wave 25). */
 const RESOLVE_TIMEOUT_MS = 60_000;
@@ -262,6 +277,11 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   // installation, unresolved entries only warn (stage 3, roadmap items 14-15).
   const [conflicts, setConflicts] = useState<DepConflict[]>([]);
   const [unresolved, setUnresolved] = useState<UnresolvedDep[]>([]);
+  const [installCompatibility, setInstallCompatibility] = useState<InstallCompatibility | null>(null);
+  const [installCompatibilityBusy, setInstallCompatibilityBusy] = useState(false);
+  const [installCompatibilityError, setInstallCompatibilityError] = useState<string | null>(null);
+  const [allowConfirmedConflicts, setAllowConfirmedConflicts] = useState(false);
+  const installCompatibilityReqRef = useRef(0);
   const resolveReqRef = useRef(0);
   // Dependency resolution in flight: Install stays disabled with a spinner
   // until the graph arrives (owner wave 25 — the race used to let an install
@@ -1024,8 +1044,54 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     await returnToInstalledContent(onInstalled, onClose);
   };
 
+  const openInstallConfirmation = async () => {
+    if (resolving || selectedItemsRef.current.length === 0) return;
+    setSubView('confirm');
+    setInstallCompatibility(null);
+    setInstallCompatibilityError(null);
+    setAllowConfirmedConflicts(false);
+    const requestId = ++installCompatibilityReqRef.current;
+    const candidates = selectedItemsRef.current.map((item) => ({
+      project_id: item.projectId,
+      version_id: item.versionId || '',
+      name: item.name,
+      version_label: item.versionName || '',
+      icon_url: item.iconUrl || null,
+      file: {
+        url: item.downloadUrl,
+        filename: item.filename,
+        sha1: item.sha1 || null,
+        file_id: item.fileId || null,
+      },
+      depth: 0,
+      required_by: [],
+      is_root: !item.isDependency,
+      provider: item.source || 'modrinth',
+    }));
+    setInstallCompatibilityBusy(true);
+    try {
+      const result = await invoke<InstallCompatibility>('cmd_analyze_install_compatibility', {
+        instanceName,
+        candidates,
+      });
+      if (requestId === installCompatibilityReqRef.current) setInstallCompatibility(result);
+    } catch (error: any) {
+      if (requestId === installCompatibilityReqRef.current) {
+        setInstallCompatibilityError(error?.toString?.() ?? String(error));
+      }
+    } finally {
+      if (requestId === installCompatibilityReqRef.current) setInstallCompatibilityBusy(false);
+    }
+  };
+
   const handleDownloadAll = async () => {
     if (installBusyRef.current) return;
+    if (!canInstallAfterCompatibilityReview(
+      installCompatibility?.report.findings ?? null,
+      installCompatibilityBusy,
+      Boolean(installCompatibility?.snapshotFingerprint),
+      allowConfirmedConflicts,
+    ) || !installCompatibility) return;
     const items = selectedItemsRef.current;
     if (items.length === 0) return;
     installBusyRef.current = true;
@@ -1042,7 +1108,8 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
 
     let success = 0;
     let failed = 0;
-    for (const item of items) {
+    let snapshotChanged = false;
+    for (const [itemIndex, item] of items.entries()) {
       const key = downloadCardKey(item);
       const requestId = nextInstallRequestId();
       // The backend resolves the download URL from provider metadata, so it
@@ -1071,6 +1138,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
           expectedSha1: item.sha1 || '',
           fileId: item.fileId ?? null,
           requestId,
+          expectedModSnapshot: itemIndex === 0 ? installCompatibility.snapshotFingerprint : null,
         });
         success++;
         commitDownloadCards(completeCard(downloadCardsRef.current, key));
@@ -1078,12 +1146,24 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         failed++;
         commitDownloadCards(failCard(downloadCardsRef.current, key));
         addToast(t('content.install_error', { name: item.name, error: e.toString() }), 'error');
+        if (String(e).toLowerCase().includes('changed after compatibility review')) {
+          snapshotChanged = true;
+          break;
+        }
       }
       activeFileRef.current = null;
     }
 
     setFileProgress(null);
     setInstalling(false);
+    if (snapshotChanged) {
+      installBusyRef.current = false;
+      setInstallCompatibility(null);
+      setAllowConfirmedConflicts(false);
+      setDownloadSummary(null);
+      await openInstallConfirmation();
+      return;
+    }
     addToast(
       t('content.install_result', { success: success.toString(), failed: failed.toString() }),
       batchImportToastType(success, failed),
@@ -1371,7 +1451,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               <Check size={14} /> {t('content.download_finished_btn')}
             </Button>
           ) : (
-            <Button onClick={handleDownloadAll} disabled={installing || resolving || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving}>
+            <Button onClick={handleDownloadAll} disabled={installing || resolving || !canInstallAfterCompatibilityReview(installCompatibility?.report.findings ?? null, installCompatibilityBusy, Boolean(installCompatibility?.snapshotFingerprint), allowConfirmedConflicts) || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving || installCompatibilityBusy}>
               <Download size={14} /> {t('common.install')}
             </Button>
           )}
@@ -1488,6 +1568,44 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               ))}
             </div>
           )}
+          <section className="content-compatibility-review" aria-live="polite" aria-label={t('content.install_compat_heading')}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', fontWeight: 600 }}>
+              <AlertTriangle size={15} aria-hidden="true" /> {t('content.install_compat_heading')}
+              {installCompatibilityBusy && <SnakeSpinner size={16} />}
+            </div>
+            {installCompatibilityBusy && <p>{t('content.install_compat_checking')}</p>}
+            {installCompatibilityError && <p role="alert">{t('content.install_compat_error', { error: installCompatibilityError })}</p>}
+            {installCompatibility && (() => {
+              const findings = installCompatibility.report.findings;
+              const confirmedCount = findings.filter((item) => item.status === 'confirmed').length;
+              const potentialCount = findings.filter((item) => item.status === 'potential').length;
+              const unknownCount = findings.filter((item) => item.status === 'unknown').length;
+              return <>
+                <p>{t('content.install_compat_summary', {
+                  confirmed: String(confirmedCount), potential: String(potentialCount), unknown: String(unknownCount),
+                })}</p>
+                <details>
+                  <summary>{t('content.install_compat_details', { count: String(findings.length) })}</summary>
+                  {findings.length === 0 && installCompatibility.report.complete
+                    ? <p>{t('content.install_compat_clean')}</p>
+                    : findings.map((finding, index) => <article key={`${finding.code}-${index}`} className="content-compatibility-review__finding">
+                      <strong>{t(`content.install_compat_${finding.status}`)}</strong>
+                      <p>{finding.explanation}</p>
+                      <small>{t('content.install_compat_context', {
+                        files: finding.affectedFiles.join(', ') || '—',
+                        ids: finding.affectedModIds.join(', ') || '—',
+                      })}</small>
+                      <details><summary>{t('content.install_compat_why')}</summary><p>{finding.basis}</p></details>
+                    </article>)}
+                  {!installCompatibility.report.complete && <p role="status">{t('content.install_compat_incomplete')}</p>}
+                </details>
+                {confirmedCount > 0 && <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginTop: 'var(--space-sm)' }}>
+                  <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => setAllowConfirmedConflicts(event.target.checked)} />
+                  <span>{t('content.install_compat_override')}</span>
+                </label>}
+              </>;
+            })()}
+          </section>
           {direct.length > 0 && (
             <div style={{ marginBottom: 'var(--space-lg)' }}>
               <h3 style={{ fontSize: 'var(--font-size-md)', fontWeight: 600, marginBottom: 'var(--space-sm)' }}>{t('content.mods_heading', { label, count: direct.length.toString() })}</h3>
@@ -1909,7 +2027,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             ))}
           </div>
           <Button size="sm" variant="ghost" onClick={() => setSelectedItems([])} style={{ flexShrink: 0 }}>{t('common.clear')}</Button>
-          <Button size="sm" onClick={() => setSubView('confirm')} style={{ flexShrink: 0 }}>
+          <Button size="sm" onClick={() => { void openInstallConfirmation(); }} disabled={resolving || selectedItems.length === 0} style={{ flexShrink: 0 }}>
             {t('common.confirm')}
           </Button>
         </div>
