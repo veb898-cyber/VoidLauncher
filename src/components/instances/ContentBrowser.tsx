@@ -1610,20 +1610,21 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               ))}
             </div>
           )}
-          <section className="content-compatibility-review" aria-live="polite" aria-label={t('content.install_compat_heading')}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', fontWeight: 600 }}>
-              <AlertTriangle size={15} aria-hidden="true" /> {t('content.install_compat_heading')}
-              {installCompatibilityBusy && <SnakeSpinner size={16} />}
-            </div>
-            {installCompatibilityBusy && <p>{t('content.install_compat_checking')}</p>}
-            {installCompatibilityError && <p role="alert">{t('content.install_compat_error', { error: installCompatibilityError })}</p>}
+          <div className="content-compatibility-review__live-region" aria-live="polite" aria-label={t('content.install_compat_heading')}>
+            {installCompatibilityBusy && <div className="content-compatibility-review__loading">
+              <SnakeSpinner size={16} />
+              <span>{t('content.install_compat_checking')}</span>
+            </div>}
+            {installCompatibilityError && <p className="content-compatibility-review__error" role="alert">
+              {t('content.install_compat_error', { error: installCompatibilityError })}
+            </p>}
             {installCompatibility && <InstallCompatibilityResults
               report={installCompatibility.report}
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}
               onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}
             />}
-          </section>
+          </div>
           {direct.length > 0 && (
             <div style={{ marginBottom: 'var(--space-lg)' }}>
               <h3 style={{ fontSize: 'var(--font-size-md)', fontWeight: 600, marginBottom: 'var(--space-sm)' }}>{t('content.mods_heading', { label, count: direct.length.toString() })}</h3>
