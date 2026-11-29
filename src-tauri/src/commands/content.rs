@@ -15,7 +15,7 @@ use crate::modrinth;
 use crate::AppState;
 use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::State;
 
 /// Analyze one instance from its current installed-file and cached metadata snapshot.
@@ -150,7 +150,7 @@ pub async fn cmd_analyze_install_compatibility(
     }
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
     let cache_dir = config.data_dir.join("compatibility-candidates");
-    let cache_available = std::fs::create_dir_all(&cache_dir).is_ok();
+    let cache_available = ensure_candidate_cache_dir(&config.data_dir, &cache_dir).is_ok();
     let curseforge_api_key = config.curseforge_api_key.clone();
     let mut materialized = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -193,10 +193,12 @@ async fn materialize_candidate_metadata(
         {
             return None;
         }
-        let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
-        if crate::download::verify_sha1(&path, sha1).unwrap_or(false) {
+        let path = candidate_cache_path(cache_dir, sha1).ok()?;
+        if cached_candidate_is_valid(cache_dir, &path, sha1) {
             return Some(path);
         }
+        let staging = CandidateCacheStage::create(cache_dir).ok()?;
+        let staged_jar = staging.path.join("candidate.jar");
         let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
         crate::curseforge::download_cf_native(
             project_id,
@@ -204,26 +206,121 @@ async fn materialize_candidate_metadata(
             &file.file_name,
             &hash,
             Some(file.file_length),
-            &path,
+            &staged_jar,
             curseforge_api_key,
         )
         .await
         .ok()?;
-        return Some(path);
+        return publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1);
     }
     let sha1 = candidate.file.sha1.as_deref()?;
     if !crate::download::is_valid_asset_hash(sha1) || candidate.file.url.is_empty() {
         return None;
     }
-    let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
-    if crate::download::verify_sha1(&path, sha1).unwrap_or(false) {
+    let path = candidate_cache_path(cache_dir, sha1).ok()?;
+    if cached_candidate_is_valid(cache_dir, &path, sha1) {
         return Some(path);
     }
+    let staging = CandidateCacheStage::create(cache_dir).ok()?;
+    let staged_jar = staging.path.join("candidate.jar");
     let hash = crate::integrity::HashSpec::from_sha1(sha1).ok().flatten()?;
-    crate::download::download_file_verified(&candidate.file.url, &path, &hash)
+    crate::download::download_file_verified(&candidate.file.url, &staged_jar, &hash)
         .await
         .ok()?;
-    Some(path)
+    publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1)
+}
+
+fn ensure_candidate_cache_dir(data_dir: &Path, cache_dir: &Path) -> std::io::Result<()> {
+    crate::import::ensure_no_reparse_points(data_dir, cache_dir)?;
+    std::fs::create_dir_all(cache_dir)?;
+    crate::import::ensure_no_reparse_points(data_dir, cache_dir)?;
+    let metadata = std::fs::symlink_metadata(cache_dir)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Compatibility candidate cache is not a real directory",
+        ));
+    }
+    Ok(())
+}
+
+fn candidate_cache_path(cache_dir: &Path, sha1: &str) -> std::io::Result<PathBuf> {
+    if !crate::download::is_valid_asset_hash(sha1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid candidate SHA-1",
+        ));
+    }
+    let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
+    crate::import::ensure_no_reparse_points(cache_dir, &path)?;
+    Ok(path)
+}
+
+fn cached_candidate_is_valid(cache_dir: &Path, path: &Path, sha1: &str) -> bool {
+    if crate::import::ensure_no_reparse_points(cache_dir, path).is_err() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.is_file()
+        && !metadata.file_type().is_symlink()
+        && crate::download::verify_sha1(path, sha1).unwrap_or(false)
+}
+
+struct CandidateCacheStage {
+    path: PathBuf,
+}
+
+impl CandidateCacheStage {
+    fn create(cache_dir: &Path) -> std::io::Result<Self> {
+        for _ in 0..8 {
+            let path = cache_dir.join(format!(".candidate-{}", uuid::Uuid::new_v4()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    crate::import::ensure_no_reparse_points(cache_dir, &path)?;
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Could not allocate a unique compatibility candidate staging directory",
+        ))
+    }
+}
+
+impl Drop for CandidateCacheStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn publish_candidate_cache_file(
+    cache_dir: &Path,
+    destination: &Path,
+    staged_jar: &Path,
+    sha1: &str,
+) -> Option<PathBuf> {
+    if !cached_candidate_is_valid(cache_dir, staged_jar, sha1) {
+        return None;
+    }
+    crate::import::ensure_no_reparse_points(cache_dir, destination).ok()?;
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            if crate::download::verify_sha1(destination, sha1).unwrap_or(false) {
+                return Some(destination.to_path_buf());
+            }
+            std::fs::remove_file(destination).ok()?;
+        }
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    std::fs::rename(staged_jar, destination).ok()?;
+    Some(destination.to_path_buf())
 }
 
 fn analyze_install_candidates(
@@ -1190,6 +1287,59 @@ mod tests {
         )
         .unwrap();
         (CompatibilityTemp(temp_path), config, name)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_cache_rejects_a_symlinked_cache_directory() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, config, _) = compatibility_fixture();
+        let outside = config.data_dir.join("outside-cache");
+        std::fs::create_dir(&outside).unwrap();
+        let cache = config.data_dir.join("compatibility-candidates");
+        symlink(&outside, &cache).unwrap();
+
+        assert!(ensure_candidate_cache_dir(&config.data_dir, &cache).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_cache_does_not_accept_a_symlinked_cached_jar() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, config, _) = compatibility_fixture();
+        let cache = config.data_dir.join("compatibility-candidates");
+        ensure_candidate_cache_dir(&config.data_dir, &cache).unwrap();
+        let outside_file = config.data_dir.join("outside.jar");
+        std::fs::write(&outside_file, b"candidate").unwrap();
+        let sha1 = "a".repeat(40);
+        let cached_path = cache.join(format!("{sha1}.jar"));
+        symlink(&outside_file, &cached_path).unwrap();
+
+        assert!(!cached_candidate_is_valid(&cache, &cached_path, &sha1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_cache_rejects_a_junctioned_cache_directory() {
+        let (_temp, config, _) = compatibility_fixture();
+        let outside = config.data_dir.join("outside-cache");
+        std::fs::create_dir(&outside).unwrap();
+        let cache = config.data_dir.join("compatibility-candidates");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&cache)
+            .arg(&outside)
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            eprintln!("skipping junction test: mklink /J failed");
+            return;
+        }
+
+        assert!(ensure_candidate_cache_dir(&config.data_dir, &cache).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 
     #[test]
