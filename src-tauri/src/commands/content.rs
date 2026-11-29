@@ -53,7 +53,14 @@ fn analyze_instance_compatibility(
 /// Hash the exact enabled and disabled JAR bytes used by installation review.
 /// Filenames and contents both participate so replacements and renames invalidate it.
 pub fn mod_snapshot_fingerprint(mods_dir: &std::path::Path) -> Result<String, String> {
-    let mut entries = Vec::new();
+    let entries = mod_snapshot_entries(mods_dir)?;
+    mod_snapshot_entries_fingerprint(&entries)
+}
+
+pub(crate) fn mod_snapshot_entries(
+    mods_dir: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut entries = std::collections::BTreeMap::new();
     match std::fs::read_dir(mods_dir) {
         Ok(dir) => {
             for item in dir {
@@ -68,15 +75,57 @@ pub fn mod_snapshot_fingerprint(mods_dir: &std::path::Path) -> Result<String, St
                     return Err(format!("Mod snapshot contains a non-regular file: {name}"));
                 }
                 let digest = crate::download::hash_file_sha256(&path).map_err(|e| e.to_string())?;
-                entries.push((name, digest));
+                entries.insert(name, digest);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    entries.sort();
+    Ok(entries)
+}
+
+pub(crate) fn mod_snapshot_entries_fingerprint(
+    entries: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
     let canonical = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
     Ok(hex::encode(sha2::Sha256::digest(canonical)))
+}
+
+/// Refuse to advance an install batch when the instance changed outside the
+/// batch since its last accepted snapshot. The caller refreshes the expected
+/// value after each successful file installed by that same batch.
+pub(crate) fn verify_install_batch_snapshot(
+    mods_dir: &std::path::Path,
+    expected: &str,
+) -> Result<String, String> {
+    let actual = mod_snapshot_fingerprint(mods_dir)?;
+    if actual != expected {
+        return Err(
+            "Installed mods changed after compatibility review; review the install again".into(),
+        );
+    }
+    Ok(actual)
+}
+
+pub(crate) fn advance_install_batch_snapshot(
+    previous: &std::collections::BTreeMap<String, String>,
+    actual: &std::collections::BTreeMap<String, String>,
+    installed_mod: Option<(&str, &str, Option<&str>)>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut expected = previous.clone();
+    if let Some((file_name, sha256, replaced_file)) = installed_mod {
+        if let Some(replaced_file) = replaced_file {
+            expected.remove(replaced_file);
+        }
+        expected.remove(file_name);
+        expected.insert(file_name.to_string(), sha256.to_string());
+    }
+    if &expected != actual {
+        return Err(
+            "Installed mods changed after compatibility review; review the install again".into(),
+        );
+    }
+    Ok(expected)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1178,6 +1227,52 @@ mod tests {
         assert_ne!(first, changed);
         std::fs::rename(mods.join("first.jar"), mods.join("renamed.jar")).unwrap();
         assert_ne!(changed, mod_snapshot_fingerprint(&mods).unwrap());
+    }
+
+    #[test]
+    fn install_batch_snapshot_advances_own_changes_and_rejects_external_changes() {
+        let (_temp, config, name) = compatibility_fixture();
+        let mods = config
+            .instances_dir()
+            .join(&name)
+            .join(".minecraft")
+            .join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let reviewed = mod_snapshot_fingerprint(&mods).unwrap();
+
+        // A successful earlier item in this batch changes the snapshot. That
+        // change becomes the new baseline for the next item.
+        std::fs::write(mods.join("installed-by-batch.jar"), b"batch item").unwrap();
+        let after_batch_item = mod_snapshot_fingerprint(&mods).unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &reviewed).is_err());
+        let expected_for_next_item = after_batch_item;
+        assert_eq!(
+            verify_install_batch_snapshot(&mods, &expected_for_next_item).unwrap(),
+            expected_for_next_item
+        );
+
+        // An unrelated mutation between two batch items must stop the batch.
+        std::fs::write(mods.join("external-change.jar"), b"external item").unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &expected_for_next_item).is_err());
+    }
+
+    #[test]
+    fn install_batch_delta_accepts_only_the_file_installed_by_the_batch() {
+        let previous = std::collections::BTreeMap::from([("old.jar".into(), "old-hash".into())]);
+        let actual = std::collections::BTreeMap::from([("new.jar".into(), "new-hash".into())]);
+        let expected = advance_install_batch_snapshot(
+            &previous,
+            &actual,
+            Some(("new.jar", "new-hash", Some("old.jar"))),
+        )
+        .expect("the declared batch file delta is accepted");
+        assert_eq!(expected, actual);
+
+        let external_change = std::collections::BTreeMap::from([
+            ("new.jar".into(), "new-hash".into()),
+            ("external.jar".into(), "external-hash".into()),
+        ]);
+        assert!(advance_install_batch_snapshot(&expected, &external_change, None,).is_err());
     }
 
     #[test]

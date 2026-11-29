@@ -2638,9 +2638,154 @@ where
     Ok(())
 }
 
-/// Install remote catalog content after resolving its URL, size and checksum
-/// from Modrinth/CurseForge metadata. The frontend URL/checksum are selectors
-/// and cross-checks only; neither is used as the download source of truth.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBatchItem {
+    subfolder: String,
+    download_url: String,
+    file_name: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    version_id: Option<String>,
+    version_number: Option<String>,
+    provider: String,
+    old_filename: Option<String>,
+    expected_sha1: String,
+    file_id: Option<String>,
+    request_id: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBatchItemResult {
+    pub success: bool,
+    pub file_name: Option<String>,
+    pub error: Option<String>,
+    pub snapshot_changed: bool,
+}
+
+struct DownloadToFolderOutcome {
+    file_name: String,
+    sha256: String,
+    replaced_file: Option<String>,
+}
+
+/// Install the reviewed batch under one instance reservation. Each successful
+/// item advances the expected snapshot; any unrelated change stops remaining
+/// items before their transaction begins.
+#[tauri::command]
+pub async fn cmd_download_compatibility_batch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    instance_name: String,
+    expected_mod_snapshot: String,
+    items: Vec<InstallBatchItem>,
+) -> Result<Vec<InstallBatchItemResult>, String> {
+    validate_instance_name(&instance_name)?;
+    if items.is_empty() || items.len() > 128 {
+        return Err("Invalid install batch size".to_string());
+    }
+    let _guard =
+        crate::commands::instances::InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
+    let instances_dir = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .instances_dir();
+    let instance =
+        instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+    let mods_dir = instance.mods_dir(&instances_dir);
+    let mut expected_snapshot =
+        crate::commands::content::verify_install_batch_snapshot(&mods_dir, &expected_mod_snapshot)?;
+    let mut expected_entries = crate::commands::content::mod_snapshot_entries(&mods_dir)?;
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(request_id) = item.request_id.as_deref() {
+            use tauri::Emitter;
+            let _ = app.emit(
+                "content_install_batch_item_started",
+                serde_json::json!({ "requestId": request_id }),
+            );
+        }
+        let is_mod = item.subfolder.eq_ignore_ascii_case("mods");
+        let project_id = item.project_id.clone();
+        let replaced_file = item.old_filename.clone().or_else(|| {
+            if !is_mod {
+                return None;
+            }
+            content::list_installed(&mods_dir, "mod")
+                .into_iter()
+                .find(|installed| installed.project_id.as_deref() == project_id.as_deref())
+                .map(|installed| installed.filename)
+        });
+        let result = download_to_folder_inner(
+            state.inner(),
+            instance_name.clone(),
+            item.subfolder,
+            item.download_url,
+            item.file_name,
+            item.project_id,
+            item.project_name,
+            item.version_id,
+            item.version_number,
+            item.provider,
+            replaced_file,
+            item.expected_sha1,
+            item.file_id,
+            item.request_id,
+            Some(expected_snapshot.clone()),
+        )
+        .await;
+        match result {
+            Ok(outcome) => {
+                let actual_entries = crate::commands::content::mod_snapshot_entries(&mods_dir);
+                let advanced = actual_entries.and_then(|actual| {
+                    crate::commands::content::advance_install_batch_snapshot(
+                        &expected_entries,
+                        &actual,
+                        is_mod.then_some((
+                            outcome.file_name.as_str(),
+                            outcome.sha256.as_str(),
+                            outcome.replaced_file.as_deref(),
+                        )),
+                    )
+                });
+                let changed = advanced.is_err();
+                if let Ok(advanced) = advanced {
+                    expected_entries = advanced;
+                    expected_snapshot = crate::commands::content::mod_snapshot_entries_fingerprint(
+                        &expected_entries,
+                    )?;
+                }
+                results.push(InstallBatchItemResult {
+                    success: true,
+                    file_name: Some(outcome.file_name),
+                    error: changed.then(|| "Installed, but another process changed the mods folder; review the install again".to_string()),
+                    snapshot_changed: changed,
+                });
+                if changed {
+                    break;
+                }
+            }
+            Err(error) => {
+                let changed = crate::commands::content::mod_snapshot_fingerprint(&mods_dir)
+                    .map(|actual| actual != expected_snapshot)
+                    .unwrap_or(true);
+                results.push(InstallBatchItemResult {
+                    success: false,
+                    file_name: None,
+                    error: Some(error),
+                    snapshot_changed: changed,
+                });
+                if changed {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_download_to_folder(
@@ -2663,7 +2808,46 @@ pub async fn cmd_download_to_folder(
     validate_instance_name(&instance_name)?;
     let _guard =
         crate::commands::instances::InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
+    download_to_folder_inner(
+        state.inner(),
+        instance_name,
+        subfolder,
+        download_url,
+        file_name,
+        project_id,
+        project_name,
+        version_id,
+        version_number,
+        provider,
+        old_filename,
+        expected_sha1,
+        file_id,
+        request_id,
+        expected_mod_snapshot,
+    )
+    .await
+    .map(|outcome| outcome.file_name)
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn download_to_folder_inner(
+    state: &crate::AppState,
+    instance_name: String,
+    subfolder: String,
+    download_url: String,
+    file_name: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    version_id: Option<String>,
+    version_number: Option<String>,
+    provider: String,
+    old_filename: Option<String>,
+    expected_sha1: String,
+    file_id: Option<String>,
+    request_id: Option<String>,
+    expected_mod_snapshot: Option<String>,
+) -> Result<DownloadToFolderOutcome, String> {
+    validate_instance_name(&instance_name)?;
     // Whitelist allowed subfolders under the instance .minecraft dir.
     const ALLOWED: &[&str] = &["mods", "resourcepacks", "shaderpacks", "config"];
     let safe_subfolder = subfolder.trim_matches('/').trim_matches('\\');
@@ -2904,6 +3088,25 @@ pub async fn cmd_download_to_folder(
     let hash = resolved
         .sha1
         .or_else(|| download::hash_file_sha1(&dest).ok());
+    let installed_sha256 = match resolved
+        .hash
+        .verify_file(&dest)
+        .map_err(|e| e.to_string())
+        .and_then(|matches| {
+            if matches {
+                download::hash_file_sha256(&dest).map_err(|e| e.to_string())
+            } else {
+                Err("Verified install file changed before it could be committed".to_string())
+            }
+        }) {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = std::fs::remove_file(&dest);
+            crate::instances::restore_stashed_files(&stashed);
+            return Err(error);
+        }
+    };
+    let replaced_file = old_filename.clone();
     commit_verified_install(
         &dest_dir,
         &dest,
@@ -2928,9 +3131,12 @@ pub async fn cmd_download_to_folder(
         },
     )?;
 
-    Ok(final_name)
+    Ok(DownloadToFolderOutcome {
+        file_name: final_name,
+        sha256: installed_sha256,
+        replaced_file,
+    })
 }
-
 #[tauri::command]
 pub async fn cmd_list_instance_mods(
     state: State<'_, AppState>,

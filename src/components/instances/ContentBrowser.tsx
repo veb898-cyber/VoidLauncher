@@ -261,6 +261,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     key: string;
     requestId: string;
   } | null>(null);
+  const batchFileMapRef = useRef(new Map<string, { key: string; fileName: string; size?: number }>());
   const installBusyRef = useRef(false);
   const [popularOffset, setPopularOffset] = useState(0);
   const [resultsOffset, setResultsOffset] = useState(0);
@@ -362,6 +363,34 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
           payload.total,
         ),
       );
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [commitDownloadCards]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ requestId: string }>('content_install_batch_item_started', ({ payload }) => {
+      if (disposed) return;
+      const item = batchFileMapRef.current.get(payload.requestId);
+      if (!item) return;
+      activeFileRef.current = { key: item.key, requestId: payload.requestId };
+      setFileProgress({
+        url: '',
+        file_name: item.fileName,
+        downloaded: 0,
+        total: item.size && item.size > 0 ? item.size : null,
+        request_id: payload.requestId,
+      });
+      commitDownloadCards(startCard(downloadCardsRef.current, item.key, item.size));
     })
       .then((fn) => {
         if (disposed) fn();
@@ -1109,48 +1138,71 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     let success = 0;
     let failed = 0;
     let snapshotChanged = false;
-    for (const [itemIndex, item] of items.entries()) {
+    const requests = items.map((item) => {
       const key = downloadCardKey(item);
       const requestId = nextInstallRequestId();
-      // The backend resolves the download URL from provider metadata, so it
-      // may differ from the catalog URL (or be empty for CurseForge). The
-      // request id is the stable identity; the filename is only displayed.
-      activeFileRef.current = { key, requestId };
-      setFileProgress({
-        url: '',
-        file_name: item.filename,
-        downloaded: 0,
-        total: item.size && item.size > 0 ? item.size : null,
-        request_id: requestId,
+      batchFileMapRef.current.set(requestId, { key, fileName: item.filename, size: item.size });
+      return {
+        downloadUrl: item.downloadUrl,
+        fileName: item.filename,
+        subfolder,
+        projectId: item.projectId || null,
+        projectName: item.name || null,
+        versionId: item.versionId ?? null,
+        versionNumber: item.versionName || null,
+        provider: item.source || 'modrinth',
+        expectedSha1: item.sha1 || '',
+        fileId: item.fileId ?? null,
+        requestId,
+      };
+    });
+    try {
+      const results = await invoke<Array<{
+        success: boolean;
+        fileName: string | null;
+        error: string | null;
+        snapshotChanged: boolean;
+      }>>('cmd_download_compatibility_batch', {
+        instanceName,
+        expectedModSnapshot: installCompatibility.snapshotFingerprint,
+        items: requests,
       });
-      commitDownloadCards(startCard(downloadCardsRef.current, key, item.size));
-      try {
-        await invoke('cmd_download_to_folder', {
-          instanceName,
-          downloadUrl: item.downloadUrl,
-          fileName: item.filename,
-          subfolder,
-          projectId: item.projectId || null,
-          projectName: item.name || null,
-          versionId: item.versionId ?? null,
-          versionNumber: item.versionName || null,
-          provider: item.source || 'modrinth',
-          expectedSha1: item.sha1 || '',
-          fileId: item.fileId ?? null,
-          requestId,
-          expectedModSnapshot: itemIndex === 0 ? installCompatibility.snapshotFingerprint : null,
-        });
-        success++;
-        commitDownloadCards(completeCard(downloadCardsRef.current, key));
-      } catch (e: any) {
-        failed++;
-        commitDownloadCards(failCard(downloadCardsRef.current, key));
-        addToast(t('content.install_error', { name: item.name, error: e.toString() }), 'error');
-        if (String(e).toLowerCase().includes('changed after compatibility review')) {
+      for (const [index, result] of results.entries()) {
+        const item = items[index];
+        const key = downloadCardKey(item);
+        if (result.success) {
+          success++;
+          commitDownloadCards(completeCard(downloadCardsRef.current, key));
+        } else {
+          failed++;
+          commitDownloadCards(failCard(downloadCardsRef.current, key));
+          addToast(t('content.install_error', {
+            name: item.name,
+            error: result.error || t('content.install_compat_error', { error: 'Unknown error' }),
+          }), 'error');
+        }
+        if (result.snapshotChanged) {
           snapshotChanged = true;
           break;
         }
       }
+      if (results.length < items.length && !snapshotChanged) {
+        failed += items.length - results.length;
+        snapshotChanged = true;
+      }
+    } catch (error: any) {
+      const message = error?.toString?.() ?? String(error);
+      if (message.toLowerCase().includes('changed after compatibility review')) {
+        snapshotChanged = true;
+      } else {
+        failed += items.length;
+        addToast(t('content.install_error', { name: label, error: message }), 'error');
+        for (const item of items) {
+          commitDownloadCards(failCard(downloadCardsRef.current, downloadCardKey(item)));
+        }
+      }
+    } finally {
+      batchFileMapRef.current.clear();
       activeFileRef.current = null;
     }
 

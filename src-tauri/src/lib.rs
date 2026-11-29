@@ -446,6 +446,7 @@ pub fn run() {
             commands::misc::cmd_rename_file,
             commands::misc::cmd_delete_file,
             commands::mods::cmd_download_to_folder,
+            commands::mods::cmd_download_compatibility_batch,
             commands::instances::cmd_duplicate_instance,
             commands::instances::cmd_import_prism_instance,
             commands::instances::cmd_export_instance,
