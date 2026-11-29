@@ -3,7 +3,7 @@
 //! compatibility classification replacing the old per-mod frontend polling.
 
 use crate::commands::instances::validate_instance_name;
-use crate::compatibility::{analyze_installed_mods, analyze_planned_mods, CompatibilityReport};
+use crate::compatibility::{analyze_planned_mods, CompatibilityReport};
 use crate::config::AppConfig;
 use crate::content::{
     self, DepEdge, GraphInput, InstalledContent, InstalledProject, PlanFile, ProjectKey,
@@ -17,38 +17,6 @@ use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tauri::State;
-
-/// Analyze one instance from its current installed-file and cached metadata snapshot.
-fn analyze_instance_compatibility(
-    config: &AppConfig,
-    instance_name: &str,
-) -> Result<CompatibilityReport, String> {
-    validate_instance_name(instance_name)?;
-    let instances_dir = config.instances_dir();
-    let instance = instances::get_instance(&instances_dir, instance_name)
-        .map_err(|error| error.to_string())?;
-    let mods_dir = instance.mods_dir(&instances_dir);
-    match std::fs::metadata(&mods_dir) {
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(format!(
-                "Mods path is not a directory: {}",
-                mods_dir.display()
-            ));
-        }
-        Ok(_) => {
-            let entries = std::fs::read_dir(&mods_dir).map_err(|error| error.to_string())?;
-            for entry in entries {
-                entry.map_err(|error| error.to_string())?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    let installed = content::list_installed(&mods_dir, "mod");
-    let metadata = crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
-        .map_err(|error| error.to_string())?;
-    Ok(analyze_installed_mods(&instance, &installed, &metadata))
-}
 
 /// Hash the exact enabled and disabled JAR bytes used by installation review.
 /// Filenames and contents both participate so replacements and renames invalidate it.
@@ -490,24 +458,6 @@ fn analyze_install_candidates(
         snapshot_fingerprint: before,
         candidate_metadata_warnings,
     })
-}
-
-/// Analyze installed mods locally using cached JAR metadata. This is separate
-/// from the provider catalog check and never performs a network request.
-#[tauri::command]
-pub async fn cmd_analyze_instance_mod_compatibility(
-    state: State<'_, AppState>,
-    instance_name: String,
-) -> Result<CompatibilityReport, String> {
-    validate_instance_name(&instance_name)?;
-    let config = state
-        .config
-        .lock()
-        .map_err(|error| error.to_string())?
-        .clone();
-    tokio::task::spawn_blocking(move || analyze_instance_compatibility(&config, &instance_name))
-        .await
-        .map_err(|error| error.to_string())?
 }
 
 /// Content folders a content command may touch (mirrors the frontend maps).
@@ -1377,6 +1327,36 @@ mod tests {
         (CompatibilityTemp(temp_path), config, name)
     }
 
+    #[test]
+    fn install_compatibility_report_serializes_warnings_at_the_top_level() {
+        let payload = InstallCompatibilityReport {
+            report: CompatibilityReport {
+                complete: false,
+                files_analyzed: 1,
+                findings: vec![],
+            },
+            snapshot_fingerprint: "snapshot-hash".into(),
+            candidate_metadata_warnings: vec![CandidateMetadataWarning {
+                candidate_name: "Example Mod".into(),
+                issue: CandidateMetadataIssue::DownloadOrChecksumFailed,
+            }],
+        };
+
+        let value = serde_json::to_value(payload).unwrap();
+        assert_eq!(
+            value["candidateMetadataWarnings"][0]["candidateName"],
+            "Example Mod"
+        );
+        assert_eq!(
+            value["candidateMetadataWarnings"][0]["issue"],
+            "downloadOrChecksumFailed"
+        );
+        assert_eq!(value["report"]["complete"], false);
+        assert_eq!(value["report"]["filesAnalyzed"], 1);
+        assert!(value["report"]["findings"].is_array());
+        assert!(value["report"].get("candidateMetadataWarnings").is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn candidate_cache_rejects_a_symlinked_cache_directory() {
@@ -1428,23 +1408,6 @@ mod tests {
 
         assert!(ensure_candidate_cache_dir(&config.data_dir, &cache).is_err());
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn local_compatibility_accepts_a_real_empty_mods_directory() {
-        let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(report.findings.is_empty());
     }
 
     #[test]
@@ -1577,76 +1540,6 @@ mod tests {
             result.candidate_metadata_warnings[0].issue,
             CandidateMetadataIssue::DownloadOrChecksumFailed
         ));
-    }
-
-    #[test]
-    fn local_compatibility_treats_an_absent_mods_directory_as_empty() {
-        let (_temp, config, name) = compatibility_fixture();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(report.findings.is_empty());
-    }
-
-    #[test]
-    fn local_compatibility_does_not_restore_or_change_parked_files() {
-        let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        let parked = mods.join(format!("pending.jar{}", instances::STASH_SUFFIX));
-        std::fs::write(&parked, b"parked user file").unwrap();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(parked.exists());
-        assert!(!mods.join("pending.jar").exists());
-    }
-
-    #[test]
-    fn malformed_installed_jar_returns_an_incomplete_unknown_report() {
-        let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        std::fs::write(mods.join("broken.jar"), b"not a jar archive").unwrap();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(!report.complete);
-        assert_eq!(report.files_analyzed, 1);
-        assert!(report.findings.iter().any(|finding| {
-            finding.status == crate::compatibility::CompatibilityStatus::Unknown
-                && finding
-                    .affected_files
-                    .iter()
-                    .any(|file| file == "broken.jar")
-        }));
-    }
-
-    #[test]
-    fn non_directory_mods_path_is_an_error_not_a_clean_report() {
-        let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::write(&mods, b"not a directory").unwrap();
-
-        let result = analyze_instance_compatibility(&config, &name);
-
-        assert!(result.is_err());
     }
 
     #[test]

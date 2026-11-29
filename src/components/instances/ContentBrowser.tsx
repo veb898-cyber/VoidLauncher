@@ -29,6 +29,8 @@ import {
 import { useSettingsStore } from '../../stores/settingsStore';
 import { batchImportToastType } from '../../lib/localImport';
 import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
+import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
+import { InstallCompatibilityResults } from './InstallCompatibilityResults';
 import { formatBytes } from '../../lib/format';
 import {
   fileProgressPercent,
@@ -150,35 +152,6 @@ interface Resolution {
   optional: OptionalDep[];
   skipped: SkippedDep[];
   unresolved: UnresolvedDep[];
-}
-
-interface InstallCompatibilityFinding {
-  code: string;
-  status: 'confirmed' | 'potential' | 'unknown';
-  source: string;
-  basis: string;
-  explanation: string;
-  affectedFiles: string[];
-  affectedModIds: string[];
-}
-interface InstallCompatibility {
-  report: {
-    complete: boolean;
-    filesAnalyzed: number;
-    findings: InstallCompatibilityFinding[];
-    candidateMetadataWarnings: {
-      candidateName: string;
-      issue:
-        | 'invalidPlanMetadata'
-        | 'providerLookupFailed'
-        | 'candidateUnavailable'
-        | 'invalidChecksum'
-        | 'downloadOrChecksumFailed'
-        | 'cacheUnavailable'
-        | 'cachePublishFailed';
-    }[];
-  };
-  snapshotFingerprint: string;
 }
 
 /** A hung resolver must not block the confirm view forever: after this
@@ -1114,14 +1087,16 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     }));
     setInstallCompatibilityBusy(true);
     try {
-      const result = await invoke<InstallCompatibility>('cmd_analyze_install_compatibility', {
+      const payload = await invoke<unknown>('cmd_analyze_install_compatibility', {
         instanceName,
         candidates,
       });
-      if (requestId === installCompatibilityReqRef.current) setInstallCompatibility(result);
+      const validation = validateInstallCompatibility(payload);
+      if (!validation.ok) throw new Error(validation.error);
+      if (requestId === installCompatibilityReqRef.current) setInstallCompatibility(validation.value);
     } catch (error: any) {
       if (requestId === installCompatibilityReqRef.current) {
-        setInstallCompatibilityError(error?.toString?.() ?? String(error));
+        setInstallCompatibilityError(error instanceof Error ? error.message : String(error));
       }
     } finally {
       if (requestId === installCompatibilityReqRef.current) setInstallCompatibilityBusy(false);
@@ -1642,46 +1617,12 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             </div>
             {installCompatibilityBusy && <p>{t('content.install_compat_checking')}</p>}
             {installCompatibilityError && <p role="alert">{t('content.install_compat_error', { error: installCompatibilityError })}</p>}
-            {installCompatibility && (() => {
-              const findings = installCompatibility.report.findings;
-              const confirmedCount = findings.filter((item) => item.status === 'confirmed').length;
-              const potentialCount = findings.filter((item) => item.status === 'potential').length;
-              const unknownCount = findings.filter((item) => item.status === 'unknown').length;
-              return <>
-                <p>{t('content.install_compat_summary', {
-                  confirmed: String(confirmedCount), potential: String(potentialCount), unknown: String(unknownCount),
-                })}</p>
-                <details>
-                  <summary>{t('content.install_compat_details', { count: String(findings.length) })}</summary>
-                  {findings.length === 0 && installCompatibility.report.complete
-                    ? <p>{t('content.install_compat_clean')}</p>
-                    : findings.map((finding, index) => <article key={`${finding.code}-${index}`} className="content-compatibility-review__finding">
-                      <strong>{t(`content.install_compat_${finding.status}`)}</strong>
-                      <p>{finding.explanation}</p>
-                      <small>{t('content.install_compat_context', {
-                        files: finding.affectedFiles.join(', ') || '—',
-                        ids: finding.affectedModIds.join(', ') || '—',
-                      })}</small>
-                      <details><summary>{t('content.install_compat_why')}</summary><p>{finding.basis}</p></details>
-                    </article>)}
-                  {!installCompatibility.report.complete && <p role="status">{t('content.install_compat_incomplete')}</p>}
-                  {installCompatibility.report.candidateMetadataWarnings.length > 0 && (
-                    <ul className="content-compatibility-review__metadata-warnings">
-                      {installCompatibility.report.candidateMetadataWarnings.map((warning, index) => (
-                        <li key={`${warning.candidateName}-${index}`}>
-                          <strong>{warning.candidateName}:</strong>{' '}
-                          {t(`content.install_compat_metadata_${warning.issue}`)}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </details>
-                {confirmedCount > 0 && <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginTop: 'var(--space-sm)' }}>
-                  <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => setAllowConfirmedConflicts(event.target.checked)} />
-                  <span>{t('content.install_compat_override')}</span>
-                </label>}
-              </>;
-            })()}
+            {installCompatibility && <InstallCompatibilityResults
+              report={installCompatibility.report}
+              candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
+              allowConfirmedConflicts={allowConfirmedConflicts}
+              onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}
+            />}
           </section>
           {direct.length > 0 && (
             <div style={{ marginBottom: 'var(--space-lg)' }}>
