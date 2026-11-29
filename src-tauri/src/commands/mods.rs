@@ -2670,6 +2670,14 @@ struct DownloadToFolderOutcome {
     replaced_file: Option<String>,
 }
 
+struct StagedInstallFile(PathBuf);
+
+impl Drop for StagedInstallFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Install the reviewed batch under one instance reservation. Each successful
 /// item advances the expected snapshot; any unrelated change stops remaining
 /// items before their transaction begins.
@@ -2986,11 +2994,14 @@ async fn download_to_folder_inner(
     if let Some(base) = dest_dir.parent() {
         crate::import::ensure_no_reparse_points(base, &dest).map_err(|e| e.to_string())?;
     }
-    // A pre-existing file at this exact name may be untracked (another
-    // project, a manual drop). It is parked below together with the tracked
-    // old file so a failed download or sidecar write can restore whichever
-    // content the user had before this attempt.
-    let dest_existed = dest.exists();
+    // Download beside the destination so it stays on the same volume for the
+    // final atomic rename. The hidden, non-JAR staging name is not part of the
+    // reviewed mod snapshot and is removed on every ordinary error path.
+    let staging = dest_dir.join(format!(
+        ".voidlauncher-install-{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _staging_cleanup = StagedInstallFile(staging.clone());
     if let Some(expected) = expected_mod_snapshot.as_deref() {
         let instance =
             instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
@@ -3003,27 +3014,10 @@ async fn download_to_folder_inner(
             );
         }
     }
-    // Park the tracked old file and any untracked file already occupying the
-    // new name. A later sidecar failure must be able to restore both, not just
-    // the file the sidecar index knew about.
-    let mut stashed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let Some(ref raw) = old_filename {
-        stashed.extend(crate::instances::stash_old_content_files(&dest_dir, raw)?);
-    }
-    if dest.exists() {
-        match crate::instances::stash_old_content_files(&dest_dir, &final_name) {
-            Ok(more) => stashed.extend(more),
-            Err(error) => {
-                crate::instances::restore_stashed_files(&stashed);
-                return Err(error);
-            }
-        }
-    }
-
     let downloaded = {
         let _progress_guard = request_id
             .as_deref()
-            .map(|id| download::register_file_progress_id(&dest, id));
+            .map(|id| download::register_file_progress_id(&staging, id));
 
         async {
             match resolved.provider {
@@ -3033,11 +3027,11 @@ async fn download_to_folder_inner(
                         .as_deref()
                         .ok_or("Modrinth metadata has no download URL")?;
                     if let Some(size) = resolved.size {
-                        download::download_file_sized_verified(url, &dest, &resolved.hash, size)
+                        download::download_file_sized_verified(url, &staging, &resolved.hash, size)
                             .await
                             .map_err(|e| e.to_string())?;
                     } else {
-                        download::download_file_verified(url, &dest, &resolved.hash)
+                        download::download_file_verified(url, &staging, &resolved.hash)
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -3059,7 +3053,7 @@ async fn download_to_folder_inner(
                         &resolved.file_name,
                         &resolved.hash,
                         resolved.size,
-                        &dest,
+                        &staging,
                         &curseforge_api_key,
                     )
                     .await
@@ -3072,40 +3066,76 @@ async fn download_to_folder_inner(
         .await
     };
     if let Err(e) = downloaded {
-        // The pipeline never publishes unverified bytes. Any pre-existing
-        // target was parked above, so removing only a newly created
-        // destination is safe; restore_stashed_files puts back the parked
-        // content (tracked old file and/or untracked same-name file).
-        if !dest_existed {
-            let _ = std::fs::remove_file(&dest);
-        }
-        crate::instances::restore_stashed_files(&stashed);
+        let _ = std::fs::remove_file(&staging);
         return Err(e);
+    }
+    // The network wait happened while the installed set was untouched. Check
+    // again immediately before parking any installed files or publishing the
+    // verified candidate.
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            let _ = std::fs::remove_file(&staging);
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
     }
     // A verified file is only a successful install once its metadata is
     // recorded. If the sidecar cannot be written, commit_verified_install
     // removes this file and restores the parked old file(s) and sidecar bytes.
     let hash = resolved
         .sha1
-        .or_else(|| download::hash_file_sha1(&dest).ok());
+        .or_else(|| download::hash_file_sha1(&staging).ok());
     let installed_sha256 = match resolved
         .hash
-        .verify_file(&dest)
+        .verify_file(&staging)
         .map_err(|e| e.to_string())
         .and_then(|matches| {
             if matches {
-                download::hash_file_sha256(&dest).map_err(|e| e.to_string())
+                download::hash_file_sha256(&staging).map_err(|e| e.to_string())
             } else {
                 Err("Verified install file changed before it could be committed".to_string())
             }
         }) {
         Ok(digest) => digest,
         Err(error) => {
-            let _ = std::fs::remove_file(&dest);
-            crate::instances::restore_stashed_files(&stashed);
+            let _ = std::fs::remove_file(&staging);
             return Err(error);
         }
     };
+    // Park both the tracked old file and any untracked file already occupying
+    // the new name only after the candidate is downloaded and verified.
+    let mut stashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(ref raw) = old_filename {
+        match crate::instances::stash_old_content_files(&dest_dir, raw) {
+            Ok(files) => stashed.extend(files),
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                crate::instances::restore_stashed_files(&stashed);
+                return Err(error);
+            }
+        }
+    }
+    if dest.exists() {
+        match crate::instances::stash_old_content_files(&dest_dir, &final_name) {
+            Ok(more) => stashed.extend(more),
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                crate::instances::restore_stashed_files(&stashed);
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_file(&staging);
+        crate::instances::restore_stashed_files(&stashed);
+        return Err(format!("Failed to publish verified content: {error}"));
+    }
     let replaced_file = old_filename.clone();
     commit_verified_install(
         &dest_dir,
