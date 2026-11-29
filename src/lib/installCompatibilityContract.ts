@@ -25,7 +25,7 @@ export interface CandidateMetadataWarning {
   issue: CandidateMetadataIssue;
 }
 
-export type PreInstallFindingKind = 'duplicate' | 'dependency' | 'incompatibility' | 'loader' | 'metadata' | 'other';
+export type PreInstallFindingKind = 'duplicate' | 'dependency' | 'missingDependency' | 'incompatibility' | 'loader' | 'metadata' | 'other';
 export interface PreInstallMod {
   name: string;
   role: 'candidate' | 'installed';
@@ -60,7 +60,7 @@ const metadataIssues = new Set<CandidateMetadataIssue>([
   'cacheUnavailable',
   'cachePublishFailed',
 ]);
-const preInstallKinds = new Set<PreInstallFindingKind>(['duplicate', 'dependency', 'incompatibility', 'loader', 'metadata', 'other']);
+const preInstallKinds = new Set<PreInstallFindingKind>(['duplicate', 'dependency', 'missingDependency', 'incompatibility', 'loader', 'metadata', 'other']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

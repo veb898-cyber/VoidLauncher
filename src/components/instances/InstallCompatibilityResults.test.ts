@@ -80,6 +80,9 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_kind_loader',
       'content.install_compat_role_candidate',
       'content.install_compat_role_installed',
+      'content.install_compat_dependency_mismatch',
+      'content.install_compat_unknown_version',
+      'content.install_compat_missing_dependency',
     ] as const;
 
     for (const key of keys) {
@@ -146,10 +149,10 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('<details class="content-compatibility-review__details">');
     expect(html).not.toContain('<details class="content-compatibility-review__details" open');
     expect(html).toContain('<summary>More details</summary>');
-    expect(html).toContain('A dependency requirement may not be satisfied.');
-    expect(html).toContain('Example Mod (1.2) — selected');
-    expect(html).toContain('Installed Library (2.0) — installed');
-    expect(html).toContain('&gt;= 2.0');
+    expect(html).toContain('Example Mod requires Installed Library version &gt;= 2.0 or a compatible version, but 2.0 is installed.');
+    expect(html.match(/Example Mod requires Installed Library/g)).toHaveLength(1);
+    expect(html).not.toContain('Related to:');
+    expect(html).not.toContain('Involved mods:');
     expect(html).not.toContain('example_internal_id');
     expect(html).not.toContain('dependency_requirement_mismatch');
     expect(html).not.toContain('sensitive-snapshot-hash');
@@ -161,6 +164,35 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('Conflicts detected');
     expect(html).not.toContain('Example Mod (1.2)');
     expect(html).not.toContain('More details');
+  });
+
+  it('keeps independent dependency relations separate and renders unknown without a guessed target', () => {
+    const html = renderResult([
+      finding('confirmed'),
+      finding('confirmed'),
+    ], true, false, [
+      { status: 'confirmed', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
+      { status: 'confirmed', kind: 'dependency', source: { name: 'Mod C', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod D', role: 'candidate', versions: ['2'] }], participants: [], requirement: '>= 4' },
+    ]);
+    expect(html).toContain('Mod A requires Mod B');
+    expect(html).toContain('Mod C requires Mod D');
+    expect(html).not.toContain('Mod A requires Mod D');
+    expect(html).not.toContain('Mod C requires Mod B');
+
+    const unknown = renderResult([finding('unknown')], true, false, [
+      { status: 'unknown', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null },
+    ]);
+    expect(unknown).toContain('A dependency requirement may not be satisfied.');
+    expect(unknown).not.toContain('requires Installed Library');
+  });
+
+  it('describes a missing required dependency without inventing a provider pair', () => {
+    const html = renderResult([finding('confirmed')], true, false, [
+      { status: 'confirmed', kind: 'missingDependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [], participants: [], requirement: '>= 2' },
+    ]);
+    expect(html).toContain('Mod A requires a dependency that is not installed and is not present in the resolved install plan.');
+    expect(html).not.toContain('Installed Library');
+    expect(html).not.toContain('internal');
   });
 
   it('shows candidate verification warnings only inside the collapsed details', () => {

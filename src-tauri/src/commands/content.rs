@@ -152,6 +152,7 @@ pub struct PreInstallFinding {
 pub enum PreInstallFindingKind {
     Duplicate,
     Dependency,
+    MissingDependency,
     Incompatibility,
     Loader,
     Metadata,
@@ -598,11 +599,15 @@ fn build_pre_install_findings(
                 .collect();
             affected.sort_by(|a, b| a.0.cmp(b.0));
             affected.dedup_by(|a, b| a.0 == b.0);
-            let participants = merge_pre_install_mods(
-                affected.iter().map(|(filename, _)| filename.as_str()),
-                &display,
-                &display_identity,
-            );
+            let participants = if finding.dependency.is_some() {
+                Vec::new()
+            } else {
+                merge_pre_install_mods(
+                    affected.iter().map(|(filename, _)| filename.as_str()),
+                    &display,
+                    &display_identity,
+                )
+            };
             let provider_names: HashSet<_> = finding
                 .dependency
                 .as_ref()
@@ -616,6 +621,8 @@ fn build_pre_install_findings(
                 .collect();
             let source = if finding.code == "duplicate_mod_id" {
                 None
+            } else if let Some(dependency) = finding.dependency.as_ref() {
+                display.get(&dependency.owner_filename).cloned()
             } else {
                 finding
                     .affected_files
@@ -631,7 +638,6 @@ fn build_pre_install_findings(
                     detail
                         .providers
                         .iter()
-                        .filter(|provider| finding.affected_files.contains(&provider.filename))
                         .map(|provider| provider.filename.as_str()),
                     &display,
                     &display_identity,
@@ -653,9 +659,10 @@ fn build_pre_install_findings(
             };
             let kind = match finding.code.as_str() {
                 "duplicate_mod_id" => PreInstallFindingKind::Duplicate,
-                "missing_dependency"
-                | "dependency_requirement_mismatch"
-                | "dependency_disabled" => PreInstallFindingKind::Dependency,
+                "missing_dependency" => PreInstallFindingKind::MissingDependency,
+                "dependency_requirement_mismatch" | "dependency_disabled" => {
+                    PreInstallFindingKind::Dependency
+                }
                 "dependency_version_mismatch"
                 | "dependency_version_unknown"
                 | "dependency_version_unverified"
@@ -1952,6 +1959,73 @@ mod tests {
             .iter()
             .any(|participant| participant.versions == ["1.0", "2.0"]));
         assert!(findings[0].related.is_empty());
+    }
+
+    #[test]
+    fn pre_install_dependency_relation_uses_owner_and_exact_provider_not_aggregated_files() {
+        let installed = vec![
+            test_installed_file("sodium.jar", "Sodium"),
+            test_installed_file("voxy.jar", "Voxy"),
+        ];
+        let installed_metadata = vec![
+            test_mod_metadata("sodium.jar", "Sodium", "0.9.2+mc26.3"),
+            test_mod_metadata("voxy.jar", "Voxy", "0.2.20"),
+        ];
+        let candidate_file = InstalledContent {
+            filename: "planned:modrinth:sodium-extra".into(),
+            project_id: Some("sodium-extra".into()),
+            project_name: Some("Sodium Extra".into()),
+            version_number: Some("1.0".into()),
+            ..test_installed_file("unused", "")
+        };
+        let candidate_metadata =
+            test_mod_metadata("planned:modrinth:sodium-extra", "Sodium Extra", "1.0");
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 3,
+            findings: vec![crate::compatibility::CompatibilityFinding {
+                code: "dependency_version_mismatch".into(),
+                status: crate::compatibility::CompatibilityStatus::Confirmed,
+                source: "fabric.mod.json".into(),
+                basis: "version range mismatch".into(),
+                explanation: "Sodium Extra depends on Sodium".into(),
+                affected_files: vec![
+                    "planned:modrinth:sodium-extra".into(),
+                    "sodium.jar".into(),
+                    "voxy.jar".into(),
+                ],
+                affected_mod_ids: vec!["sodium-extra".into(), "sodium".into(), "voxy".into()],
+                dependency: Some(crate::compatibility::DependencyFindingDetail {
+                    owner_filename: "planned:modrinth:sodium-extra".into(),
+                    owner_mod_id: "sodium-extra".into(),
+                    mod_id: "sodium".into(),
+                    kind: "required".into(),
+                    requirement: Some("0.9.4-beta.2+mc26.3".into()),
+                    alternatives: vec![],
+                    providers: vec![crate::compatibility::InstalledModVersion {
+                        filename: "sodium.jar".into(),
+                        version: Some("0.9.2+mc26.3".into()),
+                    }],
+                }),
+            }],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &installed,
+            &installed_metadata,
+            &[(candidate_file, candidate_metadata)],
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "Sodium Extra");
+        assert_eq!(findings[0].related.len(), 1);
+        assert_eq!(findings[0].related[0].name, "Sodium");
+        assert_eq!(findings[0].related[0].versions, ["0.9.2+mc26.3"]);
+        assert_eq!(
+            findings[0].requirement.as_deref(),
+            Some("0.9.4-beta.2+mc26.3")
+        );
+        assert!(findings[0].participants.is_empty());
     }
 
     #[test]

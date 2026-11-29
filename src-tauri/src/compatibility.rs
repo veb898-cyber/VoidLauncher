@@ -37,6 +37,8 @@ pub struct CompatibilityFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DependencyFindingDetail {
+    pub owner_filename: String,
+    pub owner_mod_id: String,
     pub mod_id: String,
     pub kind: String,
     pub requirement: Option<String>,
@@ -286,7 +288,12 @@ pub fn analyze_installed_mods(
                         .unwrap_or_default()
                 };
                 for item in &mut findings[finding_start..] {
-                    item.dependency = Some(dependency_detail(dependency, providers));
+                    item.dependency = Some(dependency_detail(
+                        file.filename.as_str(),
+                        entry.mod_id.as_str(),
+                        dependency,
+                        providers,
+                    ));
                 }
             }
         }
@@ -844,6 +851,8 @@ fn finding(
 }
 
 fn dependency_detail(
+    owner_filename: &str,
+    owner_mod_id: &str,
     dependency: &ModDependencyMetadata,
     providers: &[ActiveMod],
 ) -> DependencyFindingDetail {
@@ -852,6 +861,8 @@ fn dependency_detail(
         .map(|provider| (provider.filename.clone(), provider.version.clone()))
         .collect();
     DependencyFindingDetail {
+        owner_filename: owner_filename.to_string(),
+        owner_mod_id: owner_mod_id.to_string(),
         mod_id: dependency.mod_id.clone(),
         kind: dependency.kind.clone(),
         requirement: dependency.requirement.clone(),

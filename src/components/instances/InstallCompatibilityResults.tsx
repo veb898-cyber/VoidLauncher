@@ -77,17 +77,22 @@ export function InstallCompatibilityResults({
         {groups.map((group) => <section key={group.status} className="content-compatibility-review__group">
           <h4>{t(`content.install_compat_group_${group.status}`)}</h4>
           {group.findings.map((finding, index) => <article key={`${group.status}-${index}`} className="content-compatibility-review__finding">
-            <p>{t(`content.install_compat_kind_${finding.kind}`)}</p>
-            {finding.source && <p className="content-compatibility-review__related-mods">{modLabel(finding.source, t)}</p>}
-            {finding.related.length > 0 && <p className="content-compatibility-review__related-mods">
-              <span>{t('content.install_compat_related_to')}</span>{' '}{finding.related.map((mod) => modLabel(mod, t)).join(' · ')}
-            </p>}
-            {finding.participants.length > 1 && <p className="content-compatibility-review__related-mods">
-              <span>{t('content.install_compat_group_participants')}</span>{' '}{finding.participants.map((mod) => modLabel(mod, t)).join(' · ')}
-            </p>}
-            {finding.requirement && <p className="content-compatibility-review__related-mods">
-              <span>{t('content.install_compat_requirement')}</span>{' '}{finding.requirement}
-            </p>}
+            {finding.kind === 'missingDependency' && finding.source
+              ? <p>{t('content.install_compat_missing_dependency', { source: finding.source.name })}</p>
+              : finding.kind === 'dependency' && finding.status !== 'unknown' && finding.source && finding.related.length === 1
+              ? <p>{t('content.install_compat_dependency_mismatch', {
+                source: finding.source.name,
+                target: finding.related[0].name,
+                required: finding.requirement || t('content.install_compat_unknown_version'),
+                installed: finding.related[0].versions.join(', ') || t('content.install_compat_unknown_version'),
+              })}</p>
+              : <>
+                <p>{t(`content.install_compat_kind_${finding.kind}`)}</p>
+                {finding.source && <p className="content-compatibility-review__related-mods">{modLabel(finding.source, t)}</p>}
+                {finding.related.length > 0 && <p className="content-compatibility-review__related-mods">{finding.related.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
+                {finding.participants.length > 1 && <p className="content-compatibility-review__related-mods">{finding.participants.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
+                {finding.requirement && <p className="content-compatibility-review__related-mods">{t('content.install_compat_requirement')} {finding.requirement}</p>}
+              </>}
           </article>)}
         </section>)}
 
