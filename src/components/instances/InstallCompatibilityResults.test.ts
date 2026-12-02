@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { useLanguageStore } from '../../stores/languageStore';
 import { en } from '../../lib/i18n/en';
 import { ru } from '../../lib/i18n/ru';
+import { t } from '../../lib/i18n';
 import type { InstallCompatibility, InstallCompatibilityFinding, PreInstallFinding } from '../../lib/installCompatibilityContract';
 import { InstallCompatibilityResults } from './InstallCompatibilityResults';
 
@@ -83,12 +84,19 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_dependency_mismatch',
       'content.install_compat_unknown_version',
       'content.install_compat_missing_dependency',
+      'content.install_compat_missing_dependency_potential',
       'content.install_compat_title_update',
       'content.install_compat_title_potential',
+      'content.install_compat_title_incompatibility',
       'content.install_compat_action_update',
       'content.install_compat_action_selected',
       'content.install_compat_dependency_potential_installed',
       'content.install_compat_dependency_potential_selected',
+      'content.install_compat_incompatibility_selected',
+      'content.install_compat_incompatibility_installed',
+      'content.install_compat_incompatibility_installed_source',
+      'content.install_compat_incompatibility_mixed',
+      'content.install_compat_incompatibility_potential',
       'content.install_compat_override_warning',
     ] as const;
 
@@ -169,6 +177,35 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('mod dependency details contain an internal identifier');
   });
 
+  it('explains the real Sodium Extra to Sodium version mismatch in English and Russian without Voxy', () => {
+    const relation: PreInstallFinding = {
+      status: 'confirmed',
+      kind: 'dependency',
+      source: { name: 'Sodium Extra', role: 'candidate', versions: ['1.0'] },
+      related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2+mc26.3'] }],
+      participants: [
+        { name: 'Sodium Extra', role: 'candidate', versions: ['1.0'] },
+        { name: 'Sodium', role: 'installed', versions: ['0.9.2+mc26.3'] },
+        { name: 'Voxy', role: 'installed', versions: ['0.2.20'] },
+      ],
+      requirement: '0.9.4-beta.2+mc26.3',
+    };
+    const reportFinding = finding('confirmed');
+    const english = renderResult([reportFinding], true, false, [relation]);
+    expect(english).toContain('Update Sodium');
+    expect(english).toContain('Sodium Extra requires Sodium version 0.9.4-beta.2+mc26.3 or a compatible version, but 0.9.2+mc26.3 is installed.');
+    expect(english).toContain('Update Sodium or choose a different version of Sodium Extra.');
+    expect(english).not.toContain('Voxy');
+
+    useLanguageStore.setState({ language: 'ru' });
+    expect(t('content.install_compat_title_update', { name: 'Sodium' })).toBe('Нужно обновить Sodium');
+    expect(t('content.install_compat_dependency_mismatch', {
+      source: 'Sodium Extra', target: 'Sodium', required: '0.9.4-beta.2+mc26.3', installed: '0.9.2+mc26.3',
+    })).toBe('Sodium Extra требует Sodium версии 0.9.4-beta.2+mc26.3 или совместимой, но установлена версия 0.9.2+mc26.3.');
+    expect(t('content.install_compat_action_update', { target: 'Sodium', source: 'Sodium Extra' }))
+      .toBe('Обновите Sodium или выберите другую версию Sodium Extra.');
+  });
+
   it('excludes installed-only findings when no candidate-attributed details exist', () => {
     const html = renderResult([finding('confirmed')], true, false, []);
     expect(html).toContain('Compatibility problem found');
@@ -184,6 +221,38 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('We could not confirm whether the installed version (2) will work.');
     expect(html).not.toContain('but 2 is installed');
     expect(html).not.toContain('Update Library B');
+    expect(html).not.toContain('choose a different version of Mod A');
+  });
+
+  it('explains two selected incompatible mods without recommending an update', () => {
+    const html = renderResult([finding('confirmed')], true, false, [{
+      status: 'confirmed',
+      kind: 'incompatibility',
+      source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
+      related: [{ name: 'Mod B', role: 'candidate', versions: ['2'] }],
+      participants: [],
+      requirement: null,
+    }]);
+    expect(html).toContain('These mods are marked as incompatible');
+    expect(html).toContain('Both Mod A and Mod B are selected for installation and are marked as incompatible.');
+    expect(html).toContain('Both Mod A and Mod B are selected for installation');
+    expect(html).not.toContain('installed');
+    expect(html).not.toContain('Update Mod');
+  });
+
+  it('describes a potential mod incompatibility as unconfirmed', () => {
+    const html = renderResult([finding('potential')], true, false, [{
+      status: 'potential',
+      kind: 'incompatibility',
+      source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
+      related: [{ name: 'Mod B', role: 'candidate', versions: ['2'] }],
+      participants: [],
+      requirement: null,
+    }]);
+    expect(html).toContain('Compatibility needs checking');
+    expect(html).toContain('may not work together, but this could not be confirmed');
+    expect(html).not.toContain('marked as incompatible');
+    expect(html).not.toContain('Update Mod');
   });
 
   it('keeps independent dependency relations separate and renders unknown without a guessed target', () => {
@@ -205,15 +274,32 @@ describe('InstallCompatibilityResults', () => {
     ]);
     expect(unknown).toContain('There is not enough information about Mod A to confirm it will work with this instance.');
     expect(unknown).not.toContain('requires Installed Library');
+    expect(unknown).not.toContain('Update ');
   });
 
   it('describes a missing required dependency without inventing a provider pair', () => {
     const html = renderResult([finding('confirmed')], true, false, [
       { status: 'confirmed', kind: 'missingDependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [], participants: [], requirement: '>= 2' },
     ]);
-    expect(html).toContain('Mod A needs another mod to work, but that mod is neither installed nor selected for this installation.');
+    expect(html).toContain('Mod A needs another mod to work, but its name is missing from the mod data. It is neither installed nor selected for this installation.');
     expect(html).not.toContain('Installed Library');
+    expect(html).not.toContain('Update ');
     expect(html).not.toContain('internal');
+  });
+
+  it('does not state that a required mod is missing when the analysis is only potential', () => {
+    const html = renderResult([finding('potential')], true, false, [{
+      status: 'potential',
+      kind: 'missingDependency',
+      source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
+      related: [],
+      participants: [],
+      requirement: null,
+    }]);
+    expect(html).toContain('Compatibility needs checking');
+    expect(html).toContain('Mod A may need another mod to work, but the available information is not enough to confirm whether it is missing.');
+    expect(html).not.toContain('A required mod is missing');
+    expect(html).not.toContain('Update ');
   });
 
   it('shows candidate verification warnings only inside the collapsed details', () => {

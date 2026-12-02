@@ -56,7 +56,7 @@ export function InstallCompatibilityResults({
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
   const visibleFindings = groupFindings(preInstallFindings);
   const primaryFindings = visibleFindings.filter((finding) =>
-    finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.status === 'unknown'
+    finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.kind === 'incompatibility' || finding.status === 'unknown'
   );
   const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
   const statusGroups: InstallCompatibilityFinding['status'][] = ['confirmed', 'potential', 'unknown'];
@@ -79,11 +79,24 @@ export function InstallCompatibilityResults({
       {primaryFindings.map((finding, index) => {
         const source = finding.source;
         const target = finding.related[0];
-        const heading = finding.kind === 'missingDependency'
-          ? t('content.install_compat_title_missing')
-          : finding.status === 'unknown'
-            ? t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })
-            : finding.kind === 'dependency' && finding.status === 'confirmed' && target?.role === 'installed'
+        const allRelatedCandidates = finding.related.every((mod) => mod.role === 'candidate');
+        const allRelatedInstalled = finding.related.every((mod) => mod.role === 'installed');
+        const incompatibilityMessage = finding.status === 'potential'
+          ? 'content.install_compat_incompatibility_potential'
+          : source?.role === 'candidate' && allRelatedCandidates
+            ? 'content.install_compat_incompatibility_selected'
+            : source?.role === 'candidate' && allRelatedInstalled
+              ? 'content.install_compat_incompatibility_installed'
+              : source?.role === 'installed' && allRelatedCandidates
+                ? 'content.install_compat_incompatibility_installed_source'
+                : 'content.install_compat_incompatibility_mixed';
+        const heading = finding.status === 'unknown'
+          ? t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })
+          : finding.kind === 'missingDependency'
+            ? t(finding.status === 'confirmed' ? 'content.install_compat_title_missing' : 'content.install_compat_title_potential')
+          : finding.kind === 'incompatibility'
+            ? t(finding.status === 'potential' ? 'content.install_compat_title_potential' : 'content.install_compat_title_incompatibility')
+          : finding.kind === 'dependency' && finding.status === 'confirmed' && target?.role === 'installed'
               ? t('content.install_compat_title_update', { name: target.name })
               : finding.kind === 'dependency'
                 ? t(finding.status === 'potential' ? 'content.install_compat_title_potential' : 'content.install_compat_title_pair')
@@ -107,8 +120,15 @@ export function InstallCompatibilityResults({
                 required: finding.requirement || t('content.install_compat_unknown_version'),
                 installed: target.versions.join(', ') || t('content.install_compat_unknown_version'),
               })}</p>
-            : finding.kind === 'missingDependency' && source
+            : finding.kind === 'incompatibility' && source && target && finding.status !== 'unknown'
+              ? <p>{t(incompatibilityMessage, {
+                source: source.name,
+                target: finding.related.map((mod) => mod.name).join(', '),
+              })}</p>
+            : finding.kind === 'missingDependency' && source && finding.status === 'confirmed'
               ? <p>{t('content.install_compat_missing_dependency', { source: source.name })}</p>
+            : finding.kind === 'missingDependency' && source && finding.status === 'potential'
+              ? <p>{t('content.install_compat_missing_dependency_potential', { source: source.name })}</p>
               : <p>{t(finding.status === 'unknown' ? 'content.install_compat_unknown_message' : 'content.install_compat_potential_message', { name: source?.name ?? t('content.install_compat_unknown_mod') })}</p>}
         </article>;
       })}
