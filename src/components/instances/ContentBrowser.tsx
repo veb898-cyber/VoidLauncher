@@ -267,6 +267,9 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   const [conflicts, setConflicts] = useState<DepConflict[]>([]);
   const [unresolved, setUnresolved] = useState<UnresolvedDep[]>([]);
   const [installCompatibility, setInstallCompatibility] = useState<InstallCompatibility | null>(null);
+  const installFindings = installCompatibility
+    ? [...installCompatibility.report.findings, ...installCompatibility.preInstallFindings]
+    : null;
   const [installCompatibilityBusy, setInstallCompatibilityBusy] = useState(false);
   const [installCompatibilityError, setInstallCompatibilityError] = useState<string | null>(null);
   const [allowConfirmedConflicts, setAllowConfirmedConflicts] = useState(false);
@@ -1106,7 +1109,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   const handleDownloadAll = async () => {
     if (installBusyRef.current) return;
     if (!canInstallAfterCompatibilityReview(
-      installCompatibility?.report.findings ?? null,
+      installFindings,
       installCompatibilityBusy,
       Boolean(installCompatibility?.snapshotFingerprint),
       allowConfirmedConflicts,
@@ -1493,7 +1496,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               <Check size={14} /> {t('content.download_finished_btn')}
             </Button>
           ) : (
-            <Button onClick={handleDownloadAll} disabled={installing || resolving || !canInstallAfterCompatibilityReview(installCompatibility?.report.findings ?? null, installCompatibilityBusy, Boolean(installCompatibility?.snapshotFingerprint), allowConfirmedConflicts) || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving || installCompatibilityBusy}>
+            <Button onClick={handleDownloadAll} disabled={installing || resolving || !canInstallAfterCompatibilityReview(installFindings, installCompatibilityBusy, Boolean(installCompatibility?.snapshotFingerprint), allowConfirmedConflicts) || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving || installCompatibilityBusy}>
               <Download size={14} /> {t('common.install')}
             </Button>
           )}

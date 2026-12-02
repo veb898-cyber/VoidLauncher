@@ -6,7 +6,8 @@ import type {
   PreInstallFinding,
   PreInstallMod,
 } from '../../lib/installCompatibilityContract';
-import { getPresentationStatus, groupPreInstallFindings, type PresentedCompatibilityFinding } from '../../lib/installCompatibilityPresentation';
+import { groupPreInstallFindings, type PresentedCompatibilityFinding } from '../../lib/installCompatibilityPresentation';
+import { getInstallFindingPolicy } from '../../lib/installCompatibilityPolicy';
 import type { MessageKey } from '../../lib/i18n/en';
 
 interface Props {
@@ -23,9 +24,9 @@ function hasPotentialRisk(
   report: InstallCompatibility['report'],
   preInstallFindings: PreInstallFinding[],
 ): boolean {
-  return report.findings.some((finding) => finding.status === 'potential'
-    || (finding.status === 'confirmed' && finding.code === 'duplicate_mod_id'))
-    || preInstallFindings.some((finding) => getPresentationStatus(finding) === 'potential');
+  return [...report.findings, ...preInstallFindings].some(
+    (finding) => getInstallFindingPolicy(finding).presentationStatus === 'potential',
+  );
 }
 
 function getReviewStatus(
@@ -33,9 +34,9 @@ function getReviewStatus(
   preInstallFindings: PreInstallFinding[],
   warnings: CandidateMetadataWarning[],
 ): ReviewStatus {
-  const hasConfirmedIncompatibility = report.findings.some(
-    (finding) => finding.status === 'confirmed' && finding.code !== 'duplicate_mod_id',
-  ) || preInstallFindings.some((finding) => getPresentationStatus(finding) === 'confirmed');
+  const hasConfirmedIncompatibility = [...report.findings, ...preInstallFindings].some(
+    (finding) => getInstallFindingPolicy(finding).requiresOverride,
+  );
   const hasPotential = hasPotentialRisk(report, preInstallFindings);
   if (hasConfirmedIncompatibility) return 'confirmed';
   if (hasPotential) return 'potential';

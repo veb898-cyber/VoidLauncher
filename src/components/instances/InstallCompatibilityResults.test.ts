@@ -407,6 +407,32 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('Incompatibility found');
   });
 
+  it('shows duplicate-ID risk and unknown information together without requiring an override', () => {
+    const html = renderResult([
+      finding('confirmed', { code: 'duplicate_mod_id' }),
+      finding('unknown', { code: 'metadata_incomplete' }),
+    ], true, false, [
+      {
+        status: 'confirmed', reason: 'duplicate_mod_id', kind: 'duplicate', source: null,
+        related: [], participants: [
+          { name: 'Mod A', role: 'candidate', versions: ['1.0'] },
+          { name: 'Mod B', role: 'installed', versions: ['2.0'] },
+        ], requirement: null,
+      },
+      {
+        status: 'unknown', reason: 'metadata_incomplete', kind: 'metadata',
+        source: { name: 'Mod C', role: 'candidate', versions: ['1.0'] },
+        related: [], participants: [], requirement: null,
+      },
+    ]);
+
+    expect(html).toContain('data-status="potential"');
+    expect(html).toContain('A compatibility problem is possible, and some other mods could not be checked because information is missing.');
+    expect(html).toContain('Could not verify');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+  });
+
   it('prioritizes confirmed pre-install findings over unknown report findings', () => {
     const preInstallConfirmed: PreInstallFinding = {
       status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'dependency',

@@ -1,8 +1,7 @@
-export type InstallFindingStatus = 'confirmed' | 'potential' | 'unknown';
+import { getInstallFindingPolicy, type InstallPolicyFinding } from './installCompatibilityPolicy';
 
-export interface InstallFindingLike {
-  status: InstallFindingStatus;
-}
+export type InstallFindingStatus = InstallPolicyFinding['status'];
+export type InstallFindingLike = InstallPolicyFinding;
 
 /** Only a completed review can authorize the existing install transaction. */
 export function canInstallAfterCompatibilityReview(
@@ -12,5 +11,5 @@ export function canInstallAfterCompatibilityReview(
   allowConfirmed: boolean,
 ): boolean {
   if (analysisBusy || !findings || !hasSnapshot) return false;
-  return allowConfirmed || !findings.some((finding) => finding.status === 'confirmed');
+  return allowConfirmed || !findings.some((finding) => getInstallFindingPolicy(finding).requiresOverride);
 }

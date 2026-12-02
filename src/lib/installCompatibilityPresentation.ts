@@ -1,4 +1,5 @@
 import type { PreInstallFinding, PreInstallMod } from './installCompatibilityContract';
+import { getInstallFindingPolicy } from './installCompatibilityPolicy';
 
 export interface UnknownCompatibilityCause {
   reason: string;
@@ -13,8 +14,7 @@ export interface PresentedCompatibilityFinding extends PreInstallFinding {
 
 /** Duplicate IDs are a confirmed fact, but the resulting launch problem is a risk. */
 export function getPresentationStatus(finding: PreInstallFinding): PreInstallFinding['status'] {
-  if (finding.kind === 'duplicate' && finding.status === 'confirmed') return 'potential';
-  return finding.status;
+  return getInstallFindingPolicy(finding).presentationStatus;
 }
 
 function modKey(mod: PreInstallMod): string {
