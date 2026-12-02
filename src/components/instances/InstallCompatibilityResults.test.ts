@@ -83,6 +83,13 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_dependency_mismatch',
       'content.install_compat_unknown_version',
       'content.install_compat_missing_dependency',
+      'content.install_compat_title_update',
+      'content.install_compat_title_potential',
+      'content.install_compat_action_update',
+      'content.install_compat_action_selected',
+      'content.install_compat_dependency_potential_installed',
+      'content.install_compat_dependency_potential_selected',
+      'content.install_compat_override_warning',
     ] as const;
 
     for (const key of keys) {
@@ -94,9 +101,10 @@ describe('InstallCompatibilityResults', () => {
   it('shows a concise confirmed-conflict status and keeps the explicit override', () => {
     const html = renderResult([finding('confirmed')]);
 
-    expect(html).toContain('Conflicts detected');
-    expect(html).toContain('Some selected mods conflict with mods already installed.');
-    expect(html).toContain('Install despite conflicts');
+    expect(html).toContain('Compatibility problem found');
+    expect(html).toContain('Review what needs updating or changing before you install.');
+    expect(html).toContain('Continue installation despite this warning');
+    expect(html).toContain('The mod may fail to launch or work incorrectly.');
     expect(html).toContain('type="checkbox"');
     expect(html).not.toContain('confirmed ·');
   });
@@ -104,8 +112,8 @@ describe('InstallCompatibilityResults', () => {
   it('shows a potential-warning status without requiring an override', () => {
     const html = renderResult([finding('potential')]);
 
-    expect(html).toContain('Compatibility issues are possible');
-    expect(html).toContain('Potential conflicts were found, but could not be confirmed with certainty.');
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('The mods may not work correctly together, but the exact cause could not be confirmed.');
     expect(html).not.toContain('type="checkbox"');
   });
 
@@ -126,9 +134,9 @@ describe('InstallCompatibilityResults', () => {
     const incomplete = renderResult([], false);
     const metadataUnavailable = renderResult([], true, true);
 
-    expect(unknown).toContain('Compatibility could not be fully checked');
-    expect(incomplete).toContain('Compatibility could not be fully checked');
-    expect(metadataUnavailable).toContain('Compatibility could not be fully checked');
+    expect(unknown).toContain('Could not check compatibility');
+    expect(incomplete).toContain('Could not check compatibility');
+    expect(metadataUnavailable).toContain('Could not check compatibility');
     expect(unknown).not.toContain('No conflicts found');
     expect(incomplete).not.toContain('No conflicts found');
   });
@@ -140,16 +148,18 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('The selected mods passed checks for known conflicts with installed mods.');
   });
 
-  it('keeps details collapsed and shows readable candidate and installed versions', () => {
+  it('shows the actionable version mismatch before any optional details', () => {
     const html = renderResult([
       finding('confirmed', { affectedFiles: ['Example Mod.jar'] }),
       finding('confirmed', { affectedFiles: ['Another Mod.jar'] }),
     ]);
 
-    expect(html).toContain('<details class="content-compatibility-review__details">');
-    expect(html).not.toContain('<details class="content-compatibility-review__details" open');
-    expect(html).toContain('<summary>More details</summary>');
+    expect(html).not.toContain('<details class="content-compatibility-review__details"');
+    expect(html).not.toContain('More details');
     expect(html).toContain('Example Mod requires Installed Library version &gt;= 2.0 or a compatible version, but 2.0 is installed.');
+    expect(html).toContain('Update Installed Library');
+    expect(html).toContain('Update Installed Library or choose a different version of Example Mod.');
+    expect(html.indexOf('Example Mod requires Installed Library')).toBeGreaterThan(-1);
     expect(html.match(/Example Mod requires Installed Library/g)).toHaveLength(1);
     expect(html).not.toContain('Related to:');
     expect(html).not.toContain('Involved mods:');
@@ -161,9 +171,19 @@ describe('InstallCompatibilityResults', () => {
 
   it('excludes installed-only findings when no candidate-attributed details exist', () => {
     const html = renderResult([finding('confirmed')], true, false, []);
-    expect(html).toContain('Conflicts detected');
+    expect(html).toContain('Compatibility problem found');
     expect(html).not.toContain('Example Mod (1.2)');
     expect(html).not.toContain('More details');
+  });
+
+  it('does not describe an unconfirmed dependency as a proven version mismatch', () => {
+    const html = renderResult([finding('potential')], true, false, [
+      { status: 'potential', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Library B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
+    ]);
+    expect(html).toContain('Compatibility needs checking');
+    expect(html).toContain('We could not confirm whether the installed version (2) will work.');
+    expect(html).not.toContain('but 2 is installed');
+    expect(html).not.toContain('Update Library B');
   });
 
   it('keeps independent dependency relations separate and renders unknown without a guessed target', () => {
@@ -175,14 +195,15 @@ describe('InstallCompatibilityResults', () => {
       { status: 'confirmed', kind: 'dependency', source: { name: 'Mod C', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod D', role: 'candidate', versions: ['2'] }], participants: [], requirement: '>= 4' },
     ]);
     expect(html).toContain('Mod A requires Mod B');
-    expect(html).toContain('Mod C requires Mod D');
+    expect(html).toContain('Mod C needs Mod D');
+    expect(html).toContain('Choose compatible versions of both mods.');
     expect(html).not.toContain('Mod A requires Mod D');
     expect(html).not.toContain('Mod C requires Mod B');
 
     const unknown = renderResult([finding('unknown')], true, false, [
       { status: 'unknown', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null },
     ]);
-    expect(unknown).toContain('A dependency requirement may not be satisfied.');
+    expect(unknown).toContain('There is not enough information about Mod A to confirm it will work with this instance.');
     expect(unknown).not.toContain('requires Installed Library');
   });
 
@@ -190,7 +211,7 @@ describe('InstallCompatibilityResults', () => {
     const html = renderResult([finding('confirmed')], true, false, [
       { status: 'confirmed', kind: 'missingDependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [], participants: [], requirement: '>= 2' },
     ]);
-    expect(html).toContain('Mod A requires a dependency that is not installed and is not present in the resolved install plan.');
+    expect(html).toContain('Mod A needs another mod to work, but that mod is neither installed nor selected for this installation.');
     expect(html).not.toContain('Installed Library');
     expect(html).not.toContain('internal');
   });

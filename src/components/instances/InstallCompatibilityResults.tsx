@@ -55,9 +55,13 @@ export function InstallCompatibilityResults({
   const statusDescription = t(`content.install_compat_description_${status}`);
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
   const visibleFindings = groupFindings(preInstallFindings);
+  const primaryFindings = visibleFindings.filter((finding) =>
+    finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.status === 'unknown'
+  );
+  const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
   const statusGroups: InstallCompatibilityFinding['status'][] = ['confirmed', 'potential', 'unknown'];
   const groups = statusGroups.flatMap((findingStatus) => {
-    const matches = visibleFindings.filter((finding) => finding.status === findingStatus);
+    const matches = secondaryFindings.filter((finding) => finding.status === findingStatus);
     return matches.length ? [{ status: findingStatus, findings: matches }] : [];
   });
   const hasDetails = groups.length > 0 || candidateMetadataWarnings.length > 0;
@@ -70,6 +74,45 @@ export function InstallCompatibilityResults({
         <p className="content-compatibility-review__status-description">{statusDescription}</p>
       </div>
     </div>
+
+    {primaryFindings.length > 0 && <section className="content-compatibility-review__detail-list" aria-label={t('content.install_compat_primary_issues')}>
+      {primaryFindings.map((finding, index) => {
+        const source = finding.source;
+        const target = finding.related[0];
+        const heading = finding.kind === 'missingDependency'
+          ? t('content.install_compat_title_missing')
+          : finding.status === 'unknown'
+            ? t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })
+            : finding.kind === 'dependency' && finding.status === 'confirmed' && target?.role === 'installed'
+              ? t('content.install_compat_title_update', { name: target.name })
+              : finding.kind === 'dependency'
+                ? t(finding.status === 'potential' ? 'content.install_compat_title_potential' : 'content.install_compat_title_pair')
+                : t(`content.install_compat_kind_${finding.kind}`);
+        return <article key={`${finding.kind}-${index}`} className="content-compatibility-review__finding">
+          <strong>{heading}</strong>
+          {finding.kind === 'dependency' && source && target && finding.status === 'confirmed'
+            ? <>
+              <p>{t(target.role === 'installed' ? 'content.install_compat_dependency_mismatch' : 'content.install_compat_dependency_selected', {
+                source: source.name,
+                target: target.name,
+                required: finding.requirement || t('content.install_compat_unknown_version'),
+                installed: target.versions.join(', ') || t('content.install_compat_unknown_version'),
+              })}</p>
+              <p>{t(target.role === 'installed' ? 'content.install_compat_action_update' : 'content.install_compat_action_selected', { target: target.name, source: source.name })}</p>
+            </>
+            : finding.kind === 'dependency' && source && target && finding.status === 'potential'
+              ? <p>{t(target.role === 'installed' ? 'content.install_compat_dependency_potential_installed' : 'content.install_compat_dependency_potential_selected', {
+                source: source.name,
+                target: target.name,
+                required: finding.requirement || t('content.install_compat_unknown_version'),
+                installed: target.versions.join(', ') || t('content.install_compat_unknown_version'),
+              })}</p>
+            : finding.kind === 'missingDependency' && source
+              ? <p>{t('content.install_compat_missing_dependency', { source: source.name })}</p>
+              : <p>{t(finding.status === 'unknown' ? 'content.install_compat_unknown_message' : 'content.install_compat_potential_message', { name: source?.name ?? t('content.install_compat_unknown_mod') })}</p>}
+        </article>;
+      })}
+    </section>}
 
     {hasDetails && <details className="content-compatibility-review__details">
       <summary>{t('content.install_compat_details')}</summary>
@@ -108,9 +151,12 @@ export function InstallCompatibilityResults({
       </div>
     </details>}
 
-    {status === 'confirmed' && <label className="content-compatibility-review__override">
-      <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
-      <span>{t('content.install_compat_override')}</span>
-    </label>}
+    {status === 'confirmed' && <div>
+      <label className="content-compatibility-review__override">
+        <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
+        <span>{t('content.install_compat_override')}</span>
+      </label>
+      <p className="content-compatibility-review__override-warning">{t('content.install_compat_override_warning')}</p>
+    </div>}
   </section>;
 }

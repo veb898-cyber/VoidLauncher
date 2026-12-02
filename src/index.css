@@ -3288,6 +3288,11 @@ html:not([data-theme='lg']) .settings-page--active {
   cursor: pointer;
 }
 .content-compatibility-review__override input { flex: 0 0 auto; margin-top: 2px; }
+.content-compatibility-review__override-warning {
+  margin: 4px 0 0 51px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
 .content-compatibility-review__loading {
   display: flex;
   align-items: center;
