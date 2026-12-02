@@ -129,7 +129,7 @@ describe('InstallCompatibilityResults', () => {
     const html = renderResult([finding('potential')]);
 
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('The mods may not work correctly together, but the exact cause could not be confirmed.');
+    expect(html).toContain('Signs of a possible compatibility problem were found, but it could not be confirmed.');
     expect(html).not.toContain('type="checkbox"');
   });
 
@@ -150,11 +150,25 @@ describe('InstallCompatibilityResults', () => {
     const incomplete = renderResult([], false);
     const metadataUnavailable = renderResult([], true, true);
 
-    expect(unknown).toContain('Could not check compatibility');
-    expect(incomplete).toContain('Could not check compatibility');
-    expect(metadataUnavailable).toContain('Could not check compatibility');
+    expect(unknown).toContain('Could not fully check compatibility');
+    expect(unknown).not.toContain('A compatibility problem is possible');
+    expect(unknown).not.toContain('The mods may not work correctly together');
+    expect(incomplete).toContain('Could not fully check compatibility');
+    expect(metadataUnavailable).toContain('Could not fully check compatibility');
     expect(unknown).not.toContain('No conflicts found');
     expect(incomplete).not.toContain('No conflicts found');
+  });
+
+  it('shows an incomplete status when only pre-install findings are unknown', () => {
+    const unknown: PreInstallFinding = {
+      status: 'unknown', reason: 'metadata_incomplete', kind: 'metadata',
+      source: { name: 'Unknown Candidate', role: 'candidate', versions: ['1.0'] },
+      related: [], participants: [], requirement: null,
+    };
+    const html = renderResult([], true, false, [unknown]);
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html).not.toContain('No known compatibility problems found');
   });
 
   it('shows a clean status only when the completed report has no findings', () => {
@@ -334,7 +348,7 @@ describe('InstallCompatibilityResults', () => {
       makeUnknown(emf, 'mod_identity_unknown'),
     ]);
 
-    expect(html).toContain('Could not check compatibility');
+    expect(html).toContain('Could not fully check compatibility');
     expect(html.match(/\[EMF\] Entity Model Features/g)).toHaveLength(1);
     expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
     expect(html).toContain('will be installed as a dependency');
@@ -355,11 +369,110 @@ describe('InstallCompatibilityResults', () => {
     const html = renderResult([finding('confirmed')], true, false, [duplicate, duplicate]);
 
     expect(html.match(/Several mods share the same internal identifier/g)).toHaveLength(1);
-    expect(html).toContain('Minecraft uses this identifier to tell mods apart.');
+    expect(html).toContain('Minecraft uses these identifiers to tell mods apart.');
     for (const name of ['VeinMiner', 'Plasmo Voice', 'Async']) expect(html.match(new RegExp(name, 'g'))).toHaveLength(1);
     expect(html).toContain('selected');
     expect(html).toContain('installed');
     expect(html).not.toContain('duplicate_mod_id');
+    expect(html).toContain('class="content-compatibility-review__participants"');
+    expect(html).toContain('class="content-compatibility-review__participants" role="list"');
+    expect(html).toContain('class="content-compatibility-review__list-marker" aria-hidden="true">•</span>');
+    expect(html).toContain('class="content-compatibility-review__participant-label"');
+  });
+
+  it('treats a confirmed duplicate identifier as a potential launch risk, not a confirmed incompatibility', () => {
+    const participants = [
+      { name: 'VeinMiner', role: 'candidate' as const, versions: ['1.0'] },
+      { name: 'Plasmo Voice', role: 'installed' as const, versions: ['2.0'] },
+      { name: 'Async', role: 'installed' as const, versions: ['1.0'] },
+    ];
+    const html = renderResult([finding('confirmed', { code: 'duplicate_mod_id' })], true, false, [{
+      status: 'confirmed', kind: 'duplicate', reason: 'duplicate_mod_id', source: null,
+      related: [], participants, requirement: null,
+    }]);
+
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('Several mods share the same internal identifier');
+    expect(html).toContain('Sharing one may cause a conflict when the game starts');
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).not.toContain('Incompatibility found');
+  });
+
+  it('keeps a report-only confirmed duplicate identifier at potential severity', () => {
+    const html = renderResult([finding('confirmed', { code: 'duplicate_mod_id' })], true, false, []);
+
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('Signs of a possible compatibility problem were found, but it could not be confirmed.');
+    expect(html).not.toContain('No known compatibility problems found');
+    expect(html).not.toContain('Incompatibility found');
+  });
+
+  it('prioritizes confirmed pre-install findings over unknown report findings', () => {
+    const preInstallConfirmed: PreInstallFinding = {
+      status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'dependency',
+      source: { name: 'Candidate Mod', role: 'candidate', versions: ['1.0'] },
+      related: [{ name: 'Installed Library', role: 'installed', versions: ['1.0'] }],
+      participants: [], requirement: '2.0',
+    };
+    const preInstallUnknown: PreInstallFinding = {
+      status: 'unknown', reason: 'metadata_incomplete', kind: 'metadata',
+      source: { name: 'Unknown Candidate', role: 'candidate', versions: ['1.0'] },
+      related: [], participants: [], requirement: null,
+    };
+    const html = renderResult([finding('unknown')], true, false, [preInstallConfirmed, preInstallUnknown]);
+
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('aria-label="Could not verify"');
+    expect(html).toContain('Could not check Unknown Candidate compatibility');
+  });
+
+  it('places confirmed, potential duplicate-ID risk, and unknown findings in separate groups', () => {
+    const html = renderResult([
+      finding('confirmed'),
+      finding('potential', { code: 'dependency_requirement_unverified' }),
+      finding('unknown'),
+      finding('confirmed', { code: 'duplicate_mod_id' }),
+    ], true, false, [
+      { status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'dependency', source: { name: 'Sodium Extra', role: 'candidate', versions: ['1.0'] }, related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }], participants: [], requirement: '0.9.4' },
+      { status: 'confirmed', reason: 'duplicate_mod_id', kind: 'duplicate', source: null, related: [], participants: [{ name: 'VeinMiner', role: 'candidate', versions: ['1.0'] }, { name: 'Plasmo Voice', role: 'installed', versions: ['2.0'] }], requirement: null },
+      { status: 'potential', reason: 'dependency_version_unverified', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1.0'] }, related: [{ name: 'Mod B', role: 'installed', versions: ['2.0'] }], participants: [], requirement: '>= 3' },
+      { status: 'unknown', reason: 'metadata_incomplete', kind: 'metadata', source: { name: 'ETF', role: 'dependency', versions: ['1.0'] }, related: [], participants: [], requirement: null },
+    ]);
+
+    expect(html.match(/<h4>Confirmed conflicts<\/h4>/g)).toHaveLength(1);
+    expect(html.match(/<h4>Possible conflicts<\/h4>/g)).toHaveLength(1);
+    expect(html.match(/<h4>Could not verify<\/h4>/g)).toHaveLength(1);
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('Could not check ETF compatibility');
+  });
+
+  it('collapses internal unknown causes and does not show unverified version ranges', () => {
+    const html = renderResult([finding('unknown')], true, false, [{
+      status: 'unknown', kind: 'dependency', reason: 'environment_version_unknown',
+      source: { name: 'Mod A', role: 'candidate', versions: ['1.0'] },
+      related: [{ name: 'Library', role: 'installed', versions: [] }], participants: [], requirement: '~26.3',
+    }, {
+      status: 'unknown', kind: 'dependency', reason: 'metadata_incomplete',
+      source: { name: 'Mod A', role: 'candidate', versions: ['1.0'] },
+      related: [], participants: [], requirement: '>=25',
+    }]);
+
+    expect(html.match(/The launcher could not check this mod\. This does not mean it is incompatible\./g)).toHaveLength(1);
+    expect(html).not.toContain('~26.3');
+    expect(html).not.toContain('&gt;=25');
+    expect(html).not.toContain('environment_version_unknown');
+    expect(html).not.toContain('metadata_incomplete');
+    expect(html).not.toContain('Library');
+  });
+
+  it('uses a safe localized name when the analyzer has no display name', () => {
+    const html = renderResult([finding('unknown')], true, false, [{
+      status: 'unknown', kind: 'metadata', reason: 'mod_identity_unknown',
+      source: { name: '', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null,
+    }]);
+
+    expect(html).toContain('Could not check Unknown mod compatibility');
+    expect(html).not.toContain('planned:');
   });
 
   it('separates possible conflicts from unknown checks and preserves confirmed priority', () => {

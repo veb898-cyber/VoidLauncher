@@ -7,7 +7,14 @@ export interface UnknownCompatibilityCause {
 }
 
 export interface PresentedCompatibilityFinding extends PreInstallFinding {
+  presentationStatus: PreInstallFinding['status'];
   unknownCauses: UnknownCompatibilityCause[];
+}
+
+/** Duplicate IDs are a confirmed fact, but the resulting launch problem is a risk. */
+export function getPresentationStatus(finding: PreInstallFinding): PreInstallFinding['status'] {
+  if (finding.kind === 'duplicate' && finding.status === 'confirmed') return 'potential';
+  return finding.status;
 }
 
 function modKey(mod: PreInstallMod): string {
@@ -59,7 +66,7 @@ export function groupPreInstallFindings(findings: PreInstallFinding[]): Presente
           requirement: item.requirement,
         }) === causeKey)) current.unknownCauses.push(cause);
       } else {
-        groups.set(key, { ...finding, unknownCauses: [cause] });
+        groups.set(key, { ...finding, presentationStatus: getPresentationStatus(finding), unknownCauses: [cause] });
       }
       continue;
     }
@@ -72,13 +79,13 @@ export function groupPreInstallFindings(findings: PreInstallFinding[]): Presente
         for (const participant of finding.participants) unique.set(modKey(participant), participant);
         current.participants = [...unique.values()];
       } else {
-        groups.set(key, { ...finding, unknownCauses: [] });
+        groups.set(key, { ...finding, presentationStatus: getPresentationStatus(finding), unknownCauses: [] });
       }
       continue;
     }
 
     const key = findingIdentity(finding);
-    if (!groups.has(key)) groups.set(key, { ...finding, unknownCauses: [] });
+    if (!groups.has(key)) groups.set(key, { ...finding, presentationStatus: getPresentationStatus(finding), unknownCauses: [] });
   }
 
   return [...groups.values()];

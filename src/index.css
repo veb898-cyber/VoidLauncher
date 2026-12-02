@@ -3262,8 +3262,36 @@ html:not([data-theme='lg']) .settings-page--active {
   font-weight: 600;
 }
 .content-compatibility-review__finding {
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__primary-group { min-width: 0; }
+.content-compatibility-review__participants,
+.content-compatibility-review__metadata-warnings {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
   font-size: var(--font-size-xs);
 }
+.content-compatibility-review__participants li,
+.content-compatibility-review__metadata-warnings li {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__list-marker {
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+.content-compatibility-review__participant-label { min-width: 0; overflow-wrap: anywhere; }
 .content-compatibility-review__finding + .content-compatibility-review__finding {
   margin-top: 6px;
   padding-top: 6px;
@@ -3272,13 +3300,6 @@ html:not([data-theme='lg']) .settings-page--active {
 .content-compatibility-review__finding p { margin: 3px 0; }
 .content-compatibility-review__related-mods { color: var(--text-secondary); }
 .content-compatibility-review__related-mods span { font-weight: 600; }
-.content-compatibility-review__metadata-warnings {
-  margin: 0;
-  padding-left: 18px;
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-}
-.content-compatibility-review__metadata-warnings li + li { margin-top: 4px; }
 .content-compatibility-review__override {
   display: flex;
   align-items: flex-start;

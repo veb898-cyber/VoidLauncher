@@ -3,11 +3,10 @@ import { useT } from '../../lib/i18n';
 import type {
   CandidateMetadataWarning,
   InstallCompatibility,
-  InstallCompatibilityFinding,
   PreInstallFinding,
   PreInstallMod,
 } from '../../lib/installCompatibilityContract';
-import { groupPreInstallFindings } from '../../lib/installCompatibilityPresentation';
+import { getPresentationStatus, groupPreInstallFindings, type PresentedCompatibilityFinding } from '../../lib/installCompatibilityPresentation';
 import type { MessageKey } from '../../lib/i18n/en';
 
 interface Props {
@@ -20,19 +19,71 @@ interface Props {
 
 type ReviewStatus = 'confirmed' | 'potential' | 'incomplete' | 'clear';
 
-function getReviewStatus(report: InstallCompatibility['report'], warnings: CandidateMetadataWarning[]): ReviewStatus {
-  if (report.findings.some((finding) => finding.status === 'confirmed')) return 'confirmed';
-  if (report.findings.some((finding) => finding.status === 'potential')) return 'potential';
-  if (!report.complete || warnings.length > 0 || report.findings.some((finding) => finding.status === 'unknown')) return 'incomplete';
+function hasPotentialRisk(
+  report: InstallCompatibility['report'],
+  preInstallFindings: PreInstallFinding[],
+): boolean {
+  return report.findings.some((finding) => finding.status === 'potential'
+    || (finding.status === 'confirmed' && finding.code === 'duplicate_mod_id'))
+    || preInstallFindings.some((finding) => getPresentationStatus(finding) === 'potential');
+}
+
+function getReviewStatus(
+  report: InstallCompatibility['report'],
+  preInstallFindings: PreInstallFinding[],
+  warnings: CandidateMetadataWarning[],
+): ReviewStatus {
+  const hasConfirmedIncompatibility = report.findings.some(
+    (finding) => finding.status === 'confirmed' && finding.code !== 'duplicate_mod_id',
+  ) || preInstallFindings.some((finding) => getPresentationStatus(finding) === 'confirmed');
+  const hasPotential = hasPotentialRisk(report, preInstallFindings);
+  if (hasConfirmedIncompatibility) return 'confirmed';
+  if (hasPotential) return 'potential';
+  if (!report.complete || warnings.length > 0
+    || report.findings.some((finding) => finding.status === 'unknown')
+    || preInstallFindings.some((finding) => finding.status === 'unknown')) return 'incomplete';
   return 'clear';
 }
 
 function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
-  const name = mod.name || t('content.install_compat_unknown_mod');
+  const name = mod.name.trim() || t('content.install_compat_unknown_mod');
   const versions = [...new Set(mod.versions.filter(Boolean))];
   const version = versions.length ? ` (${versions.join(', ')})` : '';
   const role = t(`content.install_compat_role_${mod.role}` as MessageKey);
   return `${name}${version} — ${role}`;
+}
+
+function getUnknownMessages(finding: PresentedCompatibilityFinding): Array<{ key: MessageKey; related: PreInstallMod[] }> {
+  const groups = new Map<MessageKey, Map<string, PreInstallMod>>();
+  for (const cause of finding.unknownCauses) {
+    let key: MessageKey;
+    switch (cause.reason) {
+      case 'loader_compatibility_unknown':
+        key = 'content.install_compat_unknown_reason_loader_compatibility_unknown';
+        break;
+      case 'environment_version_unknown':
+        key = 'content.install_compat_unknown_reason_environment_version_unknown';
+        break;
+      case 'dependency_version_unknown':
+      case 'dependency_version_unverified':
+        key = 'content.install_compat_unknown_reason_dependency_version_unknown';
+        break;
+      case 'incompatibility_unverified':
+        key = 'content.install_compat_unknown_reason_incompatibility_unverified';
+        break;
+      default:
+        key = 'content.install_compat_unknown_general';
+    }
+    const related = groups.get(key) ?? new Map<string, PreInstallMod>();
+    if (key === 'content.install_compat_unknown_reason_dependency_version_unknown') {
+      for (const mod of cause.related) {
+        related.set(JSON.stringify([mod.role, mod.name, [...mod.versions].sort()]), mod);
+      }
+    }
+    groups.set(key, related);
+  }
+  if (groups.size === 0) return [{ key: 'content.install_compat_unknown_general', related: [] }];
+  return [...groups].map(([key, related]) => ({ key, related: [...related.values()] }));
 }
 
 export function InstallCompatibilityResults({
@@ -43,10 +94,12 @@ export function InstallCompatibilityResults({
   onAllowConfirmedConflictsChange,
 }: Props) {
   const t = useT();
-  const status = getReviewStatus(report, candidateMetadataWarnings);
+  const status = getReviewStatus(report, preInstallFindings, candidateMetadataWarnings);
   const statusText = t(`content.install_compat_status_${status}`);
-  const hasPotential = preInstallFindings.some((finding) => finding.status === 'potential');
-  const hasUnknown = preInstallFindings.some((finding) => finding.status === 'unknown');
+  const hasPotential = hasPotentialRisk(report, preInstallFindings);
+  const hasUnknown = !report.complete || candidateMetadataWarnings.length > 0
+    || report.findings.some((finding) => finding.status === 'unknown')
+    || preInstallFindings.some((finding) => finding.status === 'unknown');
   const descriptionKey = status === 'potential' && hasPotential && hasUnknown
     ? 'content.install_compat_description_potential_unknown'
     : `content.install_compat_description_${status}`;
@@ -54,12 +107,17 @@ export function InstallCompatibilityResults({
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
   const visibleFindings = groupPreInstallFindings(preInstallFindings);
   const primaryFindings = visibleFindings.filter((finding) =>
-          finding.kind === 'duplicate' || finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.kind === 'incompatibility' || finding.status === 'unknown'
+    finding.kind === 'duplicate' || finding.kind === 'dependency' || finding.kind === 'missingDependency'
+      || finding.kind === 'incompatibility' || finding.presentationStatus === 'unknown'
   );
   const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
-  const statusGroups: InstallCompatibilityFinding['status'][] = ['confirmed', 'potential', 'unknown'];
+  const statusGroups: PreInstallFinding['status'][] = ['confirmed', 'potential', 'unknown'];
+  const primaryGroups = statusGroups.flatMap((findingStatus) => {
+    const matches = primaryFindings.filter((finding) => finding.presentationStatus === findingStatus);
+    return matches.length ? [{ status: findingStatus, findings: matches }] : [];
+  });
   const groups = statusGroups.flatMap((findingStatus) => {
-    const matches = secondaryFindings.filter((finding) => finding.status === findingStatus);
+    const matches = secondaryFindings.filter((finding) => finding.presentationStatus === findingStatus);
     return matches.length ? [{ status: findingStatus, findings: matches }] : [];
   });
   const hasDetails = groups.length > 0 || candidateMetadataWarnings.length > 0;
@@ -73,8 +131,10 @@ export function InstallCompatibilityResults({
       </div>
     </div>
 
-    {primaryFindings.length > 0 && <section className="content-compatibility-review__detail-list" aria-label={t('content.install_compat_primary_issues')}>
-      {primaryFindings.map((finding, index) => {
+    {primaryGroups.map((group) => <section key={`primary-${group.status}`} className="content-compatibility-review__group content-compatibility-review__primary-group" aria-label={t(`content.install_compat_group_${group.status}`)}>
+      <h4>{t(`content.install_compat_group_${group.status}`)}</h4>
+      <div className="content-compatibility-review__detail-list">
+      {group.findings.map((finding, index) => {
         const source = finding.source;
         const target = finding.related[0];
         const allRelatedCandidates = finding.related.every((mod) => mod.role === 'candidate');
@@ -91,7 +151,7 @@ export function InstallCompatibilityResults({
         const heading = finding.kind === 'duplicate'
           ? t('content.install_compat_title_duplicate')
           : finding.status === 'unknown'
-          ? `${t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })}${source ? ` — ${t(`content.install_compat_role_${source.role}` as MessageKey)}` : ''}`
+          ? `${t('content.install_compat_title_unknown', { name: source?.name.trim() || t('content.install_compat_unknown_mod') })}${source ? ` — ${t(`content.install_compat_role_${source.role}` as MessageKey)}` : ''}`
           : finding.kind === 'missingDependency'
             ? t(finding.status === 'confirmed' ? 'content.install_compat_title_missing' : 'content.install_compat_title_potential')
           : finding.kind === 'incompatibility'
@@ -106,27 +166,17 @@ export function InstallCompatibilityResults({
           {finding.kind === 'duplicate'
             ? <>
               <p>{t('content.install_compat_duplicate_explanation')}</p>
-              <ul>{finding.participants.map((mod) => <li key={`${mod.role}-${mod.name}-${mod.versions.join(',')}`}>{modLabel(mod, t)}</li>)}</ul>
+              <ul className="content-compatibility-review__participants" role="list">{finding.participants.map((mod) => <li key={`${mod.role}-${mod.name}-${mod.versions.join(',')}`}>
+                <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
+                <span className="content-compatibility-review__participant-label">{modLabel(mod, t)}</span>
+              </li>)}</ul>
             </>
             : finding.status === 'unknown' && source
               ? <>
-                <p>{t('content.install_compat_unknown_general')}</p>
-                {finding.unknownCauses.map((cause, causeIndex) => {
-                  const supportedReasons = new Set([
-                    'metadata_unavailable', 'metadata_incomplete', 'mod_identity_unknown',
-                    'loader_compatibility_unknown', 'dependency_side_unknown', 'dependency_kind_unknown',
-                    'environment_version_unknown', 'incompatibility_unverified',
-                    'dependency_version_unknown', 'dependency_version_unverified',
-                  ]);
-                  const reasonKey = supportedReasons.has(cause.reason)
-                    ? `content.install_compat_unknown_reason_${cause.reason}`
-                    : 'content.install_compat_unknown_reason_default';
-                  return <div key={`${cause.reason}-${causeIndex}`}>
-                    <p>{t(reasonKey as MessageKey)}</p>
-                    {cause.related.length > 0 && <p className="content-compatibility-review__related-mods">{cause.related.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
-                    {cause.requirement && <p className="content-compatibility-review__related-mods">{t('content.install_compat_requirement')} {cause.requirement}</p>}
-                  </div>;
-                })}
+                {getUnknownMessages(finding).map(({ key, related }) => <div key={key}>
+                  <p>{t(key)}</p>
+                  {related.length > 0 && <p className="content-compatibility-review__related-mods">{related.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
+                </div>)}
               </>
           : finding.kind === 'dependency' && source && target && finding.status === 'confirmed'
             ? <>
@@ -157,7 +207,8 @@ export function InstallCompatibilityResults({
               : <p>{t(finding.status === 'unknown' ? 'content.install_compat_unknown_message' : 'content.install_compat_potential_message', { name: source?.name ?? t('content.install_compat_unknown_mod') })}</p>}
         </article>;
       })}
-    </section>}
+      </div>
+    </section>)}
 
     {hasDetails && <details className="content-compatibility-review__details">
       <summary>{t('content.install_compat_details')}</summary>
@@ -186,10 +237,13 @@ export function InstallCompatibilityResults({
 
         {candidateMetadataWarnings.length > 0 && <section className="content-compatibility-review__group">
           <h4>{t('content.install_compat_unverified_candidates')}</h4>
-          <ul className="content-compatibility-review__metadata-warnings">
+          <ul className="content-compatibility-review__metadata-warnings" role="list">
             {candidateMetadataWarnings.map((warning, index) => <li key={`${warning.candidateName}-${index}`}>
-              <strong>{warning.candidateName}{warning.candidateVersion ? ` (${warning.candidateVersion})` : ''}:</strong>{' '}
-              {t(`content.install_compat_metadata_${warning.issue}`)}
+              <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
+              <span className="content-compatibility-review__participant-label">
+                <strong>{warning.candidateName}{warning.candidateVersion ? ` (${warning.candidateVersion})` : ''}:</strong>{' '}
+                {t(`content.install_compat_metadata_${warning.issue}`)}
+              </span>
             </li>)}
           </ul>
         </section>}

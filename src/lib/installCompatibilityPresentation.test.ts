@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PreInstallFinding, PreInstallMod } from './installCompatibilityContract';
-import { groupPreInstallFindings } from './installCompatibilityPresentation';
+import { getPresentationStatus, groupPreInstallFindings } from './installCompatibilityPresentation';
 
 const candidate = (name: string): PreInstallMod => ({ name, role: 'candidate', versions: ['1.0'] });
 const installed = (name: string): PreInstallMod => ({ name, role: 'installed', versions: ['2.0'] });
@@ -52,6 +52,17 @@ describe('groupPreInstallFindings', () => {
     expect(confirmed?.participants.filter((participant) => participant.name === 'VeinMiner')).toHaveLength(1);
     expect(confirmed?.participants.find((participant) => participant.name === 'VeinMiner')?.role).toBe('candidate');
     expect(confirmed?.participants.filter((participant) => participant.role === 'installed')).toHaveLength(2);
+    expect(confirmed?.status).toBe('confirmed');
+    expect(confirmed?.presentationStatus).toBe('potential');
+  });
+
+  it('does not promote unknown IDs into a confirmed incompatibility', () => {
+    const duplicate: PreInstallFinding = {
+      status: 'potential', kind: 'duplicate', reason: 'duplicate_mod_id',
+      source: null, related: [], participants: [candidate('Mod A'), installed('Mod B')], requirement: null,
+    };
+    expect(getPresentationStatus(duplicate)).toBe('potential');
+    expect(getPresentationStatus(unknown(candidate('Mod A'), 'metadata_incomplete'))).toBe('unknown');
   });
 
   it('keeps different unknown dependency relationships separate inside their mod grouping', () => {
