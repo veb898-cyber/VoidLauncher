@@ -40,6 +40,7 @@ function renderResult(
     preInstallFindings: preInstallFindings ?? findings.map((item) => ({
       status: item.status,
       kind: item.code === 'loader_mismatch' ? 'loader' : 'dependency',
+      reason: item.code,
       source: { name: 'Example Mod', role: 'candidate', versions: ['1.2'] },
       related: [{ name: 'Installed Library', role: 'installed', versions: ['2.0'] }],
       participants: [],
@@ -64,6 +65,7 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_description_potential',
       'content.install_compat_status_incomplete',
       'content.install_compat_description_incomplete',
+      'content.install_compat_description_potential_unknown',
       'content.install_compat_status_clear',
       'content.install_compat_description_clear',
       'content.install_compat_details',
@@ -80,7 +82,13 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_kind_dependency',
       'content.install_compat_kind_loader',
       'content.install_compat_role_candidate',
+      'content.install_compat_role_dependency',
       'content.install_compat_role_installed',
+      'content.install_compat_title_duplicate',
+      'content.install_compat_duplicate_explanation',
+      'content.install_compat_unknown_general',
+      'content.install_compat_unknown_reason_metadata_incomplete',
+      'content.install_compat_unknown_reason_default',
       'content.install_compat_dependency_mismatch',
       'content.install_compat_unknown_version',
       'content.install_compat_missing_dependency',
@@ -109,8 +117,8 @@ describe('InstallCompatibilityResults', () => {
   it('shows a concise confirmed-conflict status and keeps the explicit override', () => {
     const html = renderResult([finding('confirmed')]);
 
-    expect(html).toContain('Compatibility problem found');
-    expect(html).toContain('Review what needs updating or changing before you install.');
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('Review the details below to see what needs to be updated or changed before installing.');
     expect(html).toContain('Continue installation despite this warning');
     expect(html).toContain('The mod may fail to launch or work incorrectly.');
     expect(html).toContain('type="checkbox"');
@@ -152,7 +160,7 @@ describe('InstallCompatibilityResults', () => {
   it('shows a clean status only when the completed report has no findings', () => {
     const html = renderResult([]);
 
-    expect(html).toContain('No known conflicts found');
+    expect(html).toContain('No known compatibility problems found');
     expect(html).toContain('The selected mods passed checks for known conflicts with installed mods.');
   });
 
@@ -180,6 +188,7 @@ describe('InstallCompatibilityResults', () => {
   it('explains the real Sodium Extra to Sodium version mismatch in English and Russian without Voxy', () => {
     const relation: PreInstallFinding = {
       status: 'confirmed',
+      reason: 'dependency_version_mismatch',
       kind: 'dependency',
       source: { name: 'Sodium Extra', role: 'candidate', versions: ['1.0'] },
       related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2+mc26.3'] }],
@@ -208,14 +217,14 @@ describe('InstallCompatibilityResults', () => {
 
   it('excludes installed-only findings when no candidate-attributed details exist', () => {
     const html = renderResult([finding('confirmed')], true, false, []);
-    expect(html).toContain('Compatibility problem found');
+    expect(html).toContain('Incompatibility found');
     expect(html).not.toContain('Example Mod (1.2)');
     expect(html).not.toContain('More details');
   });
 
   it('does not describe an unconfirmed dependency as a proven version mismatch', () => {
     const html = renderResult([finding('potential')], true, false, [
-      { status: 'potential', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Library B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
+      { status: 'potential', reason: 'dependency_version_unverified', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Library B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
     ]);
     expect(html).toContain('Compatibility needs checking');
     expect(html).toContain('We could not confirm whether the installed version (2) will work.');
@@ -227,6 +236,7 @@ describe('InstallCompatibilityResults', () => {
   it('explains two selected incompatible mods without recommending an update', () => {
     const html = renderResult([finding('confirmed')], true, false, [{
       status: 'confirmed',
+      reason: 'dependency_version_mismatch',
       kind: 'incompatibility',
       source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
       related: [{ name: 'Mod B', role: 'candidate', versions: ['2'] }],
@@ -243,6 +253,7 @@ describe('InstallCompatibilityResults', () => {
   it('describes a potential mod incompatibility as unconfirmed', () => {
     const html = renderResult([finding('potential')], true, false, [{
       status: 'potential',
+      reason: 'dependency_version_unverified',
       kind: 'incompatibility',
       source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
       related: [{ name: 'Mod B', role: 'candidate', versions: ['2'] }],
@@ -260,8 +271,8 @@ describe('InstallCompatibilityResults', () => {
       finding('confirmed'),
       finding('confirmed'),
     ], true, false, [
-      { status: 'confirmed', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
-      { status: 'confirmed', kind: 'dependency', source: { name: 'Mod C', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod D', role: 'candidate', versions: ['2'] }], participants: [], requirement: '>= 4' },
+      { status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod B', role: 'installed', versions: ['2'] }], participants: [], requirement: '>= 3' },
+      { status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'dependency', source: { name: 'Mod C', role: 'candidate', versions: ['1'] }, related: [{ name: 'Mod D', role: 'candidate', versions: ['2'] }], participants: [], requirement: '>= 4' },
     ]);
     expect(html).toContain('Mod A requires Mod B');
     expect(html).toContain('Mod C needs Mod D');
@@ -270,16 +281,16 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('Mod C requires Mod B');
 
     const unknown = renderResult([finding('unknown')], true, false, [
-      { status: 'unknown', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null },
+      { status: 'unknown', reason: 'metadata_incomplete', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null },
     ]);
-    expect(unknown).toContain('There is not enough information about Mod A to confirm it will work with this instance.');
+    expect(unknown).toContain('The launcher could not check this mod. This does not mean it is incompatible.');
     expect(unknown).not.toContain('requires Installed Library');
     expect(unknown).not.toContain('Update ');
   });
 
   it('describes a missing required dependency without inventing a provider pair', () => {
     const html = renderResult([finding('confirmed')], true, false, [
-      { status: 'confirmed', kind: 'missingDependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [], participants: [], requirement: '>= 2' },
+      { status: 'confirmed', reason: 'dependency_version_mismatch', kind: 'missingDependency', source: { name: 'Mod A', role: 'candidate', versions: ['1'] }, related: [], participants: [], requirement: '>= 2' },
     ]);
     expect(html).toContain('Mod A needs another mod to work, but its name is missing from the mod data. It is neither installed nor selected for this installation.');
     expect(html).not.toContain('Installed Library');
@@ -290,6 +301,7 @@ describe('InstallCompatibilityResults', () => {
   it('does not state that a required mod is missing when the analysis is only potential', () => {
     const html = renderResult([finding('potential')], true, false, [{
       status: 'potential',
+      reason: 'dependency_version_unverified',
       kind: 'missingDependency',
       source: { name: 'Mod A', role: 'candidate', versions: ['1'] },
       related: [],
@@ -307,6 +319,56 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('Example Mod');
     expect(html).toContain('More details');
-    expect(html).not.toContain('No known conflicts found');
+    expect(html).not.toContain('No known compatibility problems found');
+  });
+
+  it('renders repeated EMF and ETF unknown findings once per mod while retaining different causes', () => {
+    const emf = { name: '[EMF] Entity Model Features', role: 'candidate' as const, versions: ['2.0'] };
+    const etf = { name: '[ETF] Entity Texture Features', role: 'dependency' as const, versions: ['6.0'] };
+    const makeUnknown = (source: typeof emf | typeof etf, reason: string): PreInstallFinding => ({
+      status: 'unknown', kind: 'metadata', reason, source, related: [], participants: [], requirement: null,
+    });
+    const html = renderResult([finding('unknown')], true, false, [
+      makeUnknown(emf, 'metadata_incomplete'), makeUnknown(emf, 'metadata_incomplete'),
+      makeUnknown(etf, 'metadata_incomplete'), makeUnknown(etf, 'metadata_incomplete'),
+      makeUnknown(emf, 'mod_identity_unknown'),
+    ]);
+
+    expect(html).toContain('Could not check compatibility');
+    expect(html.match(/\[EMF\] Entity Model Features/g)).toHaveLength(1);
+    expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
+    expect(html).toContain('will be installed as a dependency');
+    expect(html).not.toContain('metadata_incomplete');
+    expect(html).not.toContain('mod_identity_unknown');
+  });
+
+  it('explains a confirmed duplicate-ID group and shows each participant role once', () => {
+    const participants = [
+      { name: 'VeinMiner', role: 'candidate' as const, versions: ['1.0'] },
+      { name: 'Plasmo Voice', role: 'installed' as const, versions: ['2.0'] },
+      { name: 'Async', role: 'installed' as const, versions: ['1.0'] },
+    ];
+    const duplicate: PreInstallFinding = {
+      status: 'confirmed', kind: 'duplicate', reason: 'duplicate_mod_id', source: null,
+      related: [], participants, requirement: null,
+    };
+    const html = renderResult([finding('confirmed')], true, false, [duplicate, duplicate]);
+
+    expect(html.match(/Several mods share the same internal identifier/g)).toHaveLength(1);
+    expect(html).toContain('Minecraft uses this identifier to tell mods apart.');
+    for (const name of ['VeinMiner', 'Plasmo Voice', 'Async']) expect(html.match(new RegExp(name, 'g'))).toHaveLength(1);
+    expect(html).toContain('selected');
+    expect(html).toContain('installed');
+    expect(html).not.toContain('duplicate_mod_id');
+  });
+
+  it('separates possible conflicts from unknown checks and preserves confirmed priority', () => {
+    const potentialAndUnknown = renderResult([finding('potential'), finding('unknown')]);
+    expect(potentialAndUnknown).toContain('A compatibility problem is possible');
+    expect(potentialAndUnknown).toContain('some other mods could not be checked');
+
+    const confirmedAndUnknown = renderResult([finding('confirmed'), finding('unknown')]);
+    expect(confirmedAndUnknown).toContain('Incompatibility found');
+    expect(confirmedAndUnknown).toContain('Could not check Example Mod compatibility');
   });
 });

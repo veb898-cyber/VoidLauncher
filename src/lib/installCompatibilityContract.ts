@@ -28,12 +28,14 @@ export interface CandidateMetadataWarning {
 export type PreInstallFindingKind = 'duplicate' | 'dependency' | 'missingDependency' | 'incompatibility' | 'loader' | 'metadata' | 'other';
 export interface PreInstallMod {
   name: string;
-  role: 'candidate' | 'installed';
+  role: 'candidate' | 'dependency' | 'installed';
   versions: string[];
 }
 export interface PreInstallFinding {
   status: InstallCompatibilityStatus;
   kind: PreInstallFindingKind;
+  /** Stable analyzer reason code; presentation-only and never displayed raw. */
+  reason: string;
   source: PreInstallMod | null;
   related: PreInstallMod[];
   participants: PreInstallMod[];
@@ -135,7 +137,7 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
   }
   const parseMod = (item: unknown, path: string): PreInstallMod => {
     if (!isRecord(item)) throw new Error(`Invalid compatibility response: ${path} must be an object.`);
-    if (item.role !== 'candidate' && item.role !== 'installed') throw new Error(`Invalid compatibility response: ${path}.role is unsupported.`);
+    if (item.role !== 'candidate' && item.role !== 'dependency' && item.role !== 'installed') throw new Error(`Invalid compatibility response: ${path}.role is unsupported.`);
     return {
       name: requireString(item.name, `${path}.name`),
       role: item.role,
@@ -152,6 +154,7 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
     return {
       status: item.status,
       kind: item.kind as PreInstallFindingKind,
+      reason: requireString(item.reason, `${path}.reason`),
       source: item.source == null ? null : parseMod(item.source, `${path}.source`),
       related: item.related.map((mod, modIndex) => parseMod(mod, `${path}.related[${modIndex}]`)),
       participants: item.participants.map((mod, modIndex) => parseMod(mod, `${path}.participants[${modIndex}]`)),

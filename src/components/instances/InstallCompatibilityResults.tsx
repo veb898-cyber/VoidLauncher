@@ -7,6 +7,8 @@ import type {
   PreInstallFinding,
   PreInstallMod,
 } from '../../lib/installCompatibilityContract';
+import { groupPreInstallFindings } from '../../lib/installCompatibilityPresentation';
+import type { MessageKey } from '../../lib/i18n/en';
 
 interface Props {
   report: InstallCompatibility['report'];
@@ -25,20 +27,11 @@ function getReviewStatus(report: InstallCompatibility['report'], warnings: Candi
   return 'clear';
 }
 
-function groupFindings(findings: PreInstallFinding[]): PreInstallFinding[] {
-  const unique = new Map<string, PreInstallFinding>();
-  for (const finding of findings) {
-    const key = JSON.stringify(finding);
-    if (!unique.has(key)) unique.set(key, finding);
-  }
-  return [...unique.values()];
-}
-
 function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
   const name = mod.name || t('content.install_compat_unknown_mod');
   const versions = [...new Set(mod.versions.filter(Boolean))];
   const version = versions.length ? ` (${versions.join(', ')})` : '';
-  const role = t(`content.install_compat_role_${mod.role}`);
+  const role = t(`content.install_compat_role_${mod.role}` as MessageKey);
   return `${name}${version} — ${role}`;
 }
 
@@ -52,11 +45,16 @@ export function InstallCompatibilityResults({
   const t = useT();
   const status = getReviewStatus(report, candidateMetadataWarnings);
   const statusText = t(`content.install_compat_status_${status}`);
-  const statusDescription = t(`content.install_compat_description_${status}`);
+  const hasPotential = preInstallFindings.some((finding) => finding.status === 'potential');
+  const hasUnknown = preInstallFindings.some((finding) => finding.status === 'unknown');
+  const descriptionKey = status === 'potential' && hasPotential && hasUnknown
+    ? 'content.install_compat_description_potential_unknown'
+    : `content.install_compat_description_${status}`;
+  const statusDescription = t(descriptionKey as MessageKey);
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
-  const visibleFindings = groupFindings(preInstallFindings);
+  const visibleFindings = groupPreInstallFindings(preInstallFindings);
   const primaryFindings = visibleFindings.filter((finding) =>
-    finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.kind === 'incompatibility' || finding.status === 'unknown'
+          finding.kind === 'duplicate' || finding.kind === 'dependency' || finding.kind === 'missingDependency' || finding.kind === 'incompatibility' || finding.status === 'unknown'
   );
   const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
   const statusGroups: InstallCompatibilityFinding['status'][] = ['confirmed', 'potential', 'unknown'];
@@ -90,8 +88,10 @@ export function InstallCompatibilityResults({
               : source?.role === 'installed' && allRelatedCandidates
                 ? 'content.install_compat_incompatibility_installed_source'
                 : 'content.install_compat_incompatibility_mixed';
-        const heading = finding.status === 'unknown'
-          ? t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })
+        const heading = finding.kind === 'duplicate'
+          ? t('content.install_compat_title_duplicate')
+          : finding.status === 'unknown'
+          ? `${t('content.install_compat_title_unknown', { name: source?.name ?? t('content.install_compat_unknown_mod') })}${source ? ` — ${t(`content.install_compat_role_${source.role}` as MessageKey)}` : ''}`
           : finding.kind === 'missingDependency'
             ? t(finding.status === 'confirmed' ? 'content.install_compat_title_missing' : 'content.install_compat_title_potential')
           : finding.kind === 'incompatibility'
@@ -103,7 +103,32 @@ export function InstallCompatibilityResults({
                 : t(`content.install_compat_kind_${finding.kind}`);
         return <article key={`${finding.kind}-${index}`} className="content-compatibility-review__finding">
           <strong>{heading}</strong>
-          {finding.kind === 'dependency' && source && target && finding.status === 'confirmed'
+          {finding.kind === 'duplicate'
+            ? <>
+              <p>{t('content.install_compat_duplicate_explanation')}</p>
+              <ul>{finding.participants.map((mod) => <li key={`${mod.role}-${mod.name}-${mod.versions.join(',')}`}>{modLabel(mod, t)}</li>)}</ul>
+            </>
+            : finding.status === 'unknown' && source
+              ? <>
+                <p>{t('content.install_compat_unknown_general')}</p>
+                {finding.unknownCauses.map((cause, causeIndex) => {
+                  const supportedReasons = new Set([
+                    'metadata_unavailable', 'metadata_incomplete', 'mod_identity_unknown',
+                    'loader_compatibility_unknown', 'dependency_side_unknown', 'dependency_kind_unknown',
+                    'environment_version_unknown', 'incompatibility_unverified',
+                    'dependency_version_unknown', 'dependency_version_unverified',
+                  ]);
+                  const reasonKey = supportedReasons.has(cause.reason)
+                    ? `content.install_compat_unknown_reason_${cause.reason}`
+                    : 'content.install_compat_unknown_reason_default';
+                  return <div key={`${cause.reason}-${causeIndex}`}>
+                    <p>{t(reasonKey as MessageKey)}</p>
+                    {cause.related.length > 0 && <p className="content-compatibility-review__related-mods">{cause.related.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
+                    {cause.requirement && <p className="content-compatibility-review__related-mods">{t('content.install_compat_requirement')} {cause.requirement}</p>}
+                  </div>;
+                })}
+              </>
+          : finding.kind === 'dependency' && source && target && finding.status === 'confirmed'
             ? <>
               <p>{t(target.role === 'installed' ? 'content.install_compat_dependency_mismatch' : 'content.install_compat_dependency_selected', {
                 source: source.name,

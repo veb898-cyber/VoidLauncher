@@ -139,6 +139,8 @@ pub struct InstallCompatibilityReport {
 pub struct PreInstallFinding {
     pub status: crate::compatibility::CompatibilityStatus,
     pub kind: PreInstallFindingKind,
+    /// Stable analyzer reason code for presentation grouping; never shown raw.
+    pub reason: String,
     pub source: Option<PreInstallMod>,
     pub related: Vec<PreInstallMod>,
     /// Multi-participant findings (such as duplicate mod IDs) stay a group;
@@ -171,6 +173,7 @@ pub struct PreInstallMod {
 #[serde(rename_all = "lowercase")]
 pub enum PreInstallModRole {
     Candidate,
+    Dependency,
     Installed,
 }
 
@@ -431,14 +434,19 @@ fn analyze_install_candidates(
         crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
             .unwrap_or_default();
     let mut parsed = Vec::with_capacity(candidates.len());
+    let mut root_candidate_files = HashSet::new();
     let mut candidate_metadata_warnings = Vec::new();
     for (candidate, cached_result) in candidates {
         let provider = match candidate.provider.as_str() {
             "modrinth" | "curseforge" => candidate.provider.as_str(),
             _ => "modrinth",
         };
+        let filename = format!("planned:{}:{}", provider, candidate.project_id);
+        if candidate.is_root {
+            root_candidate_files.insert(filename.clone());
+        }
         let file = InstalledContent {
-            filename: format!("planned:{}:{}", provider, candidate.project_id),
+            filename,
             content_type: "mod".to_string(),
             provider: provider.to_string(),
             project_id: Some(candidate.project_id.clone()),
@@ -490,8 +498,13 @@ fn analyze_install_candidates(
         ));
     }
     let report = analyze_planned_mods(&instance, &installed, &installed_metadata, &parsed);
-    let pre_install_findings =
-        build_pre_install_findings(&report, &installed, &installed_metadata, &parsed);
+    let pre_install_findings = build_pre_install_findings(
+        &report,
+        &installed,
+        &installed_metadata,
+        &parsed,
+        &root_candidate_files,
+    );
     let after = mod_snapshot_fingerprint(&mods_dir)?;
     if before != after {
         return Err(
@@ -511,6 +524,7 @@ fn build_pre_install_findings(
     installed: &[InstalledContent],
     installed_metadata: &[crate::commands::mods::ModMetadata],
     candidates: &[(InstalledContent, crate::commands::mods::ModMetadata)],
+    root_candidate_files: &HashSet<String>,
 ) -> Vec<PreInstallFinding> {
     let mut display = HashMap::<String, PreInstallMod>::new();
     let mut display_identity = HashMap::<String, String>::new();
@@ -532,7 +546,7 @@ fn build_pre_install_findings(
                         meta.map(|item| item.name.clone())
                             .filter(|name| !name.trim().is_empty())
                     })
-                    .unwrap_or_else(|| file.filename.clone()),
+                    .unwrap_or_default(),
                 role: PreInstallModRole::Installed,
                 versions: meta
                     .filter(|item| item.version_known)
@@ -561,8 +575,12 @@ fn build_pre_install_findings(
                     .clone()
                     .filter(|name| !name.trim().is_empty())
                     .or_else(|| (!metadata.name.trim().is_empty()).then(|| metadata.name.clone()))
-                    .unwrap_or_else(|| file.filename.clone()),
-                role: PreInstallModRole::Candidate,
+                    .unwrap_or_default(),
+                role: if root_candidate_files.contains(&file.filename) {
+                    PreInstallModRole::Candidate
+                } else {
+                    PreInstallModRole::Dependency
+                },
                 versions: file
                     .version_number
                     .clone()
@@ -687,6 +705,7 @@ fn build_pre_install_findings(
             Some(PreInstallFinding {
                 status: finding.status,
                 kind,
+                reason: finding.code.clone(),
                 source,
                 related,
                 participants,
@@ -1903,8 +1922,13 @@ mod tests {
             ],
         };
 
-        let findings =
-            build_pre_install_findings(&report, &installed, &installed_metadata, &candidate);
+        let findings = build_pre_install_findings(
+            &report,
+            &installed,
+            &installed_metadata,
+            &candidate,
+            &HashSet::from(["planned:modrinth:candidate".to_string()]),
+        );
         assert_eq!(
             findings.len(),
             1,
@@ -1914,6 +1938,40 @@ mod tests {
         assert_eq!(findings[0].source.as_ref().unwrap().versions, ["1.4"]);
         assert_eq!(findings[0].related[0].name, "Installed Library");
         assert_eq!(findings[0].related[0].role, PreInstallModRole::Installed);
+    }
+
+    #[test]
+    fn pre_install_candidate_without_a_name_does_not_expose_its_internal_plan_key() {
+        let filename = "planned:modrinth:private-project-key";
+        let candidate_file = InstalledContent {
+            filename: filename.into(),
+            project_name: None,
+            project_id: Some("private-project-key".into()),
+            ..test_installed_file("unused.jar", "")
+        };
+        let candidate_metadata = test_mod_metadata(filename, "", "");
+        let report = CompatibilityReport {
+            complete: false,
+            files_analyzed: 1,
+            findings: vec![test_finding("mod_identity_unknown", &[filename])],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &[],
+            &[],
+            &[(candidate_file, candidate_metadata)],
+            &HashSet::from([filename.to_string()]),
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "");
+        assert!(!findings[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .name
+            .contains("private-project-key"));
     }
 
     #[test]
@@ -1949,15 +2007,34 @@ mod tests {
             findings: vec![test_finding("duplicate_mod_id", &candidate_files)],
         };
 
-        let findings = build_pre_install_findings(&report, &[], &[], &candidates);
+        let findings = build_pre_install_findings(
+            &report,
+            &[],
+            &[],
+            &candidates,
+            &HashSet::from([candidate_files[0].to_string()]),
+        );
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, PreInstallFindingKind::Duplicate);
         assert!(findings[0].source.is_none());
-        assert_eq!(findings[0].participants.len(), 2);
+        assert_eq!(findings[0].participants.len(), 3);
         assert!(findings[0]
             .participants
             .iter()
-            .any(|participant| participant.versions == ["1.0", "2.0"]));
+            .any(|participant| participant.versions == ["1.0"]));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:modrinth:one-v1"
+                && participant.role == PreInstallModRole::Candidate
+        }));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:modrinth:one-v2"
+                && participant.role == PreInstallModRole::Dependency
+                && participant.versions == ["2.0"]
+        }));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:curseforge:two"
+                && participant.role == PreInstallModRole::Dependency
+        }));
         assert!(findings[0].related.is_empty());
     }
 
@@ -2015,6 +2092,7 @@ mod tests {
             &installed,
             &installed_metadata,
             &[(candidate_file, candidate_metadata)],
+            &HashSet::from(["planned:modrinth:sodium-extra".to_string()]),
         );
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].source.as_ref().unwrap().name, "Sodium Extra");
