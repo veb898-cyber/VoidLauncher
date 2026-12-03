@@ -48,7 +48,7 @@ function renderResult(
     })),
   };
   return renderToStaticMarkup(createElement(InstallCompatibilityResults, {
-    report: value.report,
+    reportComplete: complete,
     preInstallFindings: value.preInstallFindings,
     candidateMetadataWarnings: value.candidateMetadataWarnings,
     allowConfirmedConflicts: false,
@@ -229,11 +229,77 @@ describe('InstallCompatibilityResults', () => {
       .toBe('Обновите Sodium или выберите другую версию Sodium Extra.');
   });
 
-  it('excludes installed-only findings when no candidate-attributed details exist', () => {
+  it('ignores findings that only concern already-installed files', () => {
+    // Installed-only problems are reported by the instance diagnostics, not by
+    // this batch review: they must not create a headline, an override or an
+    // install block for a clean candidate.
     const html = renderResult([finding('confirmed')], true, false, []);
-    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('No known compatibility problems found');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
     expect(html).not.toContain('Example Mod (1.2)');
     expect(html).not.toContain('More details');
+  });
+
+  it('does not let an installed-only potential finding turn unknown candidates into a conflict', () => {
+    const emf = { name: '[EMF] Entity Model Features', role: 'candidate' as const, versions: ['2.0.4'] };
+    const etf = { name: '[ETF] Entity Texture Features', role: 'dependency' as const, versions: ['6.0.3'] };
+    const unknownFindings: PreInstallFinding[] = [
+      {
+        status: 'unknown', reason: 'dependency_version_unverified', kind: 'dependency',
+        source: emf, related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'some-range',
+      },
+      {
+        status: 'unknown', reason: 'environment_version_unknown', kind: 'other',
+        source: emf, related: [], participants: [], requirement: null,
+      },
+      {
+        status: 'unknown', reason: 'dependency_version_unverified', kind: 'dependency',
+        source: etf, related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'some-range',
+      },
+      {
+        status: 'unknown', reason: 'environment_version_unknown', kind: 'other',
+        source: etf, related: [], participants: [], requirement: null,
+      },
+    ];
+    // `mod_disabled` is what the analyzer reports for an installed disabled
+    // file; the report is also incomplete because of the unknown candidates.
+    const html = renderResult([finding('potential', { code: 'mod_disabled' })], false, false, unknownFindings);
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html).not.toContain('A compatibility problem is possible');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+    expect(html.match(/\[EMF\] Entity Model Features/g)).toHaveLength(1);
+    expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
+  });
+
+  it('collapses several unknown causes of one candidate into one user-facing statement', () => {
+    const html = renderResult([], false, false, [
+      {
+        status: 'unknown', reason: 'dependency_version_unverified', kind: 'dependency',
+        source: { name: 'EMF', role: 'candidate', versions: ['2.0'] },
+        related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'some-range',
+      },
+      {
+        status: 'unknown', reason: 'environment_version_unknown', kind: 'other',
+        source: { name: 'EMF', role: 'candidate', versions: ['2.0'] },
+        related: [], participants: [], requirement: null,
+      },
+      {
+        status: 'unknown', reason: 'metadata_incomplete', kind: 'metadata',
+        source: { name: 'EMF', role: 'candidate', versions: ['2.0'] },
+        related: [], participants: [], requirement: null,
+      },
+    ]);
+
+    expect(html.match(/The launcher could not check this mod\. This does not mean it is incompatible\./g)).toHaveLength(1);
+    expect(html).not.toContain('could not confirm whether this mod supports the instance');
+    expect(html).not.toContain('could not check this mod&#x27;s Minecraft version requirement');
+    expect(html).not.toContain('environment_version_unknown');
   });
 
   it('does not describe an unconfirmed dependency as a proven version mismatch', () => {
@@ -398,13 +464,56 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('Incompatibility found');
   });
 
-  it('keeps a report-only confirmed duplicate identifier at potential severity', () => {
+  it('ignores a report-only duplicate identifier that concerns installed files only', () => {
     const html = renderResult([finding('confirmed', { code: 'duplicate_mod_id' })], true, false, []);
 
-    expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('Signs of a possible compatibility problem were found, but it could not be confirmed.');
-    expect(html).not.toContain('No known compatibility problems found');
+    expect(html).toContain('No known compatibility problems found');
+    expect(html).not.toContain('A compatibility problem is possible');
     expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+  });
+
+  it('shows duplicate-ID risk and unknown information together without requiring an override, even when unrelated installed files have a confirmed problem', () => {
+    const html = renderResult([
+      finding('confirmed', { code: 'missing_dependency', affectedFiles: ['brokenlib.jar'] }),
+    ], true, false, [
+      {
+        status: 'confirmed', reason: 'duplicate_mod_id', kind: 'duplicate', source: null,
+        related: [], participants: [
+          { name: 'VeinMiner', role: 'candidate', versions: ['2.0'] },
+          { name: 'Async', role: 'installed', versions: ['0.1'] },
+        ], requirement: null,
+      },
+      {
+        status: 'unknown', reason: 'dependency_version_unverified', kind: 'dependency',
+        source: { name: 'VeinMiner', role: 'candidate', versions: ['2.0'] },
+        related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'some-range',
+      },
+    ]);
+
+    expect(html).toContain('data-status="potential"');
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('Could not verify');
+    expect(html).toContain('Several mods share the same internal identifier');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+  });
+
+  it('keeps a confirmed finding of any kind visible before the override', () => {
+    const html = renderResult([], true, false, [{
+      status: 'confirmed', reason: 'loader_dependency_mismatch', kind: 'loader',
+      source: { name: 'Selected Mod', role: 'candidate', versions: ['1.0'] },
+      related: [], participants: [], requirement: null,
+    }]);
+
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('type="checkbox"');
+    // The blocking finding may not hide inside the collapsed details.
+    const details = html.indexOf('<details class="content-compatibility-review__details"');
+    const loaderFinding = html.indexOf('This mod may not support the instance loader.');
+    expect(loaderFinding).toBeGreaterThan(-1);
+    expect(details === -1 || loaderFinding < details).toBe(true);
   });
 
   it('shows duplicate-ID risk and unknown information together without requiring an override', () => {
@@ -509,5 +618,113 @@ describe('InstallCompatibilityResults', () => {
     const confirmedAndUnknown = renderResult([finding('confirmed'), finding('unknown')]);
     expect(confirmedAndUnknown).toContain('Incompatibility found');
     expect(confirmedAndUnknown).toContain('Could not check Example Mod compatibility');
+  });
+
+  // Analyzer output captured from `analyze_install_candidates` with real JARs.
+  it('shows an unknown-only batch as incomplete even when installed files have their own potential finding', () => {
+    const unknownOnly: PreInstallFinding[] = [
+      {
+        status: 'unknown', kind: 'dependency', reason: 'dependency_version_unverified',
+        source: { name: '[EMF] Entity Model Features', role: 'candidate', versions: ['2.0.4'] },
+        related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'not-a-range',
+      },
+      {
+        status: 'unknown', kind: 'dependency', reason: 'dependency_version_unverified',
+        source: { name: '[ETF] Entity Texture Features', role: 'dependency', versions: ['6.0.3'] },
+        related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'not-a-range',
+      },
+      {
+        status: 'unknown', kind: 'other', reason: 'environment_version_unknown',
+        source: { name: '[EMF] Entity Model Features', role: 'candidate', versions: ['2.0.4'] },
+        related: [], participants: [], requirement: '>=21',
+      },
+      {
+        status: 'unknown', kind: 'other', reason: 'environment_version_unknown',
+        source: { name: '[ETF] Entity Texture Features', role: 'dependency', versions: ['6.0.3'] },
+        related: [], participants: [], requirement: '>=21',
+      },
+    ];
+    // The disabled installed mod is a report-only potential finding; it must
+    // not turn this batch into "possible conflict".
+    const html = renderResult([finding('potential', { code: 'mod_disabled' })], false, false, unknownOnly);
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html).not.toContain('A compatibility problem is possible');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+    expect(html.match(/\[EMF\] Entity Model Features/g)).toHaveLength(1);
+    expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
+    expect(html).not.toContain('not-a-range');
+    expect(html).not.toContain('>=21');
+    expect(html).not.toContain('dependency_version_unverified');
+  });
+
+  it('shows a duplicate ID as a possible problem without an override checkbox', () => {
+    const html = renderResult([], false, false, [
+      {
+        status: 'unknown', kind: 'dependency', reason: 'dependency_version_unverified',
+        source: { name: 'VeinMiner', role: 'candidate', versions: ['2.0.0'] },
+        related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+        participants: [], requirement: 'not-a-range',
+      },
+      {
+        status: 'confirmed', kind: 'duplicate', reason: 'duplicate_mod_id',
+        source: null, related: [], requirement: null,
+        participants: [
+          { name: 'VeinMiner', role: 'candidate', versions: ['2.0.0'] },
+          { name: 'Async', role: 'installed', versions: ['0.1.0'] },
+        ],
+      },
+    ]);
+
+    expect(html).toContain('data-status="potential"');
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('some other mods could not be checked');
+    expect(html).toContain('Several mods share the same internal identifier');
+    expect(html).toContain('VeinMiner');
+    expect(html).toContain('Async');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
+  });
+
+  it('explains a confirmed dependency mismatch and exposes the override', () => {
+    const html = renderResult([], true, false, [{
+      status: 'confirmed', kind: 'dependency', reason: 'dependency_version_mismatch',
+      source: { name: 'Sodium Extra', role: 'candidate', versions: ['0.5.10'] },
+      related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2+mc26.3'] }],
+      participants: [], requirement: '>=1.0',
+    }]);
+
+    expect(html).toContain('data-status="confirmed"');
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('Update Sodium');
+    expect(html).toContain('Sodium Extra requires Sodium version &gt;=1.0 or a compatible version, but 0.9.2+mc26.3 is installed.');
+    expect(html).toContain('type="checkbox"');
+    expect(html).not.toContain('planned:');
+  });
+
+  it('keeps a confirmed conflict and an unknown check visible side by side', () => {
+    const html = renderResult([], false, false, [{
+      status: 'confirmed', kind: 'dependency', reason: 'dependency_version_mismatch',
+      source: { name: 'Sodium Extra', role: 'candidate', versions: ['0.5.10'] },
+      related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+      participants: [], requirement: '>=1.0',
+    }, {
+      status: 'unknown', kind: 'dependency', reason: 'dependency_version_unverified',
+      source: { name: '[EMF] Entity Model Features', role: 'candidate', versions: ['2.0.4'] },
+      related: [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }],
+      participants: [], requirement: 'not-a-range',
+    }]);
+
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('Could not check [EMF] Entity Model Features compatibility');
+    // Both cards stay in the visible primary area, before the collapsed details.
+    const details = html.indexOf('<details class="content-compatibility-review__details"');
+    expect(html.indexOf('Update Sodium')).toBeLessThan(details === -1 ? html.length : details);
+    expect(html.indexOf('Could not check [EMF] Entity Model Features compatibility'))
+      .toBeLessThan(details === -1 ? html.length : details);
   });
 });

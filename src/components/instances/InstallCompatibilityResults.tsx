@@ -2,16 +2,15 @@ import { AlertTriangle, CheckCircle2, HelpCircle } from 'lucide-react';
 import { useT } from '../../lib/i18n';
 import type {
   CandidateMetadataWarning,
-  InstallCompatibility,
   PreInstallFinding,
   PreInstallMod,
 } from '../../lib/installCompatibilityContract';
 import { groupPreInstallFindings, type PresentedCompatibilityFinding } from '../../lib/installCompatibilityPresentation';
-import { getInstallFindingPolicy } from '../../lib/installCompatibilityPolicy';
+import { getInstallReviewDecision } from '../../lib/installCompatibilityPolicy';
 import type { MessageKey } from '../../lib/i18n/en';
 
 interface Props {
-  report: InstallCompatibility['report'];
+  reportComplete: boolean;
   preInstallFindings: PreInstallFinding[];
   candidateMetadataWarnings: CandidateMetadataWarning[];
   allowConfirmedConflicts: boolean;
@@ -19,32 +18,6 @@ interface Props {
 }
 
 type ReviewStatus = 'confirmed' | 'potential' | 'incomplete' | 'clear';
-
-function hasPotentialRisk(
-  report: InstallCompatibility['report'],
-  preInstallFindings: PreInstallFinding[],
-): boolean {
-  return [...report.findings, ...preInstallFindings].some(
-    (finding) => getInstallFindingPolicy(finding).presentationStatus === 'potential',
-  );
-}
-
-function getReviewStatus(
-  report: InstallCompatibility['report'],
-  preInstallFindings: PreInstallFinding[],
-  warnings: CandidateMetadataWarning[],
-): ReviewStatus {
-  const hasConfirmedIncompatibility = [...report.findings, ...preInstallFindings].some(
-    (finding) => getInstallFindingPolicy(finding).requiresOverride,
-  );
-  const hasPotential = hasPotentialRisk(report, preInstallFindings);
-  if (hasConfirmedIncompatibility) return 'confirmed';
-  if (hasPotential) return 'potential';
-  if (!report.complete || warnings.length > 0
-    || report.findings.some((finding) => finding.status === 'unknown')
-    || preInstallFindings.some((finding) => finding.status === 'unknown')) return 'incomplete';
-  return 'clear';
-}
 
 function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
   const name = mod.name.trim() || t('content.install_compat_unknown_mod');
@@ -54,62 +27,75 @@ function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
   return `${name}${version} — ${role}`;
 }
 
+function unknownReasonKey(reason: string): MessageKey {
+  switch (reason) {
+    case 'loader_compatibility_unknown':
+      return 'content.install_compat_unknown_reason_loader_compatibility_unknown';
+    case 'environment_version_unknown':
+      return 'content.install_compat_unknown_reason_environment_version_unknown';
+    case 'dependency_version_unknown':
+      return 'content.install_compat_unknown_reason_dependency_version_unknown';
+    case 'dependency_version_unverified':
+      return 'content.install_compat_unknown_reason_dependency_version_unverified';
+    case 'incompatibility_unverified':
+      return 'content.install_compat_unknown_reason_incompatibility_unverified';
+    default:
+      return 'content.install_compat_unknown_general';
+  }
+}
+
+function sameMod(left: PreInstallMod, right: PreInstallMod): boolean {
+  return JSON.stringify([left.role, left.name, [...left.versions].sort()])
+    === JSON.stringify([right.role, right.name, [...right.versions].sort()]);
+}
+
+/**
+ * One mod card must state one result. Several analyzer causes for the same mod
+ * (unreadable descriptor, unknown loader version, unverifiable dependency
+ * range) all end in the same user-facing conclusion, so they collapse into a
+ * single sentence instead of a wall of technical reasons.
+ */
 function getUnknownMessages(finding: PresentedCompatibilityFinding): Array<{ key: MessageKey; related: PreInstallMod[] }> {
-  const groups = new Map<MessageKey, Map<string, PreInstallMod>>();
+  const related = new Map<string, PreInstallMod>();
   for (const cause of finding.unknownCauses) {
-    let key: MessageKey;
-    switch (cause.reason) {
-      case 'loader_compatibility_unknown':
-        key = 'content.install_compat_unknown_reason_loader_compatibility_unknown';
-        break;
-      case 'environment_version_unknown':
-        key = 'content.install_compat_unknown_reason_environment_version_unknown';
-        break;
-      case 'dependency_version_unknown':
-      case 'dependency_version_unverified':
-        key = 'content.install_compat_unknown_reason_dependency_version_unknown';
-        break;
-      case 'incompatibility_unverified':
-        key = 'content.install_compat_unknown_reason_incompatibility_unverified';
-        break;
-      default:
-        key = 'content.install_compat_unknown_general';
-    }
-    const related = groups.get(key) ?? new Map<string, PreInstallMod>();
-    if (key === 'content.install_compat_unknown_reason_dependency_version_unknown') {
+    if (cause.reason === 'dependency_version_unknown' || cause.reason === 'dependency_version_unverified') {
       for (const mod of cause.related) {
-        related.set(JSON.stringify([mod.role, mod.name, [...mod.versions].sort()]), mod);
+        const key = JSON.stringify([mod.role, mod.name, [...mod.versions].sort()]);
+        if (![...related.values()].some((item) => sameMod(item, mod))) related.set(key, mod);
       }
     }
-    groups.set(key, related);
   }
-  if (groups.size === 0) return [{ key: 'content.install_compat_unknown_general', related: [] }];
-  return [...groups].map(([key, related]) => ({ key, related: [...related.values()] }));
+  if (finding.unknownCauses.length !== 1) {
+    return [{ key: 'content.install_compat_unknown_general', related: [...related.values()] }];
+  }
+  const key = unknownReasonKey(finding.unknownCauses[0].reason);
+  return [{ key, related: [...related.values()] }];
 }
 
 export function InstallCompatibilityResults({
-  report,
+  reportComplete,
   preInstallFindings,
   candidateMetadataWarnings,
   allowConfirmedConflicts,
   onAllowConfirmedConflictsChange,
 }: Props) {
   const t = useT();
-  const status = getReviewStatus(report, preInstallFindings, candidateMetadataWarnings);
+  const analysisIncomplete = !reportComplete || candidateMetadataWarnings.length > 0;
+  const decision = getInstallReviewDecision(preInstallFindings, analysisIncomplete);
+  const status: ReviewStatus = decision.status;
   const statusText = t(`content.install_compat_status_${status}`);
-  const hasPotential = hasPotentialRisk(report, preInstallFindings);
-  const hasUnknown = !report.complete || candidateMetadataWarnings.length > 0
-    || report.findings.some((finding) => finding.status === 'unknown')
-    || preInstallFindings.some((finding) => finding.status === 'unknown');
-  const descriptionKey = status === 'potential' && hasPotential && hasUnknown
+  const hasUnknown = decision.hasUnknown || analysisIncomplete;
+  const descriptionKey = status === 'potential' && hasUnknown
     ? 'content.install_compat_description_potential_unknown'
     : `content.install_compat_description_${status}`;
   const statusDescription = t(descriptionKey as MessageKey);
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
   const visibleFindings = groupPreInstallFindings(preInstallFindings);
+  // Every finding that can block the install must be visible without opening
+  // "More details"; secondary kinds only stay collapsed while harmless.
   const primaryFindings = visibleFindings.filter((finding) =>
     finding.kind === 'duplicate' || finding.kind === 'dependency' || finding.kind === 'missingDependency'
-      || finding.kind === 'incompatibility' || finding.presentationStatus === 'unknown'
+      || finding.kind === 'incompatibility' || finding.presentationStatus !== 'potential'
   );
   const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
   const statusGroups: PreInstallFinding['status'][] = ['confirmed', 'potential', 'unknown'];
@@ -251,7 +237,7 @@ export function InstallCompatibilityResults({
       </div>
     </details>}
 
-    {status === 'confirmed' && <div>
+    {decision.requiresOverride && <div>
       <label className="content-compatibility-review__override">
         <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
         <span>{t('content.install_compat_override')}</span>

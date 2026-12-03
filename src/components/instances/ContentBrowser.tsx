@@ -69,6 +69,13 @@ import { installCompletionAction, returnToInstalledContent } from '../../lib/con
 
 type Hit = ProviderProject;
 
+/** Identity of the exact install set a compatibility report belongs to. */
+function selectionSignatureOf(items: readonly SelectedItem[]): string {
+  return items
+    .map((item) => [item.source || 'modrinth', item.projectId, item.versionId ?? '', item.fileId ?? '', item.filename].join(':'))
+    .join('|');
+}
+
 /** Unique per install attempt, echoed by the backend on every progress event. */
 let installRequestSeq = 0;
 function nextInstallRequestId(): string {
@@ -239,6 +246,8 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   }, []);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [subView, setSubView] = useState<'search' | 'confirm'>('search');
+  const subViewRef = useRef(subView);
+  subViewRef.current = subView;
   const [installing, setInstalling] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(0);
   const [fileProgress, setFileProgress] = useState<FileProgressPayload | null>(null);
@@ -267,13 +276,20 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   const [conflicts, setConflicts] = useState<DepConflict[]>([]);
   const [unresolved, setUnresolved] = useState<UnresolvedDep[]>([]);
   const [installCompatibility, setInstallCompatibility] = useState<InstallCompatibility | null>(null);
+  // The pre-install review and the install gate consume the same candidate
+  // findings. `report.findings` also contains problems between files that are
+  // already installed; those belong to the instance diagnostics, not to this
+  // install, and used to block it or invent a confirmed conflict.
   const installFindings = installCompatibility
-    ? [...installCompatibility.report.findings, ...installCompatibility.preInstallFindings]
+    ? installCompatibility.preInstallFindings
     : null;
   const [installCompatibilityBusy, setInstallCompatibilityBusy] = useState(false);
   const [installCompatibilityError, setInstallCompatibilityError] = useState<string | null>(null);
   const [allowConfirmedConflicts, setAllowConfirmedConflicts] = useState(false);
   const installCompatibilityReqRef = useRef(0);
+  // Signature of the selection that the current/last review was requested for.
+  const reviewedSelectionSignatureRef = useRef<string | null>(null);
+  const pendingReviewRef = useRef(false);
   const resolveReqRef = useRef(0);
   // Dependency resolution in flight: Install stays disabled with a spinner
   // until the graph arrives (owner wave 25 — the race used to let an install
@@ -1053,6 +1069,34 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     removeSelectedProject(providerId, projectId);
   };
 
+  // A review belongs to exactly one selection. Changing a version, swapping a
+  // file, adding or removing a mod invalidates the previous report: its
+  // fingerprint would still match the untouched mods folder, so reusing it
+  // could authorize installing a set that was never reviewed.
+  const selectionSignature = selectionSignatureOf(selectedItems);
+  useEffect(() => {
+    const reviewed = reviewedSelectionSignatureRef.current;
+    if (reviewed !== null && reviewed !== selectionSignature) {
+      reviewedSelectionSignatureRef.current = null;
+      pendingReviewRef.current = subViewRef.current === 'confirm' && selectedItemsRef.current.length > 0;
+      ++installCompatibilityReqRef.current;
+      setInstallCompatibility(null);
+      setInstallCompatibilityBusy(false);
+      setInstallCompatibilityError(null);
+      setAllowConfirmedConflicts(false);
+    }
+    if (!pendingReviewRef.current) return;
+    if (subViewRef.current !== 'confirm' || selectedItemsRef.current.length === 0) {
+      pendingReviewRef.current = false;
+      return;
+    }
+    // The new set may still be resolving its dependency graph; review it after
+    // that finishes instead of leaving the confirm view without an install path.
+    if (resolving) return;
+    pendingReviewRef.current = false;
+    void openInstallConfirmation();
+  }, [selectionSignature, resolving]);
+
   const finishDownloadView = async () => {
     commitSelectedItems([]);
     downloadCardsRef.current = {};
@@ -1070,6 +1114,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setInstallCompatibility(null);
     setInstallCompatibilityError(null);
     setAllowConfirmedConflicts(false);
+    reviewedSelectionSignatureRef.current = selectionSignatureOf(selectedItemsRef.current);
     const requestId = ++installCompatibilityReqRef.current;
     const candidates = selectedItemsRef.current.map((item) => ({
       project_id: item.projectId,
@@ -1116,6 +1161,9 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     ) || !installCompatibility) return;
     const items = selectedItemsRef.current;
     if (items.length === 0) return;
+    // Defense in depth: the snapshot fingerprint only proves the installed
+    // mods did not change, not that this exact selection was reviewed.
+    if (reviewedSelectionSignatureRef.current !== selectionSignatureOf(items)) return;
     installBusyRef.current = true;
 
     setInstalling(true);
@@ -1622,7 +1670,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               {t('content.install_compat_error', { error: installCompatibilityError })}
             </p>}
             {installCompatibility && <InstallCompatibilityResults
-              report={installCompatibility.report}
+              reportComplete={installCompatibility.report.complete}
               preInstallFindings={installCompatibility.preInstallFindings}
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}

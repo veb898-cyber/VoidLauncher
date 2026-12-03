@@ -2164,4 +2164,376 @@ mod tests {
             "an unversioned installed file cannot satisfy a concrete pin"
         );
     }
+
+    // --- Install review fixtures: real JARs analysed through the command path. ---
+
+    fn write_compat_test_jar(path: &std::path::Path, descriptor: &str, body: &str) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("create jar");
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(descriptor, options).expect("start entry");
+        zip.write_all(body.as_bytes()).expect("write entry");
+        zip.finish().expect("finish jar");
+    }
+
+    fn fabric_mod_json(id: &str, version: &str, name: &str, depends: &str) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"{version}","name":"{name}","depends":{depends}}}"#
+        )
+    }
+
+    fn compat_instance() -> (CompatibilityTemp, AppConfig, String, PathBuf) {
+        let (temp, config, name) = compatibility_fixture();
+        let mods = config
+            .instances_dir()
+            .join(&name)
+            .join(".minecraft")
+            .join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        (temp, config, name, mods)
+    }
+
+    fn candidate_jar(config: &AppConfig, file: &str, body: &str) -> PathBuf {
+        let dir = config.data_dir.join("candidate-jars");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        write_compat_test_jar(&path, "fabric.mod.json", body);
+        path
+    }
+
+    fn compat_candidate(
+        project_id: &str,
+        name: &str,
+        version_label: &str,
+        jar: PathBuf,
+        is_root: bool,
+    ) -> (content::PlanItem, Result<PathBuf, CandidateMetadataIssue>) {
+        (
+            content::PlanItem {
+                project_id: project_id.into(),
+                version_id: format!("{project_id}-version"),
+                name: name.into(),
+                version_label: version_label.into(),
+                icon_url: None,
+                file: content::PlanFile {
+                    url: "https://example.invalid/mod.jar".into(),
+                    filename: format!("{project_id}.jar"),
+                    sha1: Some("a".repeat(40)),
+                    file_id: None,
+                },
+                depth: if is_root { 0 } else { 1 },
+                required_by: if is_root { vec![] } else { vec![name.into()] },
+                is_root,
+                provider: "modrinth".into(),
+            },
+            Ok(jar),
+        )
+    }
+
+    fn reasons(result: &InstallCompatibilityReport) -> Vec<&str> {
+        result
+            .pre_install_findings
+            .iter()
+            .map(|finding| finding.reason.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn install_review_reports_unverifiable_candidates_as_unknown_only() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("old-stuff.jar.disabled"),
+            "fabric.mod.json",
+            &fabric_mod_json("oldstuff", "1.0.0", "Old Stuff", "{}"),
+        );
+        let emf = candidate_jar(
+            &config,
+            "emf.jar",
+            &fabric_mod_json(
+                "entity_model_features",
+                "2.0.4",
+                "[EMF] Entity Model Features",
+                r#"{"java":">=21","fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let etf = candidate_jar(
+            &config,
+            "etf.jar",
+            &fabric_mod_json(
+                "entity_texture_features",
+                "6.0.3",
+                "[ETF] Entity Texture Features",
+                r#"{"java":">=21","fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![
+                compat_candidate("emf", "[EMF] Entity Model Features", "2.0.4", emf, true),
+                compat_candidate("etf", "[ETF] Entity Texture Features", "6.0.3", etf, false),
+            ],
+        )
+        .unwrap();
+
+        // The disabled installed file is a report finding only: it is not part
+        // of this install and must not reach the pre-install review.
+        assert!(result
+            .report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "mod_disabled"));
+        assert!(!reasons(&result).contains(&"mod_disabled"));
+        // An unknown finding deliberately lowers report completeness; that is
+        // what makes the review say "could not fully check" instead of "clear".
+        assert!(!result.report.complete);
+        assert!(result.candidate_metadata_warnings.is_empty());
+        assert!(!result.pre_install_findings.is_empty());
+        assert!(result
+            .pre_install_findings
+            .iter()
+            .all(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+        assert!(reasons(&result).contains(&"dependency_version_unverified"));
+        assert!(reasons(&result).contains(&"environment_version_unknown"));
+    }
+
+    #[test]
+    fn install_review_keeps_duplicate_ids_potential_and_hides_installed_only_conflicts() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("plasmovoice.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "plasmovoice",
+                "2.1.0",
+                "Plasmo Voice",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("async.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json("async", "0.1.0", "Async", r#"{"minecraft":">=1.21"}"#),
+        );
+        write_compat_test_jar(
+            &mods.join("brokenlib.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "brokenlib",
+                "1.0.0",
+                "Broken Library",
+                r#"{"minecraft":">=1.21","absentlib":">=2.0"}"#,
+            ),
+        );
+        let veinminer = candidate_jar(
+            &config,
+            "veinminer.jar",
+            &fabric_mod_json(
+                "async",
+                "2.0.0",
+                "VeinMiner",
+                r#"{"fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "veinminer",
+                "VeinMiner",
+                "2.0.0",
+                veinminer,
+                true,
+            )],
+        )
+        .unwrap();
+
+        // A confirmed problem between installed files only (Broken Library
+        // needs an absent mod) belongs to instance diagnostics, not the review.
+        assert!(result.report.findings.iter().any(|finding| {
+            finding.code == "missing_dependency"
+                && finding.status == crate::compatibility::CompatibilityStatus::Confirmed
+        }));
+        assert!(!reasons(&result).contains(&"missing_dependency"));
+
+        let duplicate = result
+            .pre_install_findings
+            .iter()
+            .find(|finding| finding.reason == "duplicate_mod_id")
+            .expect("duplicate id is candidate-linked");
+        assert_eq!(
+            duplicate.status,
+            crate::compatibility::CompatibilityStatus::Confirmed,
+            "the analyzer keeps its own severity; presentation lowers it to potential"
+        );
+        assert!(duplicate
+            .participants
+            .iter()
+            .any(|mod_info| mod_info.name == "VeinMiner"));
+        assert!(duplicate
+            .participants
+            .iter()
+            .any(|mod_info| mod_info.name == "Async"));
+        assert!(result
+            .pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+    }
+
+    #[test]
+    fn install_review_reports_a_confirmed_dependency_mismatch_with_the_installed_mod() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let sodium_extra = candidate_jar(
+            &config,
+            "sodium-extra.jar",
+            &fabric_mod_json(
+                "sodiumextra",
+                "0.5.10",
+                "Sodium Extra",
+                r#"{"minecraft":">=1.21","sodium":">=1.0"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "sodium-extra",
+                "Sodium Extra",
+                "0.5.10",
+                sodium_extra,
+                true,
+            )],
+        )
+        .unwrap();
+
+        let mismatch = result
+            .pre_install_findings
+            .iter()
+            .find(|finding| finding.reason == "dependency_version_mismatch")
+            .expect("a readable range with a known installed version is confirmed");
+        assert_eq!(
+            mismatch.status,
+            crate::compatibility::CompatibilityStatus::Confirmed
+        );
+        assert!(mismatch
+            .source
+            .as_ref()
+            .is_some_and(|source| source.name == "Sodium Extra"));
+        assert!(mismatch
+            .related
+            .iter()
+            .any(|mod_info| mod_info.name == "Sodium"
+                && mod_info.role == PreInstallModRole::Installed));
+    }
+
+    #[test]
+    fn install_review_keeps_confirmed_and_unknown_together_and_reanalyses_after_a_change() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let sodium_extra = candidate_jar(
+            &config,
+            "sodium-extra.jar",
+            &fabric_mod_json(
+                "sodiumextra",
+                "0.5.10",
+                "Sodium Extra",
+                r#"{"minecraft":">=1.21","sodium":">=1.0"}"#,
+            ),
+        );
+        let emf = candidate_jar(
+            &config,
+            "emf.jar",
+            &fabric_mod_json(
+                "entity_model_features",
+                "2.0.4",
+                "[EMF] Entity Model Features",
+                r#"{"fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let batch = || {
+            vec![
+                compat_candidate(
+                    "sodium-extra",
+                    "Sodium Extra",
+                    "0.5.10",
+                    sodium_extra.clone(),
+                    true,
+                ),
+                compat_candidate(
+                    "emf",
+                    "[EMF] Entity Model Features",
+                    "2.0.4",
+                    emf.clone(),
+                    true,
+                ),
+            ]
+        };
+        let first = analyze_install_candidates(&config, &name, batch()).unwrap();
+
+        assert!(first.pre_install_findings.iter().any(|finding| {
+            finding.reason == "dependency_version_mismatch"
+                && finding.status == crate::compatibility::CompatibilityStatus::Confirmed
+        }));
+        assert!(first
+            .pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+
+        // The reviewed set is only valid for the snapshot it was taken on.
+        std::fs::write(
+            mods.join("added-by-user.jar"),
+            b"not a real jar, but it changes the snapshot",
+        )
+        .unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &first.snapshot_fingerprint).is_err());
+
+        // Re-analysis returns a fresh fingerprint for the changed instance and
+        // that fingerprint authorizes the retried install.
+        let second = analyze_install_candidates(&config, &name, batch()).unwrap();
+        assert_ne!(second.snapshot_fingerprint, first.snapshot_fingerprint);
+        assert_eq!(
+            verify_install_batch_snapshot(&mods, &second.snapshot_fingerprint).unwrap(),
+            second.snapshot_fingerprint
+        );
+    }
 }
