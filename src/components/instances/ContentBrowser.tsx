@@ -28,6 +28,9 @@ import {
 } from '../../lib/contentProviders';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { batchImportToastType } from '../../lib/localImport';
+import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
+import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
+import { InstallCompatibilityResults } from './InstallCompatibilityResults';
 import { formatBytes } from '../../lib/format';
 import {
   fileProgressPercent,
@@ -63,6 +66,7 @@ import {
   type ContentConflict,
 } from '../../lib/contentConflicts';
 import { installCompletionAction, returnToInstalledContent } from '../../lib/contentInstallFlow';
+import { selectionSignatureOf } from '../../lib/installSelectionSignature';
 
 type Hit = ProviderProject;
 
@@ -236,6 +240,8 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   }, []);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [subView, setSubView] = useState<'search' | 'confirm'>('search');
+  const subViewRef = useRef(subView);
+  subViewRef.current = subView;
   const [installing, setInstalling] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(0);
   const [fileProgress, setFileProgress] = useState<FileProgressPayload | null>(null);
@@ -246,6 +252,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     key: string;
     requestId: string;
   } | null>(null);
+  const batchFileMapRef = useRef(new Map<string, { key: string; fileName: string; size?: number }>());
   const installBusyRef = useRef(false);
   const [popularOffset, setPopularOffset] = useState(0);
   const [resultsOffset, setResultsOffset] = useState(0);
@@ -262,6 +269,21 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   // installation, unresolved entries only warn (stage 3, roadmap items 14-15).
   const [conflicts, setConflicts] = useState<DepConflict[]>([]);
   const [unresolved, setUnresolved] = useState<UnresolvedDep[]>([]);
+  const [installCompatibility, setInstallCompatibility] = useState<InstallCompatibility | null>(null);
+  // The pre-install review and the install gate consume the same candidate
+  // findings. `report.findings` also contains problems between files that are
+  // already installed; those belong to the instance diagnostics, not to this
+  // install, and used to block it or invent a confirmed conflict.
+  const installFindings = installCompatibility
+    ? installCompatibility.preInstallFindings
+    : null;
+  const [installCompatibilityBusy, setInstallCompatibilityBusy] = useState(false);
+  const [installCompatibilityError, setInstallCompatibilityError] = useState<string | null>(null);
+  const [allowConfirmedConflicts, setAllowConfirmedConflicts] = useState(false);
+  const installCompatibilityReqRef = useRef(0);
+  // Signature of the selection that the current/last review was requested for.
+  const reviewedSelectionSignatureRef = useRef<string | null>(null);
+  const pendingReviewRef = useRef(false);
   const resolveReqRef = useRef(0);
   // Dependency resolution in flight: Install stays disabled with a spinner
   // until the graph arrives (owner wave 25 — the race used to let an install
@@ -342,6 +364,34 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
           payload.total,
         ),
       );
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [commitDownloadCards]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ requestId: string }>('content_install_batch_item_started', ({ payload }) => {
+      if (disposed) return;
+      const item = batchFileMapRef.current.get(payload.requestId);
+      if (!item) return;
+      activeFileRef.current = { key: item.key, requestId: payload.requestId };
+      setFileProgress({
+        url: '',
+        file_name: item.fileName,
+        downloaded: 0,
+        total: item.size && item.size > 0 ? item.size : null,
+        request_id: payload.requestId,
+      });
+      commitDownloadCards(startCard(downloadCardsRef.current, item.key, item.size));
     })
       .then((fn) => {
         if (disposed) fn();
@@ -1013,6 +1063,34 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     removeSelectedProject(providerId, projectId);
   };
 
+  // A review belongs to exactly one selection. Changing a version, swapping a
+  // file, adding or removing a mod invalidates the previous report: its
+  // fingerprint would still match the untouched mods folder, so reusing it
+  // could authorize installing a set that was never reviewed.
+  const selectionSignature = selectionSignatureOf(selectedItems);
+  useEffect(() => {
+    const reviewed = reviewedSelectionSignatureRef.current;
+    if (reviewed !== null && reviewed !== selectionSignature) {
+      reviewedSelectionSignatureRef.current = null;
+      pendingReviewRef.current = subViewRef.current === 'confirm' && selectedItemsRef.current.length > 0;
+      ++installCompatibilityReqRef.current;
+      setInstallCompatibility(null);
+      setInstallCompatibilityBusy(false);
+      setInstallCompatibilityError(null);
+      setAllowConfirmedConflicts(false);
+    }
+    if (!pendingReviewRef.current) return;
+    if (subViewRef.current !== 'confirm' || selectedItemsRef.current.length === 0) {
+      pendingReviewRef.current = false;
+      return;
+    }
+    // The new set may still be resolving its dependency graph; review it after
+    // that finishes instead of leaving the confirm view without an install path.
+    if (resolving) return;
+    pendingReviewRef.current = false;
+    void openInstallConfirmation();
+  }, [selectionSignature, resolving]);
+
   const finishDownloadView = async () => {
     commitSelectedItems([]);
     downloadCardsRef.current = {};
@@ -1024,10 +1102,62 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     await returnToInstalledContent(onInstalled, onClose);
   };
 
+  const openInstallConfirmation = async () => {
+    if (resolving || selectedItemsRef.current.length === 0) return;
+    setSubView('confirm');
+    setInstallCompatibility(null);
+    setInstallCompatibilityError(null);
+    setAllowConfirmedConflicts(false);
+    reviewedSelectionSignatureRef.current = selectionSignatureOf(selectedItemsRef.current);
+    const requestId = ++installCompatibilityReqRef.current;
+    const candidates = selectedItemsRef.current.map((item) => ({
+      project_id: item.projectId,
+      version_id: item.versionId || '',
+      name: item.name,
+      version_label: item.versionName || '',
+      icon_url: item.iconUrl || null,
+      file: {
+        url: item.downloadUrl,
+        filename: item.filename,
+        sha1: item.sha1 || null,
+        file_id: item.fileId || null,
+      },
+      depth: 0,
+      required_by: [],
+      is_root: !item.isDependency,
+      provider: item.source || 'modrinth',
+    }));
+    setInstallCompatibilityBusy(true);
+    try {
+      const payload = await invoke<unknown>('cmd_analyze_install_compatibility', {
+        instanceName,
+        candidates,
+      });
+      const validation = validateInstallCompatibility(payload);
+      if (!validation.ok) throw new Error(validation.error);
+      if (requestId === installCompatibilityReqRef.current) setInstallCompatibility(validation.value);
+    } catch (error: any) {
+      if (requestId === installCompatibilityReqRef.current) {
+        setInstallCompatibilityError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (requestId === installCompatibilityReqRef.current) setInstallCompatibilityBusy(false);
+    }
+  };
+
   const handleDownloadAll = async () => {
     if (installBusyRef.current) return;
+    if (!canInstallAfterCompatibilityReview(
+      installFindings,
+      installCompatibilityBusy,
+      Boolean(installCompatibility?.snapshotFingerprint),
+      allowConfirmedConflicts,
+    ) || !installCompatibility) return;
     const items = selectedItemsRef.current;
     if (items.length === 0) return;
+    // Defense in depth: the snapshot fingerprint only proves the installed
+    // mods did not change, not that this exact selection was reviewed.
+    if (reviewedSelectionSignatureRef.current !== selectionSignatureOf(items)) return;
     installBusyRef.current = true;
 
     setInstalling(true);
@@ -1042,48 +1172,85 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
 
     let success = 0;
     let failed = 0;
-    for (const item of items) {
+    let snapshotChanged = false;
+    const requests = items.map((item) => {
       const key = downloadCardKey(item);
       const requestId = nextInstallRequestId();
-      // The backend resolves the download URL from provider metadata, so it
-      // may differ from the catalog URL (or be empty for CurseForge). The
-      // request id is the stable identity; the filename is only displayed.
-      activeFileRef.current = { key, requestId };
-      setFileProgress({
-        url: '',
-        file_name: item.filename,
-        downloaded: 0,
-        total: item.size && item.size > 0 ? item.size : null,
-        request_id: requestId,
+      batchFileMapRef.current.set(requestId, { key, fileName: item.filename, size: item.size });
+      return {
+        downloadUrl: item.downloadUrl,
+        fileName: item.filename,
+        subfolder,
+        projectId: item.projectId || null,
+        projectName: item.name || null,
+        versionId: item.versionId ?? null,
+        versionNumber: item.versionName || null,
+        provider: item.source || 'modrinth',
+        expectedSha1: item.sha1 || '',
+        fileId: item.fileId ?? null,
+        requestId,
+      };
+    });
+    try {
+      const results = await invoke<Array<{
+        success: boolean;
+        fileName: string | null;
+        error: string | null;
+        snapshotChanged: boolean;
+      }>>('cmd_download_compatibility_batch', {
+        instanceName,
+        expectedModSnapshot: installCompatibility.snapshotFingerprint,
+        items: requests,
       });
-      commitDownloadCards(startCard(downloadCardsRef.current, key, item.size));
-      try {
-        await invoke('cmd_download_to_folder', {
-          instanceName,
-          downloadUrl: item.downloadUrl,
-          fileName: item.filename,
-          subfolder,
-          projectId: item.projectId || null,
-          projectName: item.name || null,
-          versionId: item.versionId ?? null,
-          versionNumber: item.versionName || null,
-          provider: item.source || 'modrinth',
-          expectedSha1: item.sha1 || '',
-          fileId: item.fileId ?? null,
-          requestId,
-        });
-        success++;
-        commitDownloadCards(completeCard(downloadCardsRef.current, key));
-      } catch (e: any) {
-        failed++;
-        commitDownloadCards(failCard(downloadCardsRef.current, key));
-        addToast(t('content.install_error', { name: item.name, error: e.toString() }), 'error');
+      for (const [index, result] of results.entries()) {
+        const item = items[index];
+        const key = downloadCardKey(item);
+        if (result.success) {
+          success++;
+          commitDownloadCards(completeCard(downloadCardsRef.current, key));
+        } else {
+          failed++;
+          commitDownloadCards(failCard(downloadCardsRef.current, key));
+          addToast(t('content.install_error', {
+            name: item.name,
+            error: result.error || t('content.install_compat_error', { error: 'Unknown error' }),
+          }), 'error');
+        }
+        if (result.snapshotChanged) {
+          snapshotChanged = true;
+          break;
+        }
       }
+      if (results.length < items.length && !snapshotChanged) {
+        failed += items.length - results.length;
+        snapshotChanged = true;
+      }
+    } catch (error: any) {
+      const message = error?.toString?.() ?? String(error);
+      if (message.toLowerCase().includes('changed after compatibility review')) {
+        snapshotChanged = true;
+      } else {
+        failed += items.length;
+        addToast(t('content.install_error', { name: label, error: message }), 'error');
+        for (const item of items) {
+          commitDownloadCards(failCard(downloadCardsRef.current, downloadCardKey(item)));
+        }
+      }
+    } finally {
+      batchFileMapRef.current.clear();
       activeFileRef.current = null;
     }
 
     setFileProgress(null);
     setInstalling(false);
+    if (snapshotChanged) {
+      installBusyRef.current = false;
+      setInstallCompatibility(null);
+      setAllowConfirmedConflicts(false);
+      setDownloadSummary(null);
+      await openInstallConfirmation();
+      return;
+    }
     addToast(
       t('content.install_result', { success: success.toString(), failed: failed.toString() }),
       batchImportToastType(success, failed),
@@ -1371,7 +1538,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               <Check size={14} /> {t('content.download_finished_btn')}
             </Button>
           ) : (
-            <Button onClick={handleDownloadAll} disabled={installing || resolving || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving}>
+            <Button onClick={handleDownloadAll} disabled={installing || resolving || !canInstallAfterCompatibilityReview(installFindings, installCompatibilityBusy, Boolean(installCompatibility?.snapshotFingerprint), allowConfirmedConflicts) || selectedItems.length === 0 || conflicts.length > 0} loading={installing || resolving || installCompatibilityBusy}>
               <Download size={14} /> {t('common.install')}
             </Button>
           )}
@@ -1488,6 +1655,22 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               ))}
             </div>
           )}
+          <div className="content-compatibility-review__live-region" aria-live="polite" aria-label={t('content.install_compat_heading')}>
+            {installCompatibilityBusy && <div className="content-compatibility-review__loading">
+              <SnakeSpinner size={16} />
+              <span>{t('content.install_compat_checking')}</span>
+            </div>}
+            {installCompatibilityError && <p className="content-compatibility-review__error" role="alert">
+              {t('content.install_compat_error', { error: installCompatibilityError })}
+            </p>}
+            {installCompatibility && <InstallCompatibilityResults
+              preInstallComplete={installCompatibility.preInstallComplete}
+              preInstallFindings={installCompatibility.preInstallFindings}
+              candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
+              allowConfirmedConflicts={allowConfirmedConflicts}
+              onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}
+            />}
+          </div>
           {direct.length > 0 && (
             <div style={{ marginBottom: 'var(--space-lg)' }}>
               <h3 style={{ fontSize: 'var(--font-size-md)', fontWeight: 600, marginBottom: 'var(--space-sm)' }}>{t('content.mods_heading', { label, count: direct.length.toString() })}</h3>
@@ -1909,7 +2092,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             ))}
           </div>
           <Button size="sm" variant="ghost" onClick={() => setSelectedItems([])} style={{ flexShrink: 0 }}>{t('common.clear')}</Button>
-          <Button size="sm" onClick={() => setSubView('confirm')} style={{ flexShrink: 0 }}>
+          <Button size="sm" onClick={() => { void openInstallConfirmation(); }} disabled={resolving || selectedItems.length === 0} style={{ flexShrink: 0 }}>
             {t('common.confirm')}
           </Button>
         </div>

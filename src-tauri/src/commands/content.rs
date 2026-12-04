@@ -3,7 +3,7 @@
 //! compatibility classification replacing the old per-mod frontend polling.
 
 use crate::commands::instances::validate_instance_name;
-use crate::compatibility::{analyze_installed_mods, CompatibilityReport};
+use crate::compatibility::{analyze_planned_mods, CompatibilityReport};
 use crate::config::AppConfig;
 use crate::content::{
     self, DepEdge, GraphInput, InstalledContent, InstalledProject, PlanFile, ProjectKey,
@@ -13,58 +13,744 @@ use crate::content::{
 use crate::instances;
 use crate::modrinth;
 use crate::AppState;
+use sha2::Digest;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::State;
 
-/// Analyze one instance from its current installed-file and cached metadata snapshot.
-fn analyze_instance_compatibility(
-    config: &AppConfig,
-    instance_name: &str,
-) -> Result<CompatibilityReport, String> {
-    validate_instance_name(instance_name)?;
-    let instances_dir = config.instances_dir();
-    let instance = instances::get_instance(&instances_dir, instance_name)
-        .map_err(|error| error.to_string())?;
-    let mods_dir = instance.mods_dir(&instances_dir);
-    match std::fs::metadata(&mods_dir) {
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(format!(
-                "Mods path is not a directory: {}",
-                mods_dir.display()
-            ));
-        }
-        Ok(_) => {
-            let entries = std::fs::read_dir(&mods_dir).map_err(|error| error.to_string())?;
-            for entry in entries {
-                entry.map_err(|error| error.to_string())?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    let installed = content::list_installed(&mods_dir, "mod");
-    let metadata = crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
-        .map_err(|error| error.to_string())?;
-    Ok(analyze_installed_mods(&instance, &installed, &metadata))
+/// Hash the exact enabled and disabled JAR bytes used by installation review.
+/// Filenames and contents both participate so replacements and renames invalidate it.
+pub fn mod_snapshot_fingerprint(mods_dir: &std::path::Path) -> Result<String, String> {
+    let entries = mod_snapshot_entries(mods_dir)?;
+    mod_snapshot_entries_fingerprint(&entries)
 }
 
-/// Analyze installed mods locally using cached JAR metadata. This is separate
-/// from the provider catalog check and never performs a network request.
+pub(crate) fn mod_snapshot_entries(
+    mods_dir: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut entries = std::collections::BTreeMap::new();
+    match std::fs::read_dir(mods_dir) {
+        Ok(dir) => {
+            for item in dir {
+                let item = item.map_err(|e| e.to_string())?;
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !(name.ends_with(".jar") || name.ends_with(".jar.disabled")) {
+                    continue;
+                }
+                let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err(format!("Mod snapshot contains a non-regular file: {name}"));
+                }
+                let digest = crate::download::hash_file_sha256(&path).map_err(|e| e.to_string())?;
+                entries.insert(name, digest);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(entries)
+}
+
+pub(crate) fn mod_snapshot_entries_fingerprint(
+    entries: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
+    Ok(hex::encode(sha2::Sha256::digest(canonical)))
+}
+
+/// Refuse to advance an install batch when the instance changed outside the
+/// batch since its last accepted snapshot. The caller refreshes the expected
+/// value after each successful file installed by that same batch.
+pub(crate) fn verify_install_batch_snapshot(
+    mods_dir: &std::path::Path,
+    expected: &str,
+) -> Result<String, String> {
+    let actual = mod_snapshot_fingerprint(mods_dir)?;
+    if actual != expected {
+        return Err(
+            "Installed mods changed after compatibility review; review the install again".into(),
+        );
+    }
+    Ok(actual)
+}
+
+pub(crate) fn advance_install_batch_snapshot(
+    previous: &std::collections::BTreeMap<String, String>,
+    actual: &std::collections::BTreeMap<String, String>,
+    installed_mod: Option<(&str, &str, Option<&str>)>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut expected = previous.clone();
+    if let Some((file_name, sha256, replaced_file)) = installed_mod {
+        if let Some(replaced_file) = replaced_file {
+            remove_mod_enabled_disabled_pair(&mut expected, replaced_file);
+        }
+        let destination_existed = previous.contains_key(file_name);
+        expected.remove(file_name);
+        // The transaction parks the destination's disabled twin only when
+        // the destination itself exists (that is the condition used before
+        // calling stash_old_content_files). Preserve an orphan twin otherwise.
+        if destination_existed {
+            remove_mod_enabled_disabled_twin(&mut expected, file_name);
+        }
+        expected.insert(file_name.to_string(), sha256.to_string());
+    }
+    if &expected != actual {
+        return Err(
+            "Installed mods changed after compatibility review; review the install again".into(),
+        );
+    }
+    Ok(expected)
+}
+
+fn remove_mod_enabled_disabled_pair(
+    entries: &mut std::collections::BTreeMap<String, String>,
+    name: &str,
+) {
+    entries.remove(name);
+    remove_mod_enabled_disabled_twin(entries, name);
+}
+
+fn remove_mod_enabled_disabled_twin(
+    entries: &mut std::collections::BTreeMap<String, String>,
+    name: &str,
+) {
+    let twin = if let Some(enabled) = name.strip_suffix(".disabled") {
+        enabled.to_string()
+    } else if name.ends_with(".jar") {
+        format!("{name}.disabled")
+    } else {
+        return;
+    };
+    entries.remove(&twin);
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCompatibilityReport {
+    pub report: CompatibilityReport,
+    pub snapshot_fingerprint: String,
+    pub candidate_metadata_warnings: Vec<CandidateMetadataWarning>,
+    pub pre_install_findings: Vec<PreInstallFinding>,
+    /// Completeness of the selected batch only. The analyzer report also covers
+    /// already-installed files, so its `complete` flag must not decide whether
+    /// this review is complete.
+    pub pre_install_complete: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreInstallFinding {
+    pub status: crate::compatibility::CompatibilityStatus,
+    pub kind: PreInstallFindingKind,
+    /// Stable analyzer reason code for presentation grouping; never shown raw.
+    pub reason: String,
+    pub source: Option<PreInstallMod>,
+    pub related: Vec<PreInstallMod>,
+    /// Multi-participant findings (such as duplicate mod IDs) stay a group;
+    /// they are never expanded into every possible pair.
+    pub participants: Vec<PreInstallMod>,
+    pub requirement: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreInstallFindingKind {
+    Duplicate,
+    Dependency,
+    MissingDependency,
+    Incompatibility,
+    Loader,
+    Metadata,
+    Other,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreInstallMod {
+    pub name: String,
+    pub role: PreInstallModRole,
+    pub versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreInstallModRole {
+    Candidate,
+    Dependency,
+    Installed,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CandidateMetadataIssue {
+    InvalidPlanMetadata,
+    ProviderLookupFailed,
+    CandidateUnavailable,
+    InvalidChecksum,
+    DownloadOrChecksumFailed,
+    CacheUnavailable,
+    CachePublishFailed,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateMetadataWarning {
+    pub candidate_name: String,
+    pub candidate_version: Option<String>,
+    pub issue: CandidateMetadataIssue,
+}
+
+/// Analyze the complete resolver-produced install plan before touching the
+/// instance. Candidate archives are kept in a SHA-1-addressed cache outside
+/// the instance and parsed by the installed-mod parser.
 #[tauri::command]
-pub async fn cmd_analyze_instance_mod_compatibility(
+pub async fn cmd_analyze_install_compatibility(
     state: State<'_, AppState>,
     instance_name: String,
-) -> Result<CompatibilityReport, String> {
+    candidates: Vec<content::PlanItem>,
+) -> Result<InstallCompatibilityReport, String> {
     validate_instance_name(&instance_name)?;
-    let config = state
-        .config
-        .lock()
-        .map_err(|error| error.to_string())?
-        .clone();
-    tokio::task::spawn_blocking(move || analyze_instance_compatibility(&config, &instance_name))
+    if candidates.is_empty() || candidates.len() > 128 {
+        return Err("Invalid compatibility candidate batch size".to_string());
+    }
+    let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let cache_dir = config.data_dir.join("compatibility-candidates");
+    let cache_available = ensure_candidate_cache_dir(&config.data_dir, &cache_dir).is_ok();
+    let curseforge_api_key = config.curseforge_api_key.clone();
+    let mut materialized = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let usable_path = if cache_available {
+            materialize_candidate_metadata(&candidate, &cache_dir, &curseforge_api_key).await
+        } else {
+            Err(CandidateMetadataIssue::CacheUnavailable)
+        };
+        materialized.push((candidate, usable_path));
+    }
+    tokio::task::spawn_blocking(move || {
+        analyze_install_candidates(&config, &instance_name, materialized)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn materialize_candidate_metadata(
+    candidate: &content::PlanItem,
+    cache_dir: &std::path::Path,
+    curseforge_api_key: &str,
+) -> Result<PathBuf, CandidateMetadataIssue> {
+    if candidate.provider == "curseforge" {
+        let project_id = candidate
+            .project_id
+            .parse::<u64>()
+            .map_err(|_| CandidateMetadataIssue::InvalidPlanMetadata)?;
+        let file_id = candidate
+            .file
+            .file_id
+            .as_deref()
+            .ok_or(CandidateMetadataIssue::InvalidPlanMetadata)?
+            .parse::<u64>()
+            .map_err(|_| CandidateMetadataIssue::InvalidPlanMetadata)?;
+        crate::content_install::ensure_api_key(curseforge_api_key)
+            .map_err(|_| CandidateMetadataIssue::ProviderLookupFailed)?;
+        let response = crate::curseforge::get_files_by_ids(&[file_id], curseforge_api_key)
+            .await
+            .map_err(|_| CandidateMetadataIssue::ProviderLookupFailed)?;
+        let file = response
+            .into_iter()
+            .find(|file| {
+                file.id == file_id && file.mod_id == project_id && file.is_available != Some(false)
+            })
+            .ok_or(CandidateMetadataIssue::CandidateUnavailable)?;
+        let sha1 = file
+            .sha1_hash()
+            .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
+        if !candidate
+            .file
+            .sha1
+            .as_deref()
+            .is_some_and(|expected| expected.eq_ignore_ascii_case(sha1))
+            || !crate::download::is_valid_asset_hash(sha1)
+        {
+            return Err(CandidateMetadataIssue::InvalidChecksum);
+        }
+        let path = candidate_cache_path(cache_dir, sha1)
+            .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
+        if cached_candidate_is_valid(cache_dir, &path, sha1) {
+            return Ok(path);
+        }
+        let staging = CandidateCacheStage::create(cache_dir)
+            .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
+        let staged_jar = staging.path.join("candidate.jar");
+        let hash = crate::integrity::HashSpec::from_sha1(sha1)
+            .ok()
+            .flatten()
+            .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
+        crate::curseforge::download_cf_native(
+            project_id,
+            file_id,
+            &file.file_name,
+            &hash,
+            Some(file.file_length),
+            &staged_jar,
+            curseforge_api_key,
+        )
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|_| CandidateMetadataIssue::DownloadOrChecksumFailed)?;
+        return publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1)
+            .ok_or(CandidateMetadataIssue::CachePublishFailed);
+    }
+    let sha1 = candidate
+        .file
+        .sha1
+        .as_deref()
+        .ok_or(CandidateMetadataIssue::InvalidPlanMetadata)?;
+    if !crate::download::is_valid_asset_hash(sha1) || candidate.file.url.is_empty() {
+        return Err(CandidateMetadataIssue::InvalidPlanMetadata);
+    }
+    let path = candidate_cache_path(cache_dir, sha1)
+        .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
+    if cached_candidate_is_valid(cache_dir, &path, sha1) {
+        return Ok(path);
+    }
+    let staging = CandidateCacheStage::create(cache_dir)
+        .map_err(|_| CandidateMetadataIssue::CacheUnavailable)?;
+    let staged_jar = staging.path.join("candidate.jar");
+    let hash = crate::integrity::HashSpec::from_sha1(sha1)
+        .ok()
+        .flatten()
+        .ok_or(CandidateMetadataIssue::InvalidChecksum)?;
+    crate::download::download_file_verified(&candidate.file.url, &staged_jar, &hash)
+        .await
+        .map_err(|_| CandidateMetadataIssue::DownloadOrChecksumFailed)?;
+    publish_candidate_cache_file(cache_dir, &path, &staged_jar, sha1)
+        .ok_or(CandidateMetadataIssue::CachePublishFailed)
+}
+
+fn ensure_candidate_cache_dir(data_dir: &Path, cache_dir: &Path) -> std::io::Result<()> {
+    crate::import::ensure_no_reparse_points(data_dir, cache_dir)?;
+    std::fs::create_dir_all(cache_dir)?;
+    crate::import::ensure_no_reparse_points(data_dir, cache_dir)?;
+    let metadata = std::fs::symlink_metadata(cache_dir)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Compatibility candidate cache is not a real directory",
+        ));
+    }
+    Ok(())
+}
+
+fn candidate_cache_path(cache_dir: &Path, sha1: &str) -> std::io::Result<PathBuf> {
+    if !crate::download::is_valid_asset_hash(sha1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid candidate SHA-1",
+        ));
+    }
+    let path = cache_dir.join(format!("{}.jar", sha1.to_ascii_lowercase()));
+    crate::import::ensure_no_reparse_points(cache_dir, &path)?;
+    Ok(path)
+}
+
+fn cached_candidate_is_valid(cache_dir: &Path, path: &Path, sha1: &str) -> bool {
+    if crate::import::ensure_no_reparse_points(cache_dir, path).is_err() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.is_file()
+        && !metadata.file_type().is_symlink()
+        && crate::download::verify_sha1(path, sha1).unwrap_or(false)
+}
+
+struct CandidateCacheStage {
+    path: PathBuf,
+}
+
+impl CandidateCacheStage {
+    fn create(cache_dir: &Path) -> std::io::Result<Self> {
+        for _ in 0..8 {
+            let path = cache_dir.join(format!(".candidate-{}", uuid::Uuid::new_v4()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    crate::import::ensure_no_reparse_points(cache_dir, &path)?;
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Could not allocate a unique compatibility candidate staging directory",
+        ))
+    }
+}
+
+impl Drop for CandidateCacheStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn publish_candidate_cache_file(
+    cache_dir: &Path,
+    destination: &Path,
+    staged_jar: &Path,
+    sha1: &str,
+) -> Option<PathBuf> {
+    if !cached_candidate_is_valid(cache_dir, staged_jar, sha1) {
+        return None;
+    }
+    crate::import::ensure_no_reparse_points(cache_dir, destination).ok()?;
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            if crate::download::verify_sha1(destination, sha1).unwrap_or(false) {
+                return Some(destination.to_path_buf());
+            }
+            std::fs::remove_file(destination).ok()?;
+        }
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    std::fs::rename(staged_jar, destination).ok()?;
+    Some(destination.to_path_buf())
+}
+
+fn analyze_install_candidates(
+    config: &AppConfig,
+    instance_name: &str,
+    candidates: Vec<(content::PlanItem, Result<PathBuf, CandidateMetadataIssue>)>,
+) -> Result<InstallCompatibilityReport, String> {
+    let instances_dir = config.instances_dir();
+    let instance =
+        instances::get_instance(&instances_dir, instance_name).map_err(|e| e.to_string())?;
+    let mods_dir = instance.mods_dir(&instances_dir);
+    let before = mod_snapshot_fingerprint(&mods_dir)?;
+    let installed = content::list_installed(&mods_dir, "mod");
+    // A local parser/cache failure must lower report completeness rather than
+    // prevent the user from seeing an explicit unknown result. The analyzer
+    // emits unknown findings for every installed file without metadata.
+    let installed_metadata =
+        crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
+            .unwrap_or_default();
+    let mut parsed = Vec::with_capacity(candidates.len());
+    let mut root_candidate_files = HashSet::new();
+    let mut candidate_metadata_warnings = Vec::new();
+    for (candidate, cached_result) in candidates {
+        let provider = match candidate.provider.as_str() {
+            "modrinth" | "curseforge" => candidate.provider.as_str(),
+            _ => "modrinth",
+        };
+        let filename = format!("planned:{}:{}", provider, candidate.project_id);
+        if candidate.is_root {
+            root_candidate_files.insert(filename.clone());
+        }
+        let file = InstalledContent {
+            filename,
+            content_type: "mod".to_string(),
+            provider: provider.to_string(),
+            project_id: Some(candidate.project_id.clone()),
+            version_id: Some(candidate.version_id.clone()),
+            file_id: candidate.file.file_id.clone(),
+            project_name: Some(candidate.name.clone()),
+            version_number: Some(candidate.version_label.clone()),
+            hash: candidate.file.sha1.clone(),
+            enabled: true,
+            installed_at: None,
+        };
+        let metadata = cached_result.as_ref().ok().map(|path| {
+            crate::commands::mods::parse_candidate_mod_metadata(
+                path,
+                &format!("planned:{}:{}", provider, candidate.project_id),
+                provider,
+                &candidate.project_id,
+                &instance,
+            )
+        });
+        if let Err(issue) = cached_result {
+            candidate_metadata_warnings.push(CandidateMetadataWarning {
+                candidate_name: candidate.name.clone(),
+                candidate_version: Some(candidate.version_label.clone()),
+                issue,
+            });
+        }
+        parsed.push((
+            file,
+            metadata.unwrap_or_else(|| crate::commands::mods::ModMetadata {
+                filename: format!("planned:{}:{}", provider, candidate.project_id),
+                name: candidate.name,
+                version: candidate.version_label,
+                mod_id: None,
+                authors: vec![],
+                homepage: None,
+                provider: provider.to_string(),
+                loaders: vec![],
+                version_known: false,
+                enabled: true,
+                file_size: 0,
+                icon: None,
+                slug: None,
+                project_id: Some(candidate.project_id),
+                slug_verified: true,
+                mod_entries: vec![],
+                metadata_complete: false,
+            }),
+        ));
+    }
+    let report = analyze_planned_mods(&instance, &installed, &installed_metadata, &parsed);
+    let pre_install_findings = build_pre_install_findings(
+        &report,
+        &installed,
+        &installed_metadata,
+        &parsed,
+        &root_candidate_files,
+    );
+    let after = mod_snapshot_fingerprint(&mods_dir)?;
+    if before != after {
+        return Err(
+            "Installed mods changed during compatibility analysis; analyze again".to_string(),
+        );
+    }
+    // `report.complete` is lowered by unrelated installed files (for example an
+    // old JAR without a readable descriptor). The review must only be
+    // incomplete when something in the selected batch could not be checked.
+    let pre_install_complete = candidate_metadata_warnings.is_empty()
+        && !pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown);
+    Ok(InstallCompatibilityReport {
+        report,
+        snapshot_fingerprint: before,
+        candidate_metadata_warnings,
+        pre_install_findings,
+        pre_install_complete,
+    })
+}
+
+fn build_pre_install_findings(
+    report: &CompatibilityReport,
+    installed: &[InstalledContent],
+    installed_metadata: &[crate::commands::mods::ModMetadata],
+    candidates: &[(InstalledContent, crate::commands::mods::ModMetadata)],
+    root_candidate_files: &HashSet<String>,
+) -> Vec<PreInstallFinding> {
+    let mut display = HashMap::<String, PreInstallMod>::new();
+    let mut display_identity = HashMap::<String, String>::new();
+    let mut candidate_files = HashSet::<String>::new();
+    let by_filename: HashMap<_, _> = installed_metadata
+        .iter()
+        .map(|item| (item.filename.as_str(), item))
+        .collect();
+    for file in installed {
+        let meta = by_filename.get(file.filename.as_str()).copied();
+        display.insert(
+            file.filename.clone(),
+            PreInstallMod {
+                name: file
+                    .project_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        meta.map(|item| item.name.clone())
+                            .filter(|name| !name.trim().is_empty())
+                    })
+                    .unwrap_or_default(),
+                role: PreInstallModRole::Installed,
+                versions: meta
+                    .filter(|item| item.version_known)
+                    .map(|item| vec![item.version.clone()])
+                    .unwrap_or_default(),
+            },
+        );
+        display_identity.insert(
+            file.filename.clone(),
+            file.project_id
+                .as_ref()
+                .or_else(|| meta.and_then(|item| item.project_id.as_ref()))
+                .map_or_else(
+                    || file.filename.clone(),
+                    |project_id| format!("{}:{project_id}", file.provider),
+                ),
+        );
+    }
+    for (file, metadata) in candidates {
+        candidate_files.insert(file.filename.clone());
+        display.insert(
+            file.filename.clone(),
+            PreInstallMod {
+                name: file
+                    .project_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| (!metadata.name.trim().is_empty()).then(|| metadata.name.clone()))
+                    .unwrap_or_default(),
+                role: if root_candidate_files.contains(&file.filename) {
+                    PreInstallModRole::Candidate
+                } else {
+                    PreInstallModRole::Dependency
+                },
+                versions: file
+                    .version_number
+                    .clone()
+                    .filter(|version| !version.trim().is_empty())
+                    .into_iter()
+                    .collect(),
+            },
+        );
+        display_identity.insert(
+            file.filename.clone(),
+            file.project_id.as_ref().map_or_else(
+                || file.filename.clone(),
+                |project_id| format!("{}:{project_id}", file.provider),
+            ),
+        );
+    }
+
+    report
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let candidate_participates = finding
+                .affected_files
+                .iter()
+                .any(|name| candidate_files.contains(name));
+            if !candidate_participates {
+                return None;
+            }
+
+            let mut affected: Vec<_> = finding
+                .affected_files
+                .iter()
+                .filter_map(|filename| display.get(filename).map(|item| (filename, item.clone())))
+                .collect();
+            affected.sort_by(|a, b| a.0.cmp(b.0));
+            affected.dedup_by(|a, b| a.0 == b.0);
+            let participants = if finding.dependency.is_some() {
+                Vec::new()
+            } else {
+                merge_pre_install_mods(
+                    affected.iter().map(|(filename, _)| filename.as_str()),
+                    &display,
+                    &display_identity,
+                )
+            };
+            let provider_names: HashSet<_> = finding
+                .dependency
+                .as_ref()
+                .into_iter()
+                .flat_map(|detail| {
+                    detail
+                        .providers
+                        .iter()
+                        .map(|provider| provider.filename.as_str())
+                })
+                .collect();
+            let source = if finding.code == "duplicate_mod_id" {
+                None
+            } else if let Some(dependency) = finding.dependency.as_ref() {
+                display.get(&dependency.owner_filename).cloned()
+            } else {
+                finding
+                    .affected_files
+                    .iter()
+                    .find(|name| !provider_names.contains(name.as_str()))
+                    .and_then(|name| display.get(name))
+                    .cloned()
+            };
+            let related = if finding.code == "duplicate_mod_id" {
+                Vec::new()
+            } else if let Some(detail) = finding.dependency.as_ref() {
+                merge_pre_install_mods(
+                    detail
+                        .providers
+                        .iter()
+                        .map(|provider| provider.filename.as_str()),
+                    &display,
+                    &display_identity,
+                )
+            } else {
+                let source_file = finding
+                    .affected_files
+                    .iter()
+                    .find(|name| !provider_names.contains(name.as_str()));
+                merge_pre_install_mods(
+                    finding
+                        .affected_files
+                        .iter()
+                        .filter(|name| source_file.is_none_or(|source| *name != source))
+                        .map(String::as_str),
+                    &display,
+                    &display_identity,
+                )
+            };
+            let kind = match finding.code.as_str() {
+                "duplicate_mod_id" => PreInstallFindingKind::Duplicate,
+                "missing_dependency" => PreInstallFindingKind::MissingDependency,
+                "dependency_requirement_mismatch" | "dependency_disabled" => {
+                    PreInstallFindingKind::Dependency
+                }
+                "dependency_version_mismatch"
+                | "dependency_version_unknown"
+                | "dependency_version_unverified"
+                | "dependency_kind_unknown"
+                | "dependency_side_unknown"
+                | "recommended_dependency_missing" => PreInstallFindingKind::Dependency,
+                "declared_conflict" | "declared_incompatibility" | "incompatibility_unverified" => {
+                    PreInstallFindingKind::Incompatibility
+                }
+                "loader_mismatch"
+                | "loader_dependency_mismatch"
+                | "loader_dependency_unavailable"
+                | "loader_compatibility_unknown" => PreInstallFindingKind::Loader,
+                "metadata_unavailable" | "metadata_incomplete" => PreInstallFindingKind::Metadata,
+                _ => PreInstallFindingKind::Other,
+            };
+            let requirement = finding.dependency.as_ref().and_then(|detail| {
+                detail.requirement.clone().or_else(|| {
+                    (!detail.alternatives.is_empty()).then(|| detail.alternatives.join(" or "))
+                })
+            });
+            Some(PreInstallFinding {
+                status: finding.status,
+                kind,
+                reason: finding.code.clone(),
+                source,
+                related,
+                participants,
+                requirement,
+            })
+        })
+        .collect()
+}
+
+fn merge_pre_install_mods<'a>(
+    files: impl Iterator<Item = &'a str>,
+    display: &HashMap<String, PreInstallMod>,
+    display_identity: &HashMap<String, String>,
+) -> Vec<PreInstallMod> {
+    let mut merged = std::collections::BTreeMap::<String, PreInstallMod>::new();
+    for filename in files {
+        let (Some(item), Some(identity)) = (display.get(filename), display_identity.get(filename))
+        else {
+            continue;
+        };
+        let key = format!("{:?}:{identity}", item.role);
+        let grouped = merged.entry(key).or_insert_with(|| PreInstallMod {
+            name: item.name.clone(),
+            role: item.role,
+            versions: Vec::new(),
+        });
+        for version in &item.versions {
+            if !grouped.versions.contains(version) {
+                grouped.versions.push(version.clone());
+            }
+        }
+    }
+    merged.into_values().collect()
 }
 
 /// Content folders a content command may touch (mirrors the frontend maps).
@@ -935,7 +1621,95 @@ mod tests {
     }
 
     #[test]
-    fn local_compatibility_accepts_a_real_empty_mods_directory() {
+    fn install_compatibility_report_serializes_warnings_at_the_top_level() {
+        let payload = InstallCompatibilityReport {
+            report: CompatibilityReport {
+                complete: false,
+                files_analyzed: 1,
+                findings: vec![],
+            },
+            snapshot_fingerprint: "snapshot-hash".into(),
+            pre_install_findings: vec![],
+            pre_install_complete: false,
+            candidate_metadata_warnings: vec![CandidateMetadataWarning {
+                candidate_name: "Example Mod".into(),
+                candidate_version: Some("1.0".into()),
+                issue: CandidateMetadataIssue::DownloadOrChecksumFailed,
+            }],
+        };
+
+        let value = serde_json::to_value(payload).unwrap();
+        assert_eq!(
+            value["candidateMetadataWarnings"][0]["candidateName"],
+            "Example Mod"
+        );
+        assert_eq!(
+            value["candidateMetadataWarnings"][0]["issue"],
+            "downloadOrChecksumFailed"
+        );
+        assert_eq!(value["report"]["complete"], false);
+        assert_eq!(value["report"]["filesAnalyzed"], 1);
+        assert!(value["report"]["findings"].is_array());
+        assert!(value["report"].get("candidateMetadataWarnings").is_none());
+        assert!(value["preInstallFindings"].is_array());
+        assert_eq!(value["preInstallComplete"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_cache_rejects_a_symlinked_cache_directory() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, config, _) = compatibility_fixture();
+        let outside = config.data_dir.join("outside-cache");
+        std::fs::create_dir(&outside).unwrap();
+        let cache = config.data_dir.join("compatibility-candidates");
+        symlink(&outside, &cache).unwrap();
+
+        assert!(ensure_candidate_cache_dir(&config.data_dir, &cache).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_cache_does_not_accept_a_symlinked_cached_jar() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, config, _) = compatibility_fixture();
+        let cache = config.data_dir.join("compatibility-candidates");
+        ensure_candidate_cache_dir(&config.data_dir, &cache).unwrap();
+        let outside_file = config.data_dir.join("outside.jar");
+        std::fs::write(&outside_file, b"candidate").unwrap();
+        let sha1 = "a".repeat(40);
+        let cached_path = cache.join(format!("{sha1}.jar"));
+        symlink(&outside_file, &cached_path).unwrap();
+
+        assert!(!cached_candidate_is_valid(&cache, &cached_path, &sha1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn candidate_cache_rejects_a_junctioned_cache_directory() {
+        let (_temp, config, _) = compatibility_fixture();
+        let outside = config.data_dir.join("outside-cache");
+        std::fs::create_dir(&outside).unwrap();
+        let cache = config.data_dir.join("compatibility-candidates");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&cache)
+            .arg(&outside)
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            eprintln!("skipping junction test: mklink /J failed");
+            return;
+        }
+
+        assert!(ensure_candidate_cache_dir(&config.data_dir, &cache).is_err());
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn mod_snapshot_fingerprint_tracks_jar_names_and_contents() {
         let (_temp, config, name) = compatibility_fixture();
         let mods = config
             .instances_dir()
@@ -943,27 +1717,19 @@ mod tests {
             .join(".minecraft")
             .join("mods");
         std::fs::create_dir_all(&mods).unwrap();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(report.findings.is_empty());
+        let empty = mod_snapshot_fingerprint(&mods).unwrap();
+        std::fs::write(mods.join("first.jar"), b"one").unwrap();
+        let first = mod_snapshot_fingerprint(&mods).unwrap();
+        assert_ne!(empty, first);
+        std::fs::write(mods.join("first.jar"), b"two").unwrap();
+        let changed = mod_snapshot_fingerprint(&mods).unwrap();
+        assert_ne!(first, changed);
+        std::fs::rename(mods.join("first.jar"), mods.join("renamed.jar")).unwrap();
+        assert_ne!(changed, mod_snapshot_fingerprint(&mods).unwrap());
     }
 
     #[test]
-    fn local_compatibility_treats_an_absent_mods_directory_as_empty() {
-        let (_temp, config, name) = compatibility_fixture();
-
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
-
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(report.findings.is_empty());
-    }
-
-    #[test]
-    fn local_compatibility_does_not_restore_or_change_parked_files() {
+    fn install_batch_snapshot_advances_own_changes_and_rejects_external_changes() {
         let (_temp, config, name) = compatibility_fixture();
         let mods = config
             .instances_dir()
@@ -971,54 +1737,459 @@ mod tests {
             .join(".minecraft")
             .join("mods");
         std::fs::create_dir_all(&mods).unwrap();
-        let parked = mods.join(format!("pending.jar{}", instances::STASH_SUFFIX));
-        std::fs::write(&parked, b"parked user file").unwrap();
+        let reviewed = mod_snapshot_fingerprint(&mods).unwrap();
 
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
+        // A successful earlier item in this batch changes the snapshot. That
+        // change becomes the new baseline for the next item.
+        std::fs::write(mods.join("installed-by-batch.jar"), b"batch item").unwrap();
+        let after_batch_item = mod_snapshot_fingerprint(&mods).unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &reviewed).is_err());
+        let expected_for_next_item = after_batch_item;
+        assert_eq!(
+            verify_install_batch_snapshot(&mods, &expected_for_next_item).unwrap(),
+            expected_for_next_item
+        );
 
-        assert!(report.complete);
-        assert_eq!(report.files_analyzed, 0);
-        assert!(parked.exists());
-        assert!(!mods.join("pending.jar").exists());
+        // An unrelated mutation between two batch items must stop the batch.
+        std::fs::write(mods.join("external-change.jar"), b"external item").unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &expected_for_next_item).is_err());
     }
 
     #[test]
-    fn malformed_installed_jar_returns_an_incomplete_unknown_report() {
+    fn install_batch_delta_accepts_only_the_file_installed_by_the_batch() {
+        let previous = std::collections::BTreeMap::from([("old.jar".into(), "old-hash".into())]);
+        let actual = std::collections::BTreeMap::from([("new.jar".into(), "new-hash".into())]);
+        let expected = advance_install_batch_snapshot(
+            &previous,
+            &actual,
+            Some(("new.jar", "new-hash", Some("old.jar"))),
+        )
+        .expect("the declared batch file delta is accepted");
+        assert_eq!(expected, actual);
+
+        let external_change = std::collections::BTreeMap::from([
+            ("new.jar".into(), "new-hash".into()),
+            ("external.jar".into(), "external-hash".into()),
+        ]);
+        assert!(advance_install_batch_snapshot(&expected, &external_change, None,).is_err());
+    }
+
+    #[test]
+    fn install_batch_delta_accepts_replacement_of_enabled_and_disabled_twin() {
+        let previous = std::collections::BTreeMap::from([
+            ("old.jar".into(), "old-hash".into()),
+            ("old.jar.disabled".into(), "disabled-hash".into()),
+        ]);
+        let actual = std::collections::BTreeMap::from([("new.jar".into(), "new-hash".into())]);
+
+        assert_eq!(
+            advance_install_batch_snapshot(
+                &previous,
+                &actual,
+                Some(("new.jar", "new-hash", Some("old.jar"))),
+            )
+            .expect("the transaction parks both old enabled states"),
+            actual
+        );
+    }
+
+    #[test]
+    fn unavailable_candidate_metadata_is_reported_as_unknown_with_a_safe_reason() {
         let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::create_dir_all(&mods).unwrap();
-        std::fs::write(mods.join("broken.jar"), b"not a jar archive").unwrap();
+        let candidate = content::PlanItem {
+            project_id: "project-1".into(),
+            version_id: "version-1".into(),
+            name: "Example Mod".into(),
+            version_label: "1.0".into(),
+            icon_url: None,
+            file: content::PlanFile {
+                url: "https://example.invalid/mod.jar".into(),
+                filename: "example.jar".into(),
+                sha1: Some("a".repeat(40)),
+                file_id: None,
+            },
+            depth: 0,
+            required_by: vec![],
+            is_root: true,
+            provider: "modrinth".into(),
+        };
 
-        let report = analyze_instance_compatibility(&config, &name).unwrap();
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![(
+                candidate,
+                Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
+            )],
+        )
+        .unwrap();
 
-        assert!(!report.complete);
-        assert_eq!(report.files_analyzed, 1);
-        assert!(report.findings.iter().any(|finding| {
+        assert!(!result.report.complete);
+        assert!(result.report.findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.code == "metadata_incomplete"
+        }));
+        assert_eq!(result.candidate_metadata_warnings.len(), 1);
+        assert!(result.pre_install_findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.source.as_ref().is_some_and(|mod_item| {
+                    mod_item.name == "Example Mod"
+                        && mod_item.role == PreInstallModRole::Candidate
+                        && mod_item.versions == ["1.0"]
+                })
+        }));
+        assert_eq!(
+            result.candidate_metadata_warnings[0].candidate_name,
+            "Example Mod"
+        );
+        assert_eq!(
+            result.candidate_metadata_warnings[0]
+                .candidate_version
+                .as_deref(),
+            Some("1.0")
+        );
+        assert!(matches!(
+            result.candidate_metadata_warnings[0].issue,
+            CandidateMetadataIssue::DownloadOrChecksumFailed
+        ));
+    }
+
+    #[test]
+    fn unrelated_installed_metadata_gap_does_not_make_the_pre_install_review_incomplete() {
+        let (_temp, config, name, mods) = compat_instance();
+        // An old installed JAR without a readable descriptor lowers the
+        // analyzer's global completeness, but it is not part of this batch.
+        std::fs::write(mods.join("old-installed.jar"), b"not a readable descriptor").unwrap();
+        let healthy = candidate_jar(
+            &config,
+            "healthy.jar",
+            &fabric_mod_json(
+                "healthy",
+                "1.0.0",
+                "Healthy Mod",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "healthy",
+                "Healthy Mod",
+                "1.0.0",
+                healthy,
+                true,
+            )],
+        )
+        .unwrap();
+
+        assert!(!result.report.complete);
+        assert!(result.report.findings.iter().any(|finding| {
             finding.status == crate::compatibility::CompatibilityStatus::Unknown
                 && finding
                     .affected_files
                     .iter()
-                    .any(|file| file == "broken.jar")
+                    .any(|file| file == "old-installed.jar")
         }));
+        assert!(
+            result.pre_install_findings.is_empty(),
+            "an unrelated installed file must not enter the selected review"
+        );
+        assert!(result.pre_install_complete);
     }
 
     #[test]
-    fn non_directory_mods_path_is_an_error_not_a_clean_report() {
+    fn selected_candidate_without_metadata_makes_the_pre_install_review_incomplete() {
         let (_temp, config, name) = compatibility_fixture();
-        let mods = config
-            .instances_dir()
-            .join(&name)
-            .join(".minecraft")
-            .join("mods");
-        std::fs::write(&mods, b"not a directory").unwrap();
+        let jar = candidate_jar(
+            &config,
+            "broken.jar",
+            &fabric_mod_json("broken", "1.0.0", "Broken Mod", r#"{"minecraft":">=1.21"}"#),
+        );
+        let (candidate, _) = compat_candidate("broken", "Broken Mod", "1.0.0", jar, true);
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![(
+                candidate,
+                Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
+            )],
+        )
+        .unwrap();
 
-        let result = analyze_instance_compatibility(&config, &name);
+        assert!(!result.report.complete);
+        assert_eq!(result.candidate_metadata_warnings.len(), 1);
+        assert!(result.pre_install_findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.kind == PreInstallFindingKind::Metadata
+        }));
+        assert!(!result.pre_install_complete);
+    }
 
-        assert!(result.is_err());
+    fn test_installed_file(filename: &str, project_name: &str) -> InstalledContent {
+        InstalledContent {
+            filename: filename.into(),
+            content_type: "mod".into(),
+            provider: "modrinth".into(),
+            project_id: None,
+            version_id: None,
+            file_id: None,
+            project_name: Some(project_name.into()),
+            version_number: None,
+            hash: None,
+            enabled: true,
+            installed_at: None,
+        }
+    }
+
+    fn test_mod_metadata(
+        filename: &str,
+        name: &str,
+        version: &str,
+    ) -> crate::commands::mods::ModMetadata {
+        crate::commands::mods::ModMetadata {
+            filename: filename.into(),
+            name: name.into(),
+            version: version.into(),
+            mod_id: None,
+            authors: vec![],
+            homepage: None,
+            provider: "modrinth".into(),
+            loaders: vec![],
+            version_known: true,
+            enabled: true,
+            file_size: 1,
+            icon: None,
+            slug: None,
+            project_id: None,
+            slug_verified: false,
+            mod_entries: vec![],
+            metadata_complete: true,
+        }
+    }
+
+    fn test_finding(
+        code: &str,
+        affected_files: &[&str],
+    ) -> crate::compatibility::CompatibilityFinding {
+        crate::compatibility::CompatibilityFinding {
+            code: code.into(),
+            status: crate::compatibility::CompatibilityStatus::Confirmed,
+            source: "descriptor".into(),
+            basis: "test only".into(),
+            explanation: "not used for display".into(),
+            affected_files: affected_files.iter().map(|name| (*name).into()).collect(),
+            affected_mod_ids: vec!["internal-id".into()],
+            dependency: None,
+        }
+    }
+
+    #[test]
+    fn pre_install_findings_filter_existing_only_and_attribute_candidate_pairs_by_file() {
+        let installed = vec![test_installed_file("library.jar", "Installed Library")];
+        let installed_metadata = vec![test_mod_metadata("library.jar", "Parsed Library", "2.0")];
+        let candidate_file = InstalledContent {
+            filename: "planned:modrinth:candidate".into(),
+            project_name: Some("Selected Mod".into()),
+            version_number: Some("1.4".into()),
+            ..test_installed_file("unused.jar", "")
+        };
+        let candidate_meta = test_mod_metadata("planned:modrinth:candidate", "Selected Mod", "1.4");
+        let candidate = vec![(candidate_file, candidate_meta)];
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 2,
+            findings: vec![
+                test_finding("duplicate_mod_id", &["library.jar"]),
+                test_finding(
+                    "dependency_version_mismatch",
+                    &["planned:modrinth:candidate", "library.jar"],
+                ),
+            ],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &installed,
+            &installed_metadata,
+            &candidate,
+            &HashSet::from(["planned:modrinth:candidate".to_string()]),
+        );
+        assert_eq!(
+            findings.len(),
+            1,
+            "pre-existing installed-only finding is excluded"
+        );
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "Selected Mod");
+        assert_eq!(findings[0].source.as_ref().unwrap().versions, ["1.4"]);
+        assert_eq!(findings[0].related[0].name, "Installed Library");
+        assert_eq!(findings[0].related[0].role, PreInstallModRole::Installed);
+    }
+
+    #[test]
+    fn pre_install_candidate_without_a_name_does_not_expose_its_internal_plan_key() {
+        let filename = "planned:modrinth:private-project-key";
+        let candidate_file = InstalledContent {
+            filename: filename.into(),
+            project_name: None,
+            project_id: Some("private-project-key".into()),
+            ..test_installed_file("unused.jar", "")
+        };
+        let candidate_metadata = test_mod_metadata(filename, "", "");
+        let report = CompatibilityReport {
+            complete: false,
+            files_analyzed: 1,
+            findings: vec![test_finding("mod_identity_unknown", &[filename])],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &[],
+            &[],
+            &[(candidate_file, candidate_metadata)],
+            &HashSet::from([filename.to_string()]),
+        );
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "");
+        assert!(!findings[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .name
+            .contains("private-project-key"));
+    }
+
+    #[test]
+    fn pre_install_duplicate_is_a_single_group_without_fabricated_pairs() {
+        let candidate_files = [
+            "planned:modrinth:one-v1",
+            "planned:modrinth:one-v2",
+            "planned:curseforge:two",
+        ];
+        let candidates: Vec<_> = candidate_files
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut file = test_installed_file(name, name);
+                file.version_number = Some(if index == 0 { "1.0" } else { "2.0" }.into());
+                file.project_id = Some(
+                    if index < 2 {
+                        "same-project"
+                    } else {
+                        "other-project"
+                    }
+                    .into(),
+                );
+                if index == 2 {
+                    file.provider = "curseforge".into();
+                }
+                (file, test_mod_metadata(name, name, "1"))
+            })
+            .collect();
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 3,
+            findings: vec![test_finding("duplicate_mod_id", &candidate_files)],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &[],
+            &[],
+            &candidates,
+            &HashSet::from([candidate_files[0].to_string()]),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, PreInstallFindingKind::Duplicate);
+        assert!(findings[0].source.is_none());
+        assert_eq!(findings[0].participants.len(), 3);
+        assert!(findings[0]
+            .participants
+            .iter()
+            .any(|participant| participant.versions == ["1.0"]));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:modrinth:one-v1"
+                && participant.role == PreInstallModRole::Candidate
+        }));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:modrinth:one-v2"
+                && participant.role == PreInstallModRole::Dependency
+                && participant.versions == ["2.0"]
+        }));
+        assert!(findings[0].participants.iter().any(|participant| {
+            participant.name == "planned:curseforge:two"
+                && participant.role == PreInstallModRole::Dependency
+        }));
+        assert!(findings[0].related.is_empty());
+    }
+
+    #[test]
+    fn pre_install_dependency_relation_uses_owner_and_exact_provider_not_aggregated_files() {
+        let installed = vec![
+            test_installed_file("sodium.jar", "Sodium"),
+            test_installed_file("voxy.jar", "Voxy"),
+        ];
+        let installed_metadata = vec![
+            test_mod_metadata("sodium.jar", "Sodium", "0.9.2+mc26.3"),
+            test_mod_metadata("voxy.jar", "Voxy", "0.2.20"),
+        ];
+        let candidate_file = InstalledContent {
+            filename: "planned:modrinth:sodium-extra".into(),
+            project_id: Some("sodium-extra".into()),
+            project_name: Some("Sodium Extra".into()),
+            version_number: Some("1.0".into()),
+            ..test_installed_file("unused", "")
+        };
+        let candidate_metadata =
+            test_mod_metadata("planned:modrinth:sodium-extra", "Sodium Extra", "1.0");
+        let report = CompatibilityReport {
+            complete: true,
+            files_analyzed: 3,
+            findings: vec![crate::compatibility::CompatibilityFinding {
+                code: "dependency_version_mismatch".into(),
+                status: crate::compatibility::CompatibilityStatus::Confirmed,
+                source: "fabric.mod.json".into(),
+                basis: "version range mismatch".into(),
+                explanation: "Sodium Extra depends on Sodium".into(),
+                affected_files: vec![
+                    "planned:modrinth:sodium-extra".into(),
+                    "sodium.jar".into(),
+                    "voxy.jar".into(),
+                ],
+                affected_mod_ids: vec!["sodium-extra".into(), "sodium".into(), "voxy".into()],
+                dependency: Some(crate::compatibility::DependencyFindingDetail {
+                    owner_filename: "planned:modrinth:sodium-extra".into(),
+                    owner_mod_id: "sodium-extra".into(),
+                    mod_id: "sodium".into(),
+                    kind: "required".into(),
+                    requirement: Some("0.9.4-beta.2+mc26.3".into()),
+                    alternatives: vec![],
+                    providers: vec![crate::compatibility::InstalledModVersion {
+                        filename: "sodium.jar".into(),
+                        version: Some("0.9.2+mc26.3".into()),
+                    }],
+                }),
+            }],
+        };
+
+        let findings = build_pre_install_findings(
+            &report,
+            &installed,
+            &installed_metadata,
+            &[(candidate_file, candidate_metadata)],
+            &HashSet::from(["planned:modrinth:sodium-extra".to_string()]),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].source.as_ref().unwrap().name, "Sodium Extra");
+        assert_eq!(findings[0].related.len(), 1);
+        assert_eq!(findings[0].related[0].name, "Sodium");
+        assert_eq!(findings[0].related[0].versions, ["0.9.2+mc26.3"]);
+        assert_eq!(
+            findings[0].requirement.as_deref(),
+            Some("0.9.4-beta.2+mc26.3")
+        );
+        assert!(findings[0].participants.is_empty());
     }
 
     #[test]
@@ -1077,6 +2248,380 @@ mod tests {
         assert!(
             pinned_dependency_needs_fetch(None, "v-required"),
             "an unversioned installed file cannot satisfy a concrete pin"
+        );
+    }
+
+    // --- Install review fixtures: real JARs analysed through the command path. ---
+
+    fn write_compat_test_jar(path: &std::path::Path, descriptor: &str, body: &str) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("create jar");
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(descriptor, options).expect("start entry");
+        zip.write_all(body.as_bytes()).expect("write entry");
+        zip.finish().expect("finish jar");
+    }
+
+    fn fabric_mod_json(id: &str, version: &str, name: &str, depends: &str) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"id":"{id}","version":"{version}","name":"{name}","depends":{depends}}}"#
+        )
+    }
+
+    fn compat_instance() -> (CompatibilityTemp, AppConfig, String, PathBuf) {
+        let (temp, config, name) = compatibility_fixture();
+        let mods = config
+            .instances_dir()
+            .join(&name)
+            .join(".minecraft")
+            .join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        (temp, config, name, mods)
+    }
+
+    fn candidate_jar(config: &AppConfig, file: &str, body: &str) -> PathBuf {
+        let dir = config.data_dir.join("candidate-jars");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        write_compat_test_jar(&path, "fabric.mod.json", body);
+        path
+    }
+
+    fn compat_candidate(
+        project_id: &str,
+        name: &str,
+        version_label: &str,
+        jar: PathBuf,
+        is_root: bool,
+    ) -> (content::PlanItem, Result<PathBuf, CandidateMetadataIssue>) {
+        (
+            content::PlanItem {
+                project_id: project_id.into(),
+                version_id: format!("{project_id}-version"),
+                name: name.into(),
+                version_label: version_label.into(),
+                icon_url: None,
+                file: content::PlanFile {
+                    url: "https://example.invalid/mod.jar".into(),
+                    filename: format!("{project_id}.jar"),
+                    sha1: Some("a".repeat(40)),
+                    file_id: None,
+                },
+                depth: if is_root { 0 } else { 1 },
+                required_by: if is_root { vec![] } else { vec![name.into()] },
+                is_root,
+                provider: "modrinth".into(),
+            },
+            Ok(jar),
+        )
+    }
+
+    fn reasons(result: &InstallCompatibilityReport) -> Vec<&str> {
+        result
+            .pre_install_findings
+            .iter()
+            .map(|finding| finding.reason.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn install_review_reports_unverifiable_candidates_as_unknown_only() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("old-stuff.jar.disabled"),
+            "fabric.mod.json",
+            &fabric_mod_json("oldstuff", "1.0.0", "Old Stuff", "{}"),
+        );
+        let emf = candidate_jar(
+            &config,
+            "emf.jar",
+            &fabric_mod_json(
+                "entity_model_features",
+                "2.0.4",
+                "[EMF] Entity Model Features",
+                r#"{"java":">=21","fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let etf = candidate_jar(
+            &config,
+            "etf.jar",
+            &fabric_mod_json(
+                "entity_texture_features",
+                "6.0.3",
+                "[ETF] Entity Texture Features",
+                r#"{"java":">=21","fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![
+                compat_candidate("emf", "[EMF] Entity Model Features", "2.0.4", emf, true),
+                compat_candidate("etf", "[ETF] Entity Texture Features", "6.0.3", etf, false),
+            ],
+        )
+        .unwrap();
+
+        // The disabled installed file is a report finding only: it is not part
+        // of this install and must not reach the pre-install review.
+        assert!(result
+            .report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "mod_disabled"));
+        assert!(!reasons(&result).contains(&"mod_disabled"));
+        // An unknown finding deliberately lowers report completeness; that is
+        // what makes the review say "could not fully check" instead of "clear".
+        assert!(!result.report.complete);
+        assert!(!result.pre_install_complete);
+        assert!(result.candidate_metadata_warnings.is_empty());
+        assert!(!result.pre_install_findings.is_empty());
+        assert!(result
+            .pre_install_findings
+            .iter()
+            .all(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+        assert!(reasons(&result).contains(&"dependency_version_unverified"));
+        assert!(reasons(&result).contains(&"environment_version_unknown"));
+    }
+
+    #[test]
+    fn install_review_keeps_duplicate_ids_potential_and_hides_installed_only_conflicts() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("plasmovoice.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "plasmovoice",
+                "2.1.0",
+                "Plasmo Voice",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        write_compat_test_jar(
+            &mods.join("async.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json("async", "0.1.0", "Async", r#"{"minecraft":">=1.21"}"#),
+        );
+        write_compat_test_jar(
+            &mods.join("brokenlib.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "brokenlib",
+                "1.0.0",
+                "Broken Library",
+                r#"{"minecraft":">=1.21","absentlib":">=2.0"}"#,
+            ),
+        );
+        let veinminer = candidate_jar(
+            &config,
+            "veinminer.jar",
+            &fabric_mod_json(
+                "async",
+                "2.0.0",
+                "VeinMiner",
+                r#"{"fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "veinminer",
+                "VeinMiner",
+                "2.0.0",
+                veinminer,
+                true,
+            )],
+        )
+        .unwrap();
+
+        // A confirmed problem between installed files only (Broken Library
+        // needs an absent mod) belongs to instance diagnostics, not the review.
+        assert!(result.report.findings.iter().any(|finding| {
+            finding.code == "missing_dependency"
+                && finding.status == crate::compatibility::CompatibilityStatus::Confirmed
+        }));
+        assert!(!reasons(&result).contains(&"missing_dependency"));
+
+        let duplicate = result
+            .pre_install_findings
+            .iter()
+            .find(|finding| finding.reason == "duplicate_mod_id")
+            .expect("duplicate id is candidate-linked");
+        assert_eq!(
+            duplicate.status,
+            crate::compatibility::CompatibilityStatus::Confirmed,
+            "the analyzer keeps its own severity; presentation lowers it to potential"
+        );
+        assert!(duplicate
+            .participants
+            .iter()
+            .any(|mod_info| mod_info.name == "VeinMiner"));
+        assert!(duplicate
+            .participants
+            .iter()
+            .any(|mod_info| mod_info.name == "Async"));
+        assert!(result
+            .pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+    }
+
+    #[test]
+    fn install_review_reports_a_confirmed_dependency_mismatch_with_the_installed_mod() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let sodium_extra = candidate_jar(
+            &config,
+            "sodium-extra.jar",
+            &fabric_mod_json(
+                "sodiumextra",
+                "0.5.10",
+                "Sodium Extra",
+                r#"{"minecraft":">=1.21","sodium":">=1.0"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "sodium-extra",
+                "Sodium Extra",
+                "0.5.10",
+                sodium_extra,
+                true,
+            )],
+        )
+        .unwrap();
+
+        let mismatch = result
+            .pre_install_findings
+            .iter()
+            .find(|finding| finding.reason == "dependency_version_mismatch")
+            .expect("a readable range with a known installed version is confirmed");
+        assert_eq!(
+            mismatch.status,
+            crate::compatibility::CompatibilityStatus::Confirmed
+        );
+        assert!(mismatch
+            .source
+            .as_ref()
+            .is_some_and(|source| source.name == "Sodium Extra"));
+        assert!(mismatch
+            .related
+            .iter()
+            .any(|mod_info| mod_info.name == "Sodium"
+                && mod_info.role == PreInstallModRole::Installed));
+        assert!(result.pre_install_complete);
+    }
+
+    #[test]
+    fn install_review_keeps_confirmed_and_unknown_together_and_reanalyses_after_a_change() {
+        let (_temp, config, name, mods) = compat_instance();
+        write_compat_test_jar(
+            &mods.join("sodium.jar"),
+            "fabric.mod.json",
+            &fabric_mod_json(
+                "sodium",
+                "0.9.2+mc26.3",
+                "Sodium",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let sodium_extra = candidate_jar(
+            &config,
+            "sodium-extra.jar",
+            &fabric_mod_json(
+                "sodiumextra",
+                "0.5.10",
+                "Sodium Extra",
+                r#"{"minecraft":">=1.21","sodium":">=1.0"}"#,
+            ),
+        );
+        let emf = candidate_jar(
+            &config,
+            "emf.jar",
+            &fabric_mod_json(
+                "entity_model_features",
+                "2.0.4",
+                "[EMF] Entity Model Features",
+                r#"{"fabricloader":">=0.15","sodium":"not-a-range"}"#,
+            ),
+        );
+        let batch = || {
+            vec![
+                compat_candidate(
+                    "sodium-extra",
+                    "Sodium Extra",
+                    "0.5.10",
+                    sodium_extra.clone(),
+                    true,
+                ),
+                compat_candidate(
+                    "emf",
+                    "[EMF] Entity Model Features",
+                    "2.0.4",
+                    emf.clone(),
+                    true,
+                ),
+            ]
+        };
+        let first = analyze_install_candidates(&config, &name, batch()).unwrap();
+
+        assert!(first.pre_install_findings.iter().any(|finding| {
+            finding.reason == "dependency_version_mismatch"
+                && finding.status == crate::compatibility::CompatibilityStatus::Confirmed
+        }));
+        assert!(first
+            .pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown));
+
+        // The reviewed set is only valid for the snapshot it was taken on.
+        std::fs::write(
+            mods.join("added-by-user.jar"),
+            b"not a real jar, but it changes the snapshot",
+        )
+        .unwrap();
+        assert!(verify_install_batch_snapshot(&mods, &first.snapshot_fingerprint).is_err());
+
+        // Re-analysis returns a fresh fingerprint for the changed instance and
+        // that fingerprint authorizes the retried install.
+        let second = analyze_install_candidates(&config, &name, batch()).unwrap();
+        assert_ne!(second.snapshot_fingerprint, first.snapshot_fingerprint);
+        assert_eq!(
+            verify_install_batch_snapshot(&mods, &second.snapshot_fingerprint).unwrap(),
+            second.snapshot_fingerprint
         );
     }
 }

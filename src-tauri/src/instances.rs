@@ -1944,10 +1944,13 @@ pub(crate) fn stash_old_content_files(
             Err(e) => {
                 // Put back anything already parked so a partial failure
                 // never strands files under the park name.
-                restore_stashed_files(&stashed);
+                let restore_note = restore_stashed_files_checked(&stashed)
+                    .err()
+                    .map(|restore| format!("; restoring previously parked files failed: {restore}"))
+                    .unwrap_or_default();
                 return Err(format!(
-                    "Failed to park old file {}: {e}",
-                    candidate.display()
+                    "Failed to park old file {}: {e}{restore_note}",
+                    candidate.display(),
                 ));
             }
         }
@@ -1958,17 +1961,36 @@ pub(crate) fn stash_old_content_files(
 /// Put parked files back after a failed download so the user keeps the old
 /// content exactly where it was.
 pub(crate) fn restore_stashed_files(stashed: &[(PathBuf, PathBuf)]) {
+    let _ = restore_stashed_files_checked(stashed);
+}
+
+/// Restore parked content and report any filesystem error without discarding
+/// the remaining stash, so callers can tell the user that rollback is partial.
+pub(crate) fn restore_stashed_files_checked(
+    stashed: &[(PathBuf, PathBuf)],
+) -> std::result::Result<(), String> {
     for (orig, park) in stashed {
         if !park.exists() {
+            if !orig.exists() {
+                return Err(format!(
+                    "Neither original {} nor its stash {} exists",
+                    orig.display(),
+                    park.display()
+                ));
+            }
             continue;
         }
         // A bad replacement may already sit at the original name (the
         // zip-magic check runs after the rename into place): drop it first.
         if orig.exists() {
-            let _ = std::fs::remove_file(orig);
+            std::fs::remove_file(orig).map_err(|error| {
+                format!("Failed to remove replacement {}: {error}", orig.display())
+            })?;
         }
-        let _ = std::fs::rename(park, orig);
+        std::fs::rename(park, orig)
+            .map_err(|error| format!("Failed to restore {} from stash: {error}", orig.display()))?;
     }
+    Ok(())
 }
 
 /// Delete parked files after the replacement has been verified.
@@ -6153,6 +6175,38 @@ version = 'hIibTfxn'
         assert!(!dest.exists(), "bad replacement dropped");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_stash_restore_reports_failure_and_preserves_parked_bytes() {
+        let dir = temp_dir("stash_restore_failure");
+        let original = dir.join("sodium.jar");
+        let parked = dir.join(format!("sodium.jar{STASH_SUFFIX}"));
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(&parked, b"original mod bytes").unwrap();
+
+        let error = restore_stashed_files_checked(&[(original.clone(), parked.clone())])
+            .expect_err("a directory at the original file path blocks restore");
+
+        assert!(error.contains("Failed to remove replacement"));
+        assert!(original.is_dir());
+        assert_eq!(std::fs::read(parked).unwrap(), b"original mod bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_stash_restore_reports_when_original_and_park_are_both_missing() {
+        let dir = temp_dir("stash_restore_missing");
+        let original = dir.join("sodium.jar");
+        let parked = dir.join(format!("sodium.jar{STASH_SUFFIX}"));
+
+        let error = restore_stashed_files_checked(&[(original.clone(), parked.clone())])
+            .expect_err("a missing stash and missing original are a lost restore");
+
+        assert!(error.contains("Neither original"));
+        assert!(!original.exists());
+        assert!(!parked.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2620,14 +2620,18 @@ where
 
     if let Err(error) = write_sidecar() {
         let _ = std::fs::remove_file(dest);
-        crate::instances::restore_stashed_files(stashed);
+        let content_restore = crate::instances::restore_stashed_files_checked(stashed);
         let metadata_restore = content::restore_sidecars(content_dir, &snapshots);
+        let content_note = content_restore
+            .err()
+            .map(|restore| format!("content restore failed: {restore}"))
+            .unwrap_or_else(|| "previous content was restored".to_string());
         let metadata_note = metadata_restore
             .err()
             .map(|restore| format!("; metadata restore failed: {restore}"))
             .unwrap_or_default();
         return Err(format!(
-            "Installed file could not be recorded; previous content was restored{metadata_note}: {error}"
+            "Installed file could not be recorded; {content_note}{metadata_note}: {error}"
         ));
     }
 
@@ -2638,9 +2642,201 @@ where
     Ok(())
 }
 
-/// Install remote catalog content after resolving its URL, size and checksum
-/// from Modrinth/CurseForge metadata. The frontend URL/checksum are selectors
-/// and cross-checks only; neither is used as the download source of truth.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBatchItem {
+    subfolder: String,
+    download_url: String,
+    file_name: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    version_id: Option<String>,
+    version_number: Option<String>,
+    provider: String,
+    old_filename: Option<String>,
+    expected_sha1: String,
+    file_id: Option<String>,
+    request_id: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBatchItemResult {
+    pub success: bool,
+    pub file_name: Option<String>,
+    pub error: Option<String>,
+    pub snapshot_changed: bool,
+}
+
+struct DownloadToFolderOutcome {
+    file_name: String,
+    sha256: String,
+    replaced_file: Option<String>,
+}
+
+struct StagedInstallFile(PathBuf);
+
+impl Drop for StagedInstallFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        // The verified downloader intentionally retains resumable partials
+        // when its future is cancelled. Batch installs use one-off UUID
+        // staging destinations, so those sidecars cannot be resumed and
+        // must be removed with the owning staging file.
+        let _ = std::fs::remove_file(append_path_suffix(&self.0, ".part"));
+        let _ = std::fs::remove_file(append_path_suffix(&self.0, ".part.meta"));
+    }
+}
+
+fn append_path_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod staged_install_cleanup_tests {
+    use super::{append_path_suffix, StagedInstallFile};
+
+    #[test]
+    fn dropping_batch_staging_removes_download_partials() {
+        let dir = std::env::temp_dir().join(format!(
+            "voidlauncher-staged-cleanup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staging = dir.join(".voidlauncher-install-test.part");
+        let partial = append_path_suffix(&staging, ".part");
+        let metadata = append_path_suffix(&staging, ".part.meta");
+        std::fs::write(&staging, b"staging").unwrap();
+        std::fs::write(&partial, b"partial").unwrap();
+        std::fs::write(&metadata, b"resume metadata").unwrap();
+
+        drop(StagedInstallFile(staging.clone()));
+
+        assert!(!staging.exists());
+        assert!(!partial.exists());
+        assert!(!metadata.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Install the reviewed batch under one instance reservation. Each successful
+/// item advances the expected snapshot; any unrelated change stops remaining
+/// items before their transaction begins.
+#[tauri::command]
+pub async fn cmd_download_compatibility_batch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    instance_name: String,
+    expected_mod_snapshot: String,
+    items: Vec<InstallBatchItem>,
+) -> Result<Vec<InstallBatchItemResult>, String> {
+    validate_instance_name(&instance_name)?;
+    if items.is_empty() || items.len() > 128 {
+        return Err("Invalid install batch size".to_string());
+    }
+    let _guard =
+        crate::commands::instances::InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
+    let instances_dir = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .instances_dir();
+    let instance =
+        instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+    let mods_dir = instance.mods_dir(&instances_dir);
+    let mut expected_snapshot =
+        crate::commands::content::verify_install_batch_snapshot(&mods_dir, &expected_mod_snapshot)?;
+    let mut expected_entries = crate::commands::content::mod_snapshot_entries(&mods_dir)?;
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(request_id) = item.request_id.as_deref() {
+            use tauri::Emitter;
+            let _ = app.emit(
+                "content_install_batch_item_started",
+                serde_json::json!({ "requestId": request_id }),
+            );
+        }
+        let is_mod = item.subfolder.eq_ignore_ascii_case("mods");
+        let project_id = item.project_id.clone();
+        let replaced_file = item.old_filename.clone().or_else(|| {
+            if !is_mod {
+                return None;
+            }
+            content::list_installed(&mods_dir, "mod")
+                .into_iter()
+                .find(|installed| installed.project_id.as_deref() == project_id.as_deref())
+                .map(|installed| installed.filename)
+        });
+        let result = download_to_folder_inner(
+            state.inner(),
+            instance_name.clone(),
+            item.subfolder,
+            item.download_url,
+            item.file_name,
+            item.project_id,
+            item.project_name,
+            item.version_id,
+            item.version_number,
+            item.provider,
+            replaced_file,
+            item.expected_sha1,
+            item.file_id,
+            item.request_id,
+            Some(expected_snapshot.clone()),
+        )
+        .await;
+        match result {
+            Ok(outcome) => {
+                let actual_entries = crate::commands::content::mod_snapshot_entries(&mods_dir);
+                let advanced = actual_entries.and_then(|actual| {
+                    crate::commands::content::advance_install_batch_snapshot(
+                        &expected_entries,
+                        &actual,
+                        is_mod.then_some((
+                            outcome.file_name.as_str(),
+                            outcome.sha256.as_str(),
+                            outcome.replaced_file.as_deref(),
+                        )),
+                    )
+                });
+                let changed = advanced.is_err();
+                if let Ok(advanced) = advanced {
+                    expected_entries = advanced;
+                    expected_snapshot = crate::commands::content::mod_snapshot_entries_fingerprint(
+                        &expected_entries,
+                    )?;
+                }
+                results.push(InstallBatchItemResult {
+                    success: true,
+                    file_name: Some(outcome.file_name),
+                    error: changed.then(|| "Installed, but another process changed the mods folder; review the install again".to_string()),
+                    snapshot_changed: changed,
+                });
+                if changed {
+                    break;
+                }
+            }
+            Err(error) => {
+                let changed = crate::commands::content::mod_snapshot_fingerprint(&mods_dir)
+                    .map(|actual| actual != expected_snapshot)
+                    .unwrap_or(true);
+                results.push(InstallBatchItemResult {
+                    success: false,
+                    file_name: None,
+                    error: Some(error),
+                    snapshot_changed: changed,
+                });
+                if changed {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_download_to_folder(
@@ -2658,11 +2854,51 @@ pub async fn cmd_download_to_folder(
     expected_sha1: String,
     file_id: Option<String>,
     request_id: Option<String>,
+    expected_mod_snapshot: Option<String>,
 ) -> Result<String, String> {
     validate_instance_name(&instance_name)?;
     let _guard =
         crate::commands::instances::InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
+    download_to_folder_inner(
+        state.inner(),
+        instance_name,
+        subfolder,
+        download_url,
+        file_name,
+        project_id,
+        project_name,
+        version_id,
+        version_number,
+        provider,
+        old_filename,
+        expected_sha1,
+        file_id,
+        request_id,
+        expected_mod_snapshot,
+    )
+    .await
+    .map(|outcome| outcome.file_name)
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn download_to_folder_inner(
+    state: &crate::AppState,
+    instance_name: String,
+    subfolder: String,
+    download_url: String,
+    file_name: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    version_id: Option<String>,
+    version_number: Option<String>,
+    provider: String,
+    old_filename: Option<String>,
+    expected_sha1: String,
+    file_id: Option<String>,
+    request_id: Option<String>,
+    expected_mod_snapshot: Option<String>,
+) -> Result<DownloadToFolderOutcome, String> {
+    validate_instance_name(&instance_name)?;
     // Whitelist allowed subfolders under the instance .minecraft dir.
     const ALLOWED: &[&str] = &["mods", "resourcepacks", "shaderpacks", "config"];
     let safe_subfolder = subfolder.trim_matches('/').trim_matches('\\');
@@ -2701,6 +2937,19 @@ pub async fn cmd_download_to_folder(
         let config = state.config.lock().map_err(|e| e.to_string())?;
         (config.instances_dir(), config.curseforge_api_key.clone())
     };
+
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
+    }
 
     // Provider metadata is the source of truth for URL, file identity, size
     // and checksum. The frontend only supplies the selection identifiers and
@@ -2788,32 +3037,30 @@ pub async fn cmd_download_to_folder(
     if let Some(base) = dest_dir.parent() {
         crate::import::ensure_no_reparse_points(base, &dest).map_err(|e| e.to_string())?;
     }
-    // A pre-existing file at this exact name may be untracked (another
-    // project, a manual drop). It is parked below together with the tracked
-    // old file so a failed download or sidecar write can restore whichever
-    // content the user had before this attempt.
-    let dest_existed = dest.exists();
-    // Park the tracked old file and any untracked file already occupying the
-    // new name. A later sidecar failure must be able to restore both, not just
-    // the file the sidecar index knew about.
-    let mut stashed: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let Some(ref raw) = old_filename {
-        stashed.extend(crate::instances::stash_old_content_files(&dest_dir, raw)?);
-    }
-    if dest.exists() {
-        match crate::instances::stash_old_content_files(&dest_dir, &final_name) {
-            Ok(more) => stashed.extend(more),
-            Err(error) => {
-                crate::instances::restore_stashed_files(&stashed);
-                return Err(error);
-            }
+    // Download beside the destination so it stays on the same volume for the
+    // final atomic rename. The hidden, non-JAR staging name is not part of the
+    // reviewed mod snapshot and is removed on every ordinary error path.
+    let staging = dest_dir.join(format!(
+        ".voidlauncher-install-{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _staging_cleanup = StagedInstallFile(staging.clone());
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
         }
     }
-
     let downloaded = {
         let _progress_guard = request_id
             .as_deref()
-            .map(|id| download::register_file_progress_id(&dest, id));
+            .map(|id| download::register_file_progress_id(&staging, id));
 
         async {
             match resolved.provider {
@@ -2823,11 +3070,11 @@ pub async fn cmd_download_to_folder(
                         .as_deref()
                         .ok_or("Modrinth metadata has no download URL")?;
                     if let Some(size) = resolved.size {
-                        download::download_file_sized_verified(url, &dest, &resolved.hash, size)
+                        download::download_file_sized_verified(url, &staging, &resolved.hash, size)
                             .await
                             .map_err(|e| e.to_string())?;
                     } else {
-                        download::download_file_verified(url, &dest, &resolved.hash)
+                        download::download_file_verified(url, &staging, &resolved.hash)
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -2849,7 +3096,7 @@ pub async fn cmd_download_to_folder(
                         &resolved.file_name,
                         &resolved.hash,
                         resolved.size,
-                        &dest,
+                        &staging,
                         &curseforge_api_key,
                     )
                     .await
@@ -2862,14 +3109,7 @@ pub async fn cmd_download_to_folder(
         .await
     };
     if let Err(e) = downloaded {
-        // The pipeline never publishes unverified bytes. Any pre-existing
-        // target was parked above, so removing only a newly created
-        // destination is safe; restore_stashed_files puts back the parked
-        // content (tracked old file and/or untracked same-name file).
-        if !dest_existed {
-            let _ = std::fs::remove_file(&dest);
-        }
-        crate::instances::restore_stashed_files(&stashed);
+        let _ = std::fs::remove_file(&staging);
         return Err(e);
     }
     // A verified file is only a successful install once its metadata is
@@ -2877,7 +3117,79 @@ pub async fn cmd_download_to_folder(
     // removes this file and restores the parked old file(s) and sidecar bytes.
     let hash = resolved
         .sha1
-        .or_else(|| download::hash_file_sha1(&dest).ok());
+        .or_else(|| download::hash_file_sha1(&staging).ok());
+    let installed_sha256 = match resolved
+        .hash
+        .verify_file(&staging)
+        .map_err(|e| e.to_string())
+        .and_then(|matches| {
+            if matches {
+                download::hash_file_sha256(&staging).map_err(|e| e.to_string())
+            } else {
+                Err("Verified install file changed before it could be committed".to_string())
+            }
+        }) {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
+        }
+    };
+    // The network wait and candidate re-hash happened while the installed set
+    // was untouched. Check again immediately before parking any installed
+    // files or publishing the verified candidate.
+    if let Some(expected) = expected_mod_snapshot.as_deref() {
+        let instance =
+            instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+        let actual =
+            crate::commands::content::mod_snapshot_fingerprint(&instance.mods_dir(&instances_dir))?;
+        if actual != expected {
+            return Err(
+                "Installed mods changed after compatibility review; review the install again"
+                    .to_string(),
+            );
+        }
+    }
+    // Park both the tracked old file and any untracked file already occupying
+    // the new name only after the candidate is downloaded and verified.
+    let mut stashed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(ref raw) = old_filename {
+        match crate::instances::stash_old_content_files(&dest_dir, raw) {
+            Ok(files) => stashed.extend(files),
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+                    .err()
+                    .map(|restore| format!("; restoring previously parked files failed: {restore}"))
+                    .unwrap_or_default();
+                return Err(format!("{error}{restore_note}"));
+            }
+        }
+    }
+    if dest.exists() {
+        match crate::instances::stash_old_content_files(&dest_dir, &final_name) {
+            Ok(more) => stashed.extend(more),
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+                    .err()
+                    .map(|restore| format!("; restoring previously parked files failed: {restore}"))
+                    .unwrap_or_default();
+                return Err(format!("{error}{restore_note}"));
+            }
+        }
+    }
+    if let Err(error) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_file(&staging);
+        let restore_note = crate::instances::restore_stashed_files_checked(&stashed)
+            .err()
+            .map(|restore| format!("; restoring parked content failed: {restore}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "Failed to publish verified content: {error}{restore_note}"
+        ));
+    }
+    let replaced_file = old_filename.clone();
     commit_verified_install(
         &dest_dir,
         &dest,
@@ -2902,9 +3214,12 @@ pub async fn cmd_download_to_folder(
         },
     )?;
 
-    Ok(final_name)
+    Ok(DownloadToFolderOutcome {
+        file_name: final_name,
+        sha256: installed_sha256,
+        replaced_file,
+    })
 }
-
 #[tauri::command]
 pub async fn cmd_list_instance_mods(
     state: State<'_, AppState>,
@@ -4083,6 +4398,45 @@ fn read_mod_meta_from_jar(path: &std::path::Path) -> ModMetaResult {
 
     // Fallback: extract name from filename
     fallback_meta_from_filename(path)
+}
+
+/// Parse a verified, not-yet-installed candidate with the same descriptor and
+/// nested-JAR parser used by installed mods.
+pub(crate) fn parse_candidate_mod_metadata(
+    path: &std::path::Path,
+    filename: &str,
+    provider: &str,
+    project_id: &str,
+    instance: &instances::Instance,
+) -> ModMetadata {
+    let parsed = read_mod_meta_from_jar(path);
+    let loader = match instance.loader {
+        instances::LoaderType::Fabric => Some("fabric"),
+        instances::LoaderType::Forge => Some("forge"),
+        instances::LoaderType::NeoForge => Some("neoforge"),
+        instances::LoaderType::Vanilla => Some("vanilla"),
+    };
+    let (raw_version, known) = parsed.version_for(loader, Some(&instance.mc_version));
+    let version = normalize_mod_version(&raw_version, Some(&instance.mc_version), loader);
+    ModMetadata {
+        filename: filename.to_string(),
+        name: parsed.name.clone(),
+        version,
+        mod_id: parsed.slug.clone(),
+        authors: parsed.authors.clone(),
+        homepage: parsed.homepage.clone(),
+        provider: provider.to_string(),
+        loaders: parsed.loaders.clone(),
+        version_known: known,
+        enabled: true,
+        file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        icon: None,
+        slug: Some(project_id.to_string()),
+        project_id: Some(project_id.to_string()),
+        slug_verified: true,
+        mod_entries: parsed.mod_entries.clone(),
+        metadata_complete: parsed.metadata_complete,
+    }
 }
 
 const MAX_NESTED_JAR_BYTES: u64 = 64 * 1024 * 1024;
@@ -7598,6 +7952,40 @@ displayName="Autochef's Delight"
             "old sidecar bytes must be restored"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_failure_reports_when_content_restore_is_blocked() {
+        let dir = test_dir("verified-sidecar-rollback-blocked");
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let target = mods.join("demo.jar");
+        std::fs::write(&target, b"old-content").unwrap();
+        let stashed = crate::instances::stash_old_content_files(&mods, "demo.jar").unwrap();
+        std::fs::create_dir(&target).unwrap();
+
+        let error = commit_verified_install(
+            &mods,
+            &target,
+            "demo.jar",
+            Some("demo.jar"),
+            &stashed,
+            || Err(std::io::Error::other("injected sidecar failure")),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("content restore failed"), "got: {error}");
+        assert!(
+            !error.contains("previous content was restored"),
+            "a failed restore must not be reported as successful"
+        );
+        assert_eq!(
+            std::fs::read(mods.join(format!("demo.jar{}", crate::instances::STASH_SUFFIX)))
+                .unwrap(),
+            b"old-content",
+            "the original bytes remain recoverable in the stash"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

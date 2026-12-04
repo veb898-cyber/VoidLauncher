@@ -37,6 +37,8 @@ pub struct CompatibilityFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DependencyFindingDetail {
+    pub owner_filename: String,
+    pub owner_mod_id: String,
     pub mod_id: String,
     pub kind: String,
     pub requirement: Option<String>,
@@ -286,7 +288,12 @@ pub fn analyze_installed_mods(
                         .unwrap_or_default()
                 };
                 for item in &mut findings[finding_start..] {
-                    item.dependency = Some(dependency_detail(dependency, providers));
+                    item.dependency = Some(dependency_detail(
+                        file.filename.as_str(),
+                        entry.mod_id.as_str(),
+                        dependency,
+                        providers,
+                    ));
                 }
             }
         }
@@ -314,6 +321,24 @@ pub fn analyze_installed_mods(
         files_analyzed: installed.len(),
         findings,
     }
+}
+
+/// Analyze one proposed install batch together with the current instance.
+/// Candidate provider IDs remain in `InstalledContent`; only parsed JAR
+/// `mod_entries` participate in compatibility identity matching.
+pub fn analyze_planned_mods(
+    instance: &Instance,
+    installed: &[InstalledContent],
+    installed_metadata: &[ModMetadata],
+    candidates: &[(InstalledContent, ModMetadata)],
+) -> CompatibilityReport {
+    let mut files = installed.to_vec();
+    let mut metadata = installed_metadata.to_vec();
+    for (file, meta) in candidates {
+        files.push(file.clone());
+        metadata.push(meta.clone());
+    }
+    analyze_installed_mods(instance, &files, &metadata)
 }
 
 fn check_loader_advertisement(
@@ -826,6 +851,8 @@ fn finding(
 }
 
 fn dependency_detail(
+    owner_filename: &str,
+    owner_mod_id: &str,
     dependency: &ModDependencyMetadata,
     providers: &[ActiveMod],
 ) -> DependencyFindingDetail {
@@ -834,6 +861,8 @@ fn dependency_detail(
         .map(|provider| (provider.filename.clone(), provider.version.clone()))
         .collect();
     DependencyFindingDetail {
+        owner_filename: owner_filename.to_string(),
+        owner_mod_id: owner_mod_id.to_string(),
         mod_id: dependency.mod_id.clone(),
         kind: dependency.kind.clone(),
         requirement: dependency.requirement.clone(),
@@ -1129,6 +1158,60 @@ mod tests {
                 .affected_mod_ids,
             vec!["shared"]
         );
+    }
+
+    #[test]
+    fn planned_candidates_are_analyzed_as_one_mod_set() {
+        let mut incompatible = entry("planned_a", "1.0.0", vec![]);
+        incompatible
+            .dependencies
+            .push(dep("planned_b", None, "incompatible"));
+        let candidates = vec![
+            (
+                content("planned:modrinth:provider-a", true),
+                metadata("planned:modrinth:provider-a", vec![incompatible], true),
+            ),
+            (
+                content("planned:curseforge:provider-b", true),
+                metadata(
+                    "planned:curseforge:provider-b",
+                    vec![entry("planned_b", "2.0.0", vec![])],
+                    true,
+                ),
+            ),
+        ];
+
+        let report = analyze_planned_mods(&instance(), &[], &[], &candidates);
+
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "declared_incompatibility"
+                && finding.status == CompatibilityStatus::Confirmed
+                && finding.affected_files.len() == 2
+                && finding.affected_mod_ids.contains(&"planned_a".to_string())
+                && finding.affected_mod_ids.contains(&"planned_b".to_string())
+        }));
+        assert!(!report.findings.iter().any(|finding| {
+            finding.code == "duplicate_mod_id"
+                && finding
+                    .affected_mod_ids
+                    .iter()
+                    .any(|id| id == "provider-a" || id == "provider-b")
+        }));
+    }
+
+    #[test]
+    fn unavailable_candidate_metadata_is_unknown_not_confirmed() {
+        let file = content("planned:modrinth:provider", true);
+        let candidate = metadata("planned:modrinth:provider", vec![], false);
+        let report = analyze_planned_mods(&instance(), &[], &[], &[(file, candidate)]);
+        assert!(!report.complete);
+        assert!(report.findings.iter().any(|finding| {
+            finding.status == CompatibilityStatus::Unknown && finding.code == "metadata_incomplete"
+        }));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|finding| { finding.status == CompatibilityStatus::Confirmed }));
     }
 
     #[test]
