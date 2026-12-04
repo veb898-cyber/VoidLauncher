@@ -1342,7 +1342,9 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     loadItems();
 
     if (snapshotChanged) {
-      addToast(t('manager.update_review_snapshot_changed'), 'warning');
+      addToast(t('manager.update_review_snapshot_changed', {
+        success: successes.length.toString(),
+      }), 'warning');
       return;
     }
     if (errors.length === 0) {

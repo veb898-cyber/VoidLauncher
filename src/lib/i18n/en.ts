@@ -892,7 +892,7 @@ export const en = {
   'manager.update_review_confirm':     'Update',
   'manager.update_review_confirm_many': 'Update all',
   'manager.update_review_stale':       'The update list changed. Review compatibility again.',
-  'manager.update_review_snapshot_changed': 'Mod files changed during the update. Remaining updates were not installed — review them again.',
+  'manager.update_review_snapshot_changed': '{success} mod(s) updated. Mod files changed during the update, so the remaining updates were not installed — review them again.',
   'manager.update_error_unknown':      'Unknown error',
 
   // ── Mod list export ─────────────────────────────────────────

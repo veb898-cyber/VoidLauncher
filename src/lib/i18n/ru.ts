@@ -895,7 +895,7 @@ export const ru: Record<string, string> = {
   'manager.update_review_confirm':     'Обновить',
   'manager.update_review_confirm_many': 'Обновить всё',
   'manager.update_review_stale':       'Список обновлений изменился. Проверьте совместимость снова.',
-  'manager.update_review_snapshot_changed': 'Файлы модов изменились во время обновления. Оставшиеся обновления не установлены — проверьте их снова.',
+  'manager.update_review_snapshot_changed': 'Обновлено модов: {success}. Файлы модов изменились во время обновления, поэтому оставшиеся обновления не установлены — проверьте их снова.',
   'manager.update_error_unknown':      'Неизвестная ошибка',
 
   // ── Mod list export ─────────────────────────────────────────
