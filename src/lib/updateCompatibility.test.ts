@@ -5,6 +5,7 @@ import {
   canApplyReviewedUpdates,
   updateReplacedFilenames,
   updateReviewCandidates,
+  updateReviewNotice,
   updateSelectionSignature,
 } from './updateCompatibility';
 
@@ -139,6 +140,19 @@ describe('buildUpdateReviewRequest', () => {
       }),
       update(),
     ]));
+  });
+});
+
+describe('updateReviewNotice', () => {
+  it('keeps a stopped batch and a stale review visible under the default toast settings', () => {
+    expect(updateReviewNotice('snapshotChanged')).toEqual({
+      messageKey: 'manager.update_review_snapshot_changed',
+      severity: 'error',
+    });
+    expect(updateReviewNotice('staleReview')).toEqual({
+      messageKey: 'manager.update_review_stale',
+      severity: 'info',
+    });
   });
 });
 

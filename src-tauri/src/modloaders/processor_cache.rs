@@ -2210,30 +2210,37 @@ fn cleanup_failpoint(stage: &str) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-static TEST_JOURNAL_WRITE_FAILURE: StdMutex<Option<(u64, String, String)>> = StdMutex::new(None);
+thread_local! {
+    /// Journal writes happen synchronously on the calling test thread. A
+    /// process-global failpoint raced with unrelated parallel tests that also
+    /// wrote generation 2 journals, so a targeted failure could be consumed by
+    /// another test and this one would silently succeed.
+    static TEST_JOURNAL_WRITE_FAILURE:
+        std::cell::RefCell<Option<(u64, String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 pub(crate) fn set_test_journal_write_failure(failure: Option<(u64, &str, &str)>) {
-    *TEST_JOURNAL_WRITE_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        failure.map(|(generation, copy, stage)| (generation, copy.to_string(), stage.to_string()));
+    TEST_JOURNAL_WRITE_FAILURE.with(|slot| {
+        *slot.borrow_mut() = failure
+            .map(|(generation, copy, stage)| (generation, copy.to_string(), stage.to_string()));
+    });
 }
 
 fn journal_write_failpoint(generation: u64, copy: &str, stage: &str) -> std::io::Result<()> {
     #[cfg(test)]
     {
-        let guard = TEST_JOURNAL_WRITE_FAILURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|(expected_generation, expected_copy, expected_stage)| {
-                *expected_generation == generation
-                    && expected_copy == copy
-                    && expected_stage == stage
-            })
-        {
+        let should_fail = TEST_JOURNAL_WRITE_FAILURE.with(|slot| {
+            slot.borrow().as_ref().is_some_and(
+                |(expected_generation, expected_copy, expected_stage)| {
+                    *expected_generation == generation
+                        && expected_copy == copy
+                        && expected_stage == stage
+                },
+            )
+        });
+        if should_fail {
             return Err(std::io::Error::other(format!(
                 "injected journal write failure: {copy}/{stage} at generation {generation}"
             )));

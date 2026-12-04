@@ -90,6 +90,26 @@ export interface UpdateReviewRequest {
   signature: string;
 }
 
+export type UpdateReviewNoticeKind = 'snapshotChanged' | 'staleReview';
+
+export interface UpdateReviewNotice {
+  messageKey:
+    | 'manager.update_review_snapshot_changed'
+    | 'manager.update_review_stale';
+  /**
+   * A stopped batch is an error, not a cosmetic warning: users who hide
+   * warnings (the default) must still learn that nothing else was installed.
+   * A stale review is informational and `info` is always shown.
+   */
+  severity: 'error' | 'info';
+}
+
+export function updateReviewNotice(kind: UpdateReviewNoticeKind): UpdateReviewNotice {
+  return kind === 'snapshotChanged'
+    ? { messageKey: 'manager.update_review_snapshot_changed', severity: 'error' }
+    : { messageKey: 'manager.update_review_stale', severity: 'info' };
+}
+
 /**
  * One analyzer request for the whole reviewed batch. Selecting several
  * updates must never turn into independent per-mod reviews.

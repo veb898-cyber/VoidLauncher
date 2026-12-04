@@ -17,6 +17,7 @@ import { validateInstallCompatibility, type InstallCompatibility } from '../../l
 import {
   buildUpdateReviewRequest,
   canApplyReviewedUpdates,
+  updateReviewNotice,
   updateSelectionSignature,
 } from '../../lib/updateCompatibility';
 import { useFocusStore } from '../../stores/focusStore';
@@ -1342,9 +1343,10 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     loadItems();
 
     if (snapshotChanged) {
-      addToast(t('manager.update_review_snapshot_changed', {
+      const notice = updateReviewNotice('snapshotChanged');
+      addToast(t(notice.messageKey, {
         success: successes.length.toString(),
-      }), 'warning');
+      }), notice.severity);
       return;
     }
     if (errors.length === 0) {
@@ -1485,7 +1487,8 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
       updateReviewReqRef.current += 1;
       setUpdateReview(null);
       setAllowUpdateConflicts(false);
-      addToast(t('manager.update_review_stale'), 'warning');
+      const notice = updateReviewNotice('staleReview');
+      addToast(t(notice.messageKey), notice.severity);
     }
   }, [updates, updateReview, applyingUpdates]);
 
