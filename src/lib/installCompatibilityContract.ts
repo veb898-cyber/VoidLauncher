@@ -51,6 +51,8 @@ export interface InstallCompatibility {
   snapshotFingerprint: string;
   candidateMetadataWarnings: CandidateMetadataWarning[];
   preInstallFindings: PreInstallFinding[];
+  /** Completeness of the selected batch, independent of installed-only gaps. */
+  preInstallComplete: boolean;
 }
 
 const metadataIssues = new Set<CandidateMetadataIssue>([
@@ -162,6 +164,10 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
     };
   });
 
+  if (typeof value.preInstallComplete !== 'boolean') {
+    throw new Error('Invalid compatibility response: preInstallComplete must be a boolean.');
+  }
+
   return {
     report: {
       complete: report.complete,
@@ -171,6 +177,7 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
     snapshotFingerprint: value.snapshotFingerprint,
     candidateMetadataWarnings,
     preInstallFindings,
+    preInstallComplete: value.preInstallComplete,
   };
 }
 

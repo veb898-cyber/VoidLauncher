@@ -132,6 +132,10 @@ pub struct InstallCompatibilityReport {
     pub snapshot_fingerprint: String,
     pub candidate_metadata_warnings: Vec<CandidateMetadataWarning>,
     pub pre_install_findings: Vec<PreInstallFinding>,
+    /// Completeness of the selected batch only. The analyzer report also covers
+    /// already-installed files, so its `complete` flag must not decide whether
+    /// this review is complete.
+    pub pre_install_complete: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -511,11 +515,19 @@ fn analyze_install_candidates(
             "Installed mods changed during compatibility analysis; analyze again".to_string(),
         );
     }
+    // `report.complete` is lowered by unrelated installed files (for example an
+    // old JAR without a readable descriptor). The review must only be
+    // incomplete when something in the selected batch could not be checked.
+    let pre_install_complete = candidate_metadata_warnings.is_empty()
+        && !pre_install_findings
+            .iter()
+            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown);
     Ok(InstallCompatibilityReport {
         report,
         snapshot_fingerprint: before,
         candidate_metadata_warnings,
         pre_install_findings,
+        pre_install_complete,
     })
 }
 
@@ -1618,6 +1630,7 @@ mod tests {
             },
             snapshot_fingerprint: "snapshot-hash".into(),
             pre_install_findings: vec![],
+            pre_install_complete: false,
             candidate_metadata_warnings: vec![CandidateMetadataWarning {
                 candidate_name: "Example Mod".into(),
                 candidate_version: Some("1.0".into()),
@@ -1639,6 +1652,7 @@ mod tests {
         assert!(value["report"]["findings"].is_array());
         assert!(value["report"].get("candidateMetadataWarnings").is_none());
         assert!(value["preInstallFindings"].is_array());
+        assert_eq!(value["preInstallComplete"], false);
     }
 
     #[cfg(unix)]
@@ -1838,6 +1852,78 @@ mod tests {
             result.candidate_metadata_warnings[0].issue,
             CandidateMetadataIssue::DownloadOrChecksumFailed
         ));
+    }
+
+    #[test]
+    fn unrelated_installed_metadata_gap_does_not_make_the_pre_install_review_incomplete() {
+        let (_temp, config, name, mods) = compat_instance();
+        // An old installed JAR without a readable descriptor lowers the
+        // analyzer's global completeness, but it is not part of this batch.
+        std::fs::write(mods.join("old-installed.jar"), b"not a readable descriptor").unwrap();
+        let healthy = candidate_jar(
+            &config,
+            "healthy.jar",
+            &fabric_mod_json(
+                "healthy",
+                "1.0.0",
+                "Healthy Mod",
+                r#"{"minecraft":">=1.21"}"#,
+            ),
+        );
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "healthy",
+                "Healthy Mod",
+                "1.0.0",
+                healthy,
+                true,
+            )],
+        )
+        .unwrap();
+
+        assert!(!result.report.complete);
+        assert!(result.report.findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding
+                    .affected_files
+                    .iter()
+                    .any(|file| file == "old-installed.jar")
+        }));
+        assert!(
+            result.pre_install_findings.is_empty(),
+            "an unrelated installed file must not enter the selected review"
+        );
+        assert!(result.pre_install_complete);
+    }
+
+    #[test]
+    fn selected_candidate_without_metadata_makes_the_pre_install_review_incomplete() {
+        let (_temp, config, name) = compatibility_fixture();
+        let jar = candidate_jar(
+            &config,
+            "broken.jar",
+            &fabric_mod_json("broken", "1.0.0", "Broken Mod", r#"{"minecraft":">=1.21"}"#),
+        );
+        let (candidate, _) = compat_candidate("broken", "Broken Mod", "1.0.0", jar, true);
+        let result = analyze_install_candidates(
+            &config,
+            &name,
+            vec![(
+                candidate,
+                Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
+            )],
+        )
+        .unwrap();
+
+        assert!(!result.report.complete);
+        assert_eq!(result.candidate_metadata_warnings.len(), 1);
+        assert!(result.pre_install_findings.iter().any(|finding| {
+            finding.status == crate::compatibility::CompatibilityStatus::Unknown
+                && finding.kind == PreInstallFindingKind::Metadata
+        }));
+        assert!(!result.pre_install_complete);
     }
 
     fn test_installed_file(filename: &str, project_name: &str) -> InstalledContent {
@@ -2298,6 +2384,7 @@ mod tests {
         // An unknown finding deliberately lowers report completeness; that is
         // what makes the review say "could not fully check" instead of "clear".
         assert!(!result.report.complete);
+        assert!(!result.pre_install_complete);
         assert!(result.candidate_metadata_warnings.is_empty());
         assert!(!result.pre_install_findings.is_empty());
         assert!(result
@@ -2455,6 +2542,7 @@ mod tests {
             .iter()
             .any(|mod_info| mod_info.name == "Sodium"
                 && mod_info.role == PreInstallModRole::Installed));
+        assert!(result.pre_install_complete);
     }
 
     #[test]

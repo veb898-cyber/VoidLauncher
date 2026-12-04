@@ -10,7 +10,7 @@ import { getInstallReviewDecision } from '../../lib/installCompatibilityPolicy';
 import type { MessageKey } from '../../lib/i18n/en';
 
 interface Props {
-  reportComplete: boolean;
+  preInstallComplete: boolean;
   preInstallFindings: PreInstallFinding[];
   candidateMetadataWarnings: CandidateMetadataWarning[];
   allowConfirmedConflicts: boolean;
@@ -73,14 +73,14 @@ function getUnknownMessages(finding: PresentedCompatibilityFinding): Array<{ key
 }
 
 export function InstallCompatibilityResults({
-  reportComplete,
+  preInstallComplete,
   preInstallFindings,
   candidateMetadataWarnings,
   allowConfirmedConflicts,
   onAllowConfirmedConflictsChange,
 }: Props) {
   const t = useT();
-  const analysisIncomplete = !reportComplete || candidateMetadataWarnings.length > 0;
+  const analysisIncomplete = !preInstallComplete || candidateMetadataWarnings.length > 0;
   const decision = getInstallReviewDecision(preInstallFindings, analysisIncomplete);
   const status: ReviewStatus = decision.status;
   const statusText = t(`content.install_compat_status_${status}`);

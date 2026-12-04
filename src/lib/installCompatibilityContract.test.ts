@@ -18,6 +18,7 @@ const validResponse = {
   snapshotFingerprint: 'snapshot-hash',
   candidateMetadataWarnings: [{ candidateName: 'Example Mod', issue: 'downloadOrChecksumFailed' }],
   preInstallFindings: [],
+  preInstallComplete: false,
 };
 
 describe('parseInstallCompatibility', () => {
@@ -26,6 +27,7 @@ describe('parseInstallCompatibility', () => {
 
     expect(parsed.candidateMetadataWarnings).toMatchObject(validResponse.candidateMetadataWarnings);
     expect(parsed.report.findings[0]).toMatchObject({ status: 'unknown', code: 'metadata_incomplete' });
+    expect(parsed.preInstallComplete).toBe(false);
   });
 
   it('accepts an empty findings and warning list', () => {
@@ -41,6 +43,7 @@ describe('parseInstallCompatibility', () => {
 
   it.each([
     ['missing warnings', { ...validResponse, candidateMetadataWarnings: undefined }],
+    ['missing candidate completeness', { ...validResponse, preInstallComplete: undefined }],
     ['warnings nested under report', {
       report: { ...validResponse.report, candidateMetadataWarnings: validResponse.candidateMetadataWarnings },
       snapshotFingerprint: validResponse.snapshotFingerprint,

@@ -26,13 +26,14 @@ function finding(
 
 function renderResult(
   findings: InstallCompatibilityFinding[],
-  complete = true,
+  preInstallComplete = true,
   includeMetadataWarning = false,
   preInstallFindings?: PreInstallFinding[],
+  reportComplete = true,
 ): string {
   useLanguageStore.setState({ language: 'en' });
   const value: InstallCompatibility = {
-    report: { complete, filesAnalyzed: 3, findings },
+    report: { complete: reportComplete, filesAnalyzed: 3, findings },
     snapshotFingerprint: 'sensitive-snapshot-hash',
     candidateMetadataWarnings: includeMetadataWarning
       ? [{ candidateName: 'Example Mod', candidateVersion: '1.0', issue: 'downloadOrChecksumFailed' }]
@@ -46,9 +47,10 @@ function renderResult(
       participants: [],
       requirement: '>= 2.0',
     })),
+    preInstallComplete,
   };
   return renderToStaticMarkup(createElement(InstallCompatibilityResults, {
-    reportComplete: complete,
+    preInstallComplete: value.preInstallComplete,
     preInstallFindings: value.preInstallFindings,
     candidateMetadataWarnings: value.candidateMetadataWarnings,
     allowConfirmedConflicts: false,
@@ -145,7 +147,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('declares');
   });
 
-  it('does not show a clean status for unknown findings or an incomplete report', () => {
+  it('does not show a clean status for unknown findings or an incomplete selected batch', () => {
     const unknown = renderResult([finding('unknown')]);
     const incomplete = renderResult([], false);
     const metadataUnavailable = renderResult([], true, true);
@@ -157,6 +159,36 @@ describe('InstallCompatibilityResults', () => {
     expect(metadataUnavailable).toContain('Could not fully check compatibility');
     expect(unknown).not.toContain('No conflicts found');
     expect(incomplete).not.toContain('No conflicts found');
+  });
+
+  it('ignores missing metadata of an installed mod that is not in the selected batch', () => {
+    const installedOnly: InstallCompatibilityFinding = {
+      code: 'metadata_incomplete',
+      status: 'unknown',
+      source: 'jar-descriptor',
+      basis: 'descriptor unavailable',
+      explanation: 'An already-installed file could not be parsed.',
+      affectedFiles: ['old-installed.jar'],
+      affectedModIds: [],
+    };
+    // The global report is incomplete because of that old file, but the
+    // selected candidate itself was fully checked.
+    const html = renderResult([installedOnly], true, false, [], false);
+
+    expect(html).toContain('No known compatibility problems found');
+    expect(html).not.toContain('Could not fully check compatibility');
+  });
+
+  it('shows incomplete when the selected candidate has no usable metadata', () => {
+    const candidateUnknown: PreInstallFinding = {
+      status: 'unknown', kind: 'metadata', reason: 'metadata_incomplete',
+      source: { name: 'Selected Mod', role: 'candidate', versions: ['1.0'] },
+      related: [], participants: [], requirement: null,
+    };
+    const html = renderResult([], false, false, [candidateUnknown]);
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html).not.toContain('No known compatibility problems found');
   });
 
   it('shows an incomplete status when only pre-install findings are unknown', () => {

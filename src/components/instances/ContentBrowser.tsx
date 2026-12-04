@@ -66,15 +66,9 @@ import {
   type ContentConflict,
 } from '../../lib/contentConflicts';
 import { installCompletionAction, returnToInstalledContent } from '../../lib/contentInstallFlow';
+import { selectionSignatureOf } from '../../lib/installSelectionSignature';
 
 type Hit = ProviderProject;
-
-/** Identity of the exact install set a compatibility report belongs to. */
-function selectionSignatureOf(items: readonly SelectedItem[]): string {
-  return items
-    .map((item) => [item.source || 'modrinth', item.projectId, item.versionId ?? '', item.fileId ?? '', item.filename].join(':'))
-    .join('|');
-}
 
 /** Unique per install attempt, echoed by the backend on every progress event. */
 let installRequestSeq = 0;
@@ -1670,7 +1664,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               {t('content.install_compat_error', { error: installCompatibilityError })}
             </p>}
             {installCompatibility && <InstallCompatibilityResults
-              reportComplete={installCompatibility.report.complete}
+              preInstallComplete={installCompatibility.preInstallComplete}
               preInstallFindings={installCompatibility.preInstallFindings}
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}
