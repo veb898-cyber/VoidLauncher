@@ -3268,6 +3268,7 @@ html:not([data-theme='lg']) .settings-page--active {
 }
 .content-compatibility-review__primary-group { min-width: 0; }
 .content-compatibility-review__participants,
+.content-compatibility-review__unknown-candidates,
 .content-compatibility-review__metadata-warnings {
   display: grid;
   gap: 4px;
@@ -3279,6 +3280,7 @@ html:not([data-theme='lg']) .settings-page--active {
   font-size: var(--font-size-xs);
 }
 .content-compatibility-review__participants li,
+.content-compatibility-review__unknown-candidates li,
 .content-compatibility-review__metadata-warnings li {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr);

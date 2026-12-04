@@ -308,7 +308,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
   });
 
-  it('collapses several unknown causes of one candidate into one user-facing statement', () => {
+  it('lists one unknown candidate once without repeating technical causes', () => {
     const html = renderResult([], false, false, [
       {
         status: 'unknown', reason: 'dependency_version_unverified', kind: 'dependency',
@@ -328,10 +328,15 @@ describe('InstallCompatibilityResults', () => {
       },
     ]);
 
-    expect(html.match(/The launcher could not check this mod\. This does not mean it is incompatible\./g)).toHaveLength(1);
+    // One section-level explanation, one row for the candidate, no per-finding
+    // technical reason repeated for every unknown cause.
+    expect(html.match(/There is not enough information about some mods\. This does not mean they are incompatible\./g)).toHaveLength(1);
+    expect(html.match(/EMF/g)).toHaveLength(1);
+    expect(html).toContain('selected');
     expect(html).not.toContain('could not confirm whether this mod supports the instance');
     expect(html).not.toContain('could not check this mod&#x27;s Minecraft version requirement');
     expect(html).not.toContain('environment_version_unknown');
+    expect(html).not.toContain('Sodium');
   });
 
   it('does not describe an unconfirmed dependency as a proven version mismatch', () => {
@@ -395,7 +400,9 @@ describe('InstallCompatibilityResults', () => {
     const unknown = renderResult([finding('unknown')], true, false, [
       { status: 'unknown', reason: 'metadata_incomplete', kind: 'dependency', source: { name: 'Mod A', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null },
     ]);
-    expect(unknown).toContain('The launcher could not check this mod. This does not mean it is incompatible.');
+    expect(unknown).toContain('Could not fully check compatibility');
+    expect(unknown).toContain('Mod A');
+    expect(unknown).toContain('selected');
     expect(unknown).not.toContain('requires Installed Library');
     expect(unknown).not.toContain('Update ');
   });
@@ -454,6 +461,33 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('mod_identity_unknown');
   });
 
+  it('renders the EMF and ETF batch as one shared cause with a compact role list', () => {
+    const emf = { name: '[EMF] Entity Model Features', role: 'candidate' as const, versions: ['2.0.4'] };
+    const etf = { name: '[ETF] Entity Texture Features', role: 'dependency' as const, versions: ['6.0.3'] };
+    const unknown = (source: typeof emf | typeof etf, reason: string, kind: PreInstallFinding['kind']): PreInstallFinding => ({
+      status: 'unknown', kind, reason, source,
+      related: kind === 'dependency' ? [{ name: 'Sodium', role: 'installed', versions: ['0.9.2'] }] : [],
+      participants: [], requirement: kind === 'dependency' ? 'some-range' : '>=21',
+    });
+    const html = renderResult([], false, false, [
+      unknown(emf, 'dependency_version_unverified', 'dependency'),
+      unknown(emf, 'environment_version_unknown', 'other'),
+      unknown(etf, 'dependency_version_unverified', 'dependency'),
+      unknown(etf, 'environment_version_unknown', 'other'),
+    ]);
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html.match(/There is not enough information about some mods\. This does not mean they are incompatible\./g)).toHaveLength(1);
+    expect(html).not.toContain('<h4>Could not verify</h4>');
+    expect(html.match(/\[EMF\] Entity Model Features/g)).toHaveLength(1);
+    expect(html.match(/\[ETF\] Entity Texture Features/g)).toHaveLength(1);
+    expect(html).toContain('[EMF] Entity Model Features — selected');
+    expect(html).toContain('[ETF] Entity Texture Features — will be installed as a dependency');
+    expect(html).not.toContain('Sodium');
+    expect(html).not.toContain('dependency_version_unverified');
+    expect(html).not.toContain('environment_version_unknown');
+  });
+
   it('explains a confirmed duplicate-ID group and shows each participant role once', () => {
     const participants = [
       { name: 'VeinMiner', role: 'candidate' as const, versions: ['1.0'] },
@@ -466,8 +500,9 @@ describe('InstallCompatibilityResults', () => {
     };
     const html = renderResult([finding('confirmed')], true, false, [duplicate, duplicate]);
 
-    expect(html.match(/Several mods share the same internal identifier/g)).toHaveLength(1);
-    expect(html).toContain('Minecraft uses these identifiers to tell mods apart.');
+    expect(html.match(/Several mods use the same internal identifier/g)).toHaveLength(1);
+    expect(html).toContain('The Minecraft loader uses this identifier to tell mods apart.');
+    expect(html).toContain('If different mods share it, a conflict may occur when the game starts.');
     for (const name of ['VeinMiner', 'Plasmo Voice', 'Async']) expect(html.match(new RegExp(name, 'g'))).toHaveLength(1);
     expect(html).toContain('selected');
     expect(html).toContain('installed');
@@ -476,6 +511,34 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('class="content-compatibility-review__participants" role="list"');
     expect(html).toContain('class="content-compatibility-review__list-marker" aria-hidden="true">•</span>');
     expect(html).toContain('class="content-compatibility-review__participant-label"');
+  });
+
+  it('shows Not Enough Animations as a compact unknown next to a duplicate-ID problem', () => {
+    const duplicate: PreInstallFinding = {
+      status: 'confirmed', kind: 'duplicate', reason: 'duplicate_mod_id', source: null,
+      related: [], requirement: null,
+      participants: [
+        { name: 'Not Enough Animations', role: 'candidate', versions: ['1.7.4'] },
+        { name: 'Another Installed Mod', role: 'installed', versions: ['1.0'] },
+      ],
+    };
+    const unknown: PreInstallFinding = {
+      status: 'unknown', kind: 'metadata', reason: 'metadata_incomplete',
+      source: { name: 'Not Enough Animations', role: 'candidate', versions: ['1.7.4'] },
+      related: [], participants: [], requirement: null,
+    };
+    const html = renderResult([], false, false, [duplicate, unknown]);
+
+    expect(html).toContain('data-status="potential"');
+    expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('A potential problem was found. Some mods also could not be checked for compatibility.');
+    expect(html).toContain('<h4>Possible problems</h4>');
+    expect(html).toContain('<h4>Could not verify</h4>');
+    // Once in the duplicate participants, once in the compact unknown list.
+    expect(html.match(/Not Enough Animations/g)).toHaveLength(2);
+    expect(html).toContain('Not Enough Animations (1.7.4) — selected');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
   });
 
   it('treats a confirmed duplicate identifier as a potential launch risk, not a confirmed incompatibility', () => {
@@ -490,8 +553,8 @@ describe('InstallCompatibilityResults', () => {
     }]);
 
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('Several mods share the same internal identifier');
-    expect(html).toContain('Sharing one may cause a conflict when the game starts');
+    expect(html).toContain('Several mods use the same internal identifier');
+    expect(html).toContain('If different mods share it, a conflict may occur when the game starts');
     expect(html).not.toContain('type="checkbox"');
     expect(html).not.toContain('Incompatibility found');
   });
@@ -527,7 +590,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('data-status="potential"');
     expect(html).toContain('A compatibility problem is possible');
     expect(html).toContain('Could not verify');
-    expect(html).toContain('Several mods share the same internal identifier');
+    expect(html).toContain('Several mods use the same internal identifier');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
   });
@@ -568,7 +631,7 @@ describe('InstallCompatibilityResults', () => {
     ]);
 
     expect(html).toContain('data-status="potential"');
-    expect(html).toContain('A compatibility problem is possible, and some other mods could not be checked because information is missing.');
+    expect(html).toContain('A potential problem was found. Some mods also could not be checked for compatibility.');
     expect(html).toContain('Could not verify');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
@@ -590,7 +653,8 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('Incompatibility found');
     expect(html).toContain('aria-label="Could not verify"');
-    expect(html).toContain('Could not check Unknown Candidate compatibility');
+    expect(html).toContain('Unknown Candidate');
+    expect(html).toContain('selected');
   });
 
   it('places confirmed, potential duplicate-ID risk, and unknown findings in separate groups', () => {
@@ -607,10 +671,11 @@ describe('InstallCompatibilityResults', () => {
     ]);
 
     expect(html.match(/<h4>Confirmed conflicts<\/h4>/g)).toHaveLength(1);
-    expect(html.match(/<h4>Possible conflicts<\/h4>/g)).toHaveLength(1);
+    expect(html.match(/<h4>Possible problems<\/h4>/g)).toHaveLength(1);
     expect(html.match(/<h4>Could not verify<\/h4>/g)).toHaveLength(1);
     expect(html).toContain('Incompatibility found');
-    expect(html).toContain('Could not check ETF compatibility');
+    expect(html).toContain('ETF');
+    expect(html).toContain('will be installed as a dependency');
   });
 
   it('collapses internal unknown causes and does not show unverified version ranges', () => {
@@ -624,7 +689,8 @@ describe('InstallCompatibilityResults', () => {
       related: [], participants: [], requirement: '>=25',
     }]);
 
-    expect(html.match(/The launcher could not check this mod\. This does not mean it is incompatible\./g)).toHaveLength(1);
+    expect(html.match(/There is not enough information about some mods\. This does not mean they are incompatible\./g)).toHaveLength(1);
+    expect(html.match(/Mod A/g)).toHaveLength(1);
     expect(html).not.toContain('~26.3');
     expect(html).not.toContain('&gt;=25');
     expect(html).not.toContain('environment_version_unknown');
@@ -638,18 +704,20 @@ describe('InstallCompatibilityResults', () => {
       source: { name: '', role: 'candidate', versions: [] }, related: [], participants: [], requirement: null,
     }]);
 
-    expect(html).toContain('Could not check Unknown mod compatibility');
+    expect(html).toContain('Unknown mod');
+    expect(html).toContain('selected');
     expect(html).not.toContain('planned:');
   });
 
   it('separates possible conflicts from unknown checks and preserves confirmed priority', () => {
     const potentialAndUnknown = renderResult([finding('potential'), finding('unknown')]);
     expect(potentialAndUnknown).toContain('A compatibility problem is possible');
-    expect(potentialAndUnknown).toContain('some other mods could not be checked');
+    expect(potentialAndUnknown).toContain('A potential problem was found. Some mods also could not be checked for compatibility.');
 
     const confirmedAndUnknown = renderResult([finding('confirmed'), finding('unknown')]);
     expect(confirmedAndUnknown).toContain('Incompatibility found');
-    expect(confirmedAndUnknown).toContain('Could not check Example Mod compatibility');
+    expect(confirmedAndUnknown).toContain('Could not verify');
+    expect(confirmedAndUnknown).toContain('Example Mod');
   });
 
   // Analyzer output captured from `analyze_install_candidates` with real JARs.
@@ -713,8 +781,8 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('data-status="potential"');
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('some other mods could not be checked');
-    expect(html).toContain('Several mods share the same internal identifier');
+    expect(html).toContain('A potential problem was found. Some mods also could not be checked for compatibility.');
+    expect(html).toContain('Several mods use the same internal identifier');
     expect(html).toContain('VeinMiner');
     expect(html).toContain('Async');
     expect(html).not.toContain('Incompatibility found');
@@ -752,11 +820,12 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('Incompatibility found');
     expect(html).toContain('type="checkbox"');
-    expect(html).toContain('Could not check [EMF] Entity Model Features compatibility');
+    expect(html).toContain('Could not verify');
+    expect(html).toContain('[EMF] Entity Model Features');
     // Both cards stay in the visible primary area, before the collapsed details.
     const details = html.indexOf('<details class="content-compatibility-review__details"');
     expect(html.indexOf('Update Sodium')).toBeLessThan(details === -1 ? html.length : details);
-    expect(html.indexOf('Could not check [EMF] Entity Model Features compatibility'))
+    expect(html.indexOf('[EMF] Entity Model Features'))
       .toBeLessThan(details === -1 ? html.length : details);
   });
 });
