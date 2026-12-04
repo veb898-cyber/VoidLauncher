@@ -885,6 +885,15 @@ export const en = {
   'manager.close_updates_confirm':     'Close',
   'manager.updates_cancelled':         'Update stopped.',
   'manager.updates_stopping':          'Stopping after the current file…',
+  'manager.update_review_title':       'Update review',
+  'manager.update_review_heading_one': 'Updating {name}',
+  'manager.update_review_heading_many': 'Updating selected mods ({count})',
+  'manager.update_review_hint':        'Check whether the new versions introduce conflicts with the rest of the modpack.',
+  'manager.update_review_confirm':     'Update',
+  'manager.update_review_confirm_many': 'Update all',
+  'manager.update_review_stale':       'The update list changed. Review compatibility again.',
+  'manager.update_review_snapshot_changed': 'Mod files changed during the update. Remaining updates were not installed — review them again.',
+  'manager.update_error_unknown':      'Unknown error',
 
   // ── Mod list export ─────────────────────────────────────────
   'mod_export.button':                 'Export list',

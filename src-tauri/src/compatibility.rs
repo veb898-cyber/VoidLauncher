@@ -1,7 +1,7 @@
 //! Pure compatibility analysis over the existing installed-content and JAR
 //! metadata models. It performs no filesystem or network access.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Serialize;
 
@@ -332,8 +332,36 @@ pub fn analyze_planned_mods(
     installed_metadata: &[ModMetadata],
     candidates: &[(InstalledContent, ModMetadata)],
 ) -> CompatibilityReport {
-    let mut files = installed.to_vec();
-    let mut metadata = installed_metadata.to_vec();
+    analyze_planned_mods_replacing(instance, installed, installed_metadata, candidates, &[])
+}
+
+/// Analyze a planned set where some candidates replace an installed version.
+///
+/// The named installed files are the old versions the user is updating, so
+/// they must not take part in the analysis: otherwise the old and the new copy
+/// of the same project would look like two mods that conflict or share an
+/// internal id. Every other installed mod still participates.
+pub fn analyze_planned_mods_replacing(
+    instance: &Instance,
+    installed: &[InstalledContent],
+    installed_metadata: &[ModMetadata],
+    candidates: &[(InstalledContent, ModMetadata)],
+    replaced_filenames: &[String],
+) -> CompatibilityReport {
+    let replaced: HashSet<String> = replaced_filenames
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut files: Vec<InstalledContent> = installed
+        .iter()
+        .filter(|file| !replaced.contains(&file.filename.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let mut metadata: Vec<ModMetadata> = installed_metadata
+        .iter()
+        .filter(|item| !replaced.contains(&item.filename.to_ascii_lowercase()))
+        .cloned()
+        .collect();
     for (file, meta) in candidates {
         files.push(file.clone());
         metadata.push(meta.clone());
@@ -1196,6 +1224,84 @@ mod tests {
                     .affected_mod_ids
                     .iter()
                     .any(|id| id == "provider-a" || id == "provider-b")
+        }));
+    }
+
+    #[test]
+    fn a_replaced_installed_version_is_not_analyzed_next_to_its_update() {
+        let installed = vec![content("sodium-0.9.2.jar", true)];
+        let old_sodium = metadata(
+            "sodium-0.9.2.jar",
+            vec![entry("sodium", "0.9.2", vec![])],
+            true,
+        );
+        let candidate_file = content("planned:modrinth:provider-project", true);
+        let mut candidate_meta = metadata(
+            "planned:modrinth:provider-project",
+            vec![entry("sodium", "0.9.4", vec![])],
+            true,
+        );
+        candidate_meta.project_id = Some("provider-project".into());
+
+        // The same internal id on the old and the planned copy would otherwise
+        // be reported as two mods sharing one identifier.
+        let unreplaced = analyze_planned_mods(
+            &instance(),
+            &installed,
+            std::slice::from_ref(&old_sodium),
+            &[(candidate_file.clone(), candidate_meta.clone())],
+        );
+        assert!(unreplaced
+            .findings
+            .iter()
+            .any(|finding| finding.code == "duplicate_mod_id"));
+
+        let replaced = analyze_planned_mods_replacing(
+            &instance(),
+            &installed,
+            &[old_sodium],
+            &[(candidate_file, candidate_meta)],
+            &["sodium-0.9.2.jar".to_string()],
+        );
+        assert!(!replaced
+            .findings
+            .iter()
+            .any(|finding| finding.code == "duplicate_mod_id"));
+        assert!(
+            replaced.findings.is_empty(),
+            "a compatible update must not produce any finding"
+        );
+    }
+
+    #[test]
+    fn a_replacement_still_conflicts_with_unrelated_installed_mods() {
+        let installed = vec![
+            content("sodium-0.9.2.jar", true),
+            content("other.jar", true),
+        ];
+        let old_sodium = metadata(
+            "sodium-0.9.2.jar",
+            vec![entry("sodium", "0.9.2", vec![])],
+            true,
+        );
+        let other = metadata("other.jar", vec![entry("other", "1.0", vec![])], true);
+        let mut updated = entry("sodium", "0.9.4", vec![dep("other", None, "incompatible")]);
+        updated.version = Some("0.9.4".into());
+        let candidate_file = content("planned:modrinth:provider-project", true);
+        let mut candidate_meta = metadata("planned:modrinth:provider-project", vec![updated], true);
+        candidate_meta.project_id = Some("provider-project".into());
+
+        let report = analyze_planned_mods_replacing(
+            &instance(),
+            &installed,
+            &[old_sodium, other],
+            &[(candidate_file, candidate_meta)],
+            &["sodium-0.9.2.jar".to_string()],
+        );
+
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "declared_incompatibility"
+                && finding.status == CompatibilityStatus::Confirmed
         }));
     }
 

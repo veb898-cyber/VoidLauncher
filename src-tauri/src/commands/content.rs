@@ -3,7 +3,7 @@
 //! compatibility classification replacing the old per-mod frontend polling.
 
 use crate::commands::instances::validate_instance_name;
-use crate::compatibility::{analyze_planned_mods, CompatibilityReport};
+use crate::compatibility::{analyze_planned_mods_replacing, CompatibilityReport};
 use crate::config::AppConfig;
 use crate::content::{
     self, DepEdge, GraphInput, InstalledContent, InstalledProject, PlanFile, ProjectKey,
@@ -209,11 +209,13 @@ pub async fn cmd_analyze_install_compatibility(
     state: State<'_, AppState>,
     instance_name: String,
     candidates: Vec<content::PlanItem>,
+    replaced_filenames: Vec<String>,
 ) -> Result<InstallCompatibilityReport, String> {
     validate_instance_name(&instance_name)?;
     if candidates.is_empty() || candidates.len() > 128 {
         return Err("Invalid compatibility candidate batch size".to_string());
     }
+    validate_replaced_filenames(&replaced_filenames)?;
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
     let cache_dir = config.data_dir.join("compatibility-candidates");
     let cache_available = ensure_candidate_cache_dir(&config.data_dir, &cache_dir).is_ok();
@@ -228,10 +230,80 @@ pub async fn cmd_analyze_install_compatibility(
         materialized.push((candidate, usable_path));
     }
     tokio::task::spawn_blocking(move || {
-        analyze_install_candidates(&config, &instance_name, materialized)
+        analyze_install_candidates(&config, &instance_name, materialized, &replaced_filenames)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Replaced files are only names inside the instance `mods` folder. Reject
+/// anything that could escape it before the list reaches the analyzer.
+fn validate_replaced_filenames(names: &[String]) -> Result<(), String> {
+    if names.len() > 128 {
+        return Err("Invalid replaced mod file list".to_string());
+    }
+    for name in names {
+        if name.is_empty()
+            || name.len() > 260
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\'])
+            || name.contains('\0')
+        {
+            return Err("Invalid replaced mod filename".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn normalized_plan_provider(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("curseforge") {
+        "curseforge".to_string()
+    } else {
+        "modrinth".to_string()
+    }
+}
+
+/// Installed files a planned update replaces.
+///
+/// A requested name is honored when the installed file belongs to a planned
+/// project (the normal update) or when it has no provider identity at all
+/// (a sidecar-less mod found by hash). A tracked file of another project is
+/// never removed from the analysis.
+fn replaceable_installed_files(
+    installed: &[InstalledContent],
+    candidates: &[&content::PlanItem],
+    requested: &[String],
+) -> Vec<String> {
+    let projects: HashSet<(String, String)> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                normalized_plan_provider(&candidate.provider),
+                candidate.project_id.clone(),
+            )
+        })
+        .collect();
+    let mut replaced = Vec::new();
+    for file in installed {
+        if !requested
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&file.filename))
+        {
+            continue;
+        }
+        let Some(project_id) = file.project_id.as_ref() else {
+            // Files installed outside the launcher (or imported without a
+            // sidecar) still receive hash-based update offers. Their identity
+            // is the exact installed filename the update check reported.
+            replaced.push(file.filename.clone());
+            continue;
+        };
+        if projects.contains(&(file.provider.clone(), project_id.clone())) {
+            replaced.push(file.filename.clone());
+        }
+    }
+    replaced
 }
 
 async fn materialize_candidate_metadata(
@@ -424,6 +496,7 @@ fn analyze_install_candidates(
     config: &AppConfig,
     instance_name: &str,
     candidates: Vec<(content::PlanItem, Result<PathBuf, CandidateMetadataIssue>)>,
+    replaced_filenames: &[String],
 ) -> Result<InstallCompatibilityReport, String> {
     let instances_dir = config.instances_dir();
     let instance =
@@ -437,6 +510,16 @@ fn analyze_install_candidates(
     let installed_metadata =
         crate::commands::mods::get_mod_metadata_read_only(config, instance_name)
             .unwrap_or_default();
+    // Updates are analyzed as replacements: the old version of every updated
+    // project leaves the installed set, while every other installed mod stays.
+    let replaced = replaceable_installed_files(
+        &installed,
+        &candidates
+            .iter()
+            .map(|(candidate, _)| candidate)
+            .collect::<Vec<_>>(),
+        replaced_filenames,
+    );
     let mut parsed = Vec::with_capacity(candidates.len());
     let mut root_candidate_files = HashSet::new();
     let mut candidate_metadata_warnings = Vec::new();
@@ -501,7 +584,13 @@ fn analyze_install_candidates(
             }),
         ));
     }
-    let report = analyze_planned_mods(&instance, &installed, &installed_metadata, &parsed);
+    let report = analyze_planned_mods_replacing(
+        &instance,
+        &installed,
+        &installed_metadata,
+        &parsed,
+        &replaced,
+    );
     let pre_install_findings = build_pre_install_findings(
         &report,
         &installed,
@@ -1793,6 +1882,90 @@ mod tests {
         );
     }
 
+    fn plan_item(provider: &str, project_id: &str) -> content::PlanItem {
+        content::PlanItem {
+            project_id: project_id.into(),
+            version_id: format!("{project_id}-new"),
+            name: project_id.into(),
+            version_label: "2.0".into(),
+            icon_url: None,
+            file: content::PlanFile {
+                url: "https://example.invalid/mod.jar".into(),
+                filename: format!("{project_id}-2.0.jar"),
+                sha1: Some("a".repeat(40)),
+                file_id: None,
+            },
+            depth: 0,
+            required_by: vec![],
+            is_root: true,
+            provider: provider.into(),
+        }
+    }
+
+    fn installed_mod(filename: &str, provider: &str, project_id: Option<&str>) -> InstalledContent {
+        InstalledContent {
+            filename: filename.into(),
+            content_type: "mod".into(),
+            provider: provider.into(),
+            project_id: project_id.map(str::to_string),
+            version_id: None,
+            file_id: None,
+            project_name: None,
+            version_number: None,
+            hash: None,
+            enabled: true,
+            installed_at: None,
+        }
+    }
+
+    #[test]
+    fn only_the_updated_project_is_removed_from_the_installed_set() {
+        let installed = vec![
+            installed_mod("sodium-0.9.2.jar", "modrinth", Some("sodium")),
+            installed_mod("other-1.0.jar", "modrinth", Some("other")),
+            installed_mod("manual-drop.jar", "unknown", None),
+        ];
+        let candidates = [plan_item("modrinth", "sodium")];
+        let planned: Vec<&content::PlanItem> = candidates.iter().collect();
+
+        // Case-insensitive, because Windows filenames are.
+        assert_eq!(
+            replaceable_installed_files(&installed, &planned, &["SODIUM-0.9.2.jar".into()]),
+            vec!["sodium-0.9.2.jar".to_string()]
+        );
+        // A tracked file of another project must not hide an installed mod.
+        assert!(
+            replaceable_installed_files(&installed, &planned, &["other-1.0.jar".into()]).is_empty()
+        );
+        // A sidecar-less mod has no project identity but is reported by the
+        // hash-based update check, so its exact filename is the only handle.
+        assert_eq!(
+            replaceable_installed_files(&installed, &planned, &["manual-drop.jar".into()]),
+            vec!["manual-drop.jar".to_string()]
+        );
+    }
+
+    #[test]
+    fn replaced_filename_validation_accepts_plain_names_and_rejects_paths() {
+        assert!(validate_replaced_filenames(&[
+            "sodium-0.9.2.jar".into(),
+            "sodium-0.9.2.jar.disabled".into(),
+        ])
+        .is_ok());
+        for bad in [
+            "",
+            "../sodium.jar",
+            "mods/sodium.jar",
+            "mods\\sodium.jar",
+            "sodium\0.jar",
+        ] {
+            assert!(
+                validate_replaced_filenames(&[bad.into()]).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
     #[test]
     fn unavailable_candidate_metadata_is_reported_as_unknown_with_a_safe_reason() {
         let (_temp, config, name) = compatibility_fixture();
@@ -1821,6 +1994,7 @@ mod tests {
                 candidate,
                 Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
             )],
+            &[],
         )
         .unwrap();
 
@@ -1855,6 +2029,146 @@ mod tests {
     }
 
     #[test]
+    fn an_update_review_excludes_the_installed_version_it_replaces() {
+        let (_temp, config, name, mods) = compat_instance();
+        let old = mods.join("sodium-0.9.2.jar");
+        write_compat_test_jar(
+            &old,
+            "fabric.mod.json",
+            &fabric_mod_json("sodium", "0.9.2", "Sodium", r#"{"minecraft":">=1.21"}"#),
+        );
+        content::write_sidecar(
+            &mods,
+            "sodium-0.9.2.jar",
+            &content::SidecarWrite {
+                provider: "modrinth",
+                content_type: "mod",
+                project_id: Some("sodium"),
+                project_name: Some("Sodium"),
+                version_id: Some("sodium-0.9.2"),
+                version_number: Some("0.9.2"),
+                file_id: None,
+                hash: None,
+            },
+        )
+        .unwrap();
+        let updated = candidate_jar(
+            &config,
+            "sodium-0.9.4.jar",
+            &fabric_mod_json("sodium", "0.9.4", "Sodium", r#"{"minecraft":">=1.21"}"#),
+        );
+
+        // Without the replacement the same project appears twice and the
+        // review reports the old and the new copy as one duplicate id.
+        let unreplaced = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "sodium",
+                "Sodium",
+                "0.9.4",
+                updated.clone(),
+                true,
+            )],
+            &[],
+        )
+        .unwrap();
+        assert!(reasons(&unreplaced).contains(&"duplicate_mod_id"));
+
+        let replaced = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate("sodium", "Sodium", "0.9.4", updated, true)],
+            &["sodium-0.9.2.jar".to_string()],
+        )
+        .unwrap();
+
+        assert!(replaced.pre_install_findings.is_empty());
+        assert!(replaced.pre_install_complete);
+        assert!(!replaced
+            .report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "duplicate_mod_id"));
+    }
+
+    #[test]
+    fn updates_that_depend_on_each_other_are_reviewed_as_one_batch() {
+        let (_temp, config, name, mods) = compat_instance();
+        for (filename, id, version, requirement) in [
+            ("mod-a-1.0.jar", "mod_a", "1.0.0", "{}"),
+            ("mod-b-1.0.jar", "mod_b", "1.0.0", "{}"),
+        ] {
+            write_compat_test_jar(
+                &mods.join(filename),
+                "fabric.mod.json",
+                &fabric_mod_json(id, version, id, requirement),
+            );
+            content::write_sidecar(
+                &mods,
+                filename,
+                &content::SidecarWrite {
+                    provider: "modrinth",
+                    content_type: "mod",
+                    project_id: Some(id),
+                    project_name: Some(id),
+                    version_id: None,
+                    version_number: Some(version),
+                    file_id: None,
+                    hash: None,
+                },
+            )
+            .unwrap();
+        }
+        let new_a = candidate_jar(
+            &config,
+            "mod-a-2.0.jar",
+            &fabric_mod_json("mod_a", "2.0.0", "Mod A", r#"{"mod_b":">=2.0"}"#),
+        );
+        let new_b = candidate_jar(
+            &config,
+            "mod-b-2.0.jar",
+            &fabric_mod_json("mod_b", "2.0.0", "Mod B", r#"{"minecraft":">=1.21"}"#),
+        );
+
+        // Updating only A leaves the installed B 1.0 in place, which does not
+        // satisfy A 2.0.
+        let single = analyze_install_candidates(
+            &config,
+            &name,
+            vec![compat_candidate(
+                "mod_a",
+                "Mod A",
+                "2.0.0",
+                new_a.clone(),
+                true,
+            )],
+            &["mod-a-1.0.jar".to_string()],
+        )
+        .unwrap();
+        assert!(single
+            .pre_install_findings
+            .iter()
+            .any(|finding| finding.reason == "dependency_version_mismatch"
+                && finding.status == crate::compatibility::CompatibilityStatus::Confirmed));
+
+        // Updating both together removes the old A and B and analyzes the new
+        // versions against each other.
+        let batch = analyze_install_candidates(
+            &config,
+            &name,
+            vec![
+                compat_candidate("mod_a", "Mod A", "2.0.0", new_a, true),
+                compat_candidate("mod_b", "Mod B", "2.0.0", new_b, true),
+            ],
+            &["mod-a-1.0.jar".to_string(), "mod-b-1.0.jar".to_string()],
+        )
+        .unwrap();
+        assert!(!reasons(&batch).contains(&"dependency_version_mismatch"));
+        assert!(batch.pre_install_findings.is_empty());
+    }
+
+    #[test]
     fn unrelated_installed_metadata_gap_does_not_make_the_pre_install_review_incomplete() {
         let (_temp, config, name, mods) = compat_instance();
         // An old installed JAR without a readable descriptor lowers the
@@ -1880,6 +2194,7 @@ mod tests {
                 healthy,
                 true,
             )],
+            &[],
         )
         .unwrap();
 
@@ -1914,6 +2229,7 @@ mod tests {
                 candidate,
                 Err(CandidateMetadataIssue::DownloadOrChecksumFailed),
             )],
+            &[],
         )
         .unwrap();
 
@@ -2370,6 +2686,7 @@ mod tests {
                 compat_candidate("emf", "[EMF] Entity Model Features", "2.0.4", emf, true),
                 compat_candidate("etf", "[ETF] Entity Texture Features", "6.0.3", etf, false),
             ],
+            &[],
         )
         .unwrap();
 
@@ -2453,6 +2770,7 @@ mod tests {
                 veinminer,
                 true,
             )],
+            &[],
         )
         .unwrap();
 
@@ -2521,6 +2839,7 @@ mod tests {
                 sodium_extra,
                 true,
             )],
+            &[],
         )
         .unwrap();
 
@@ -2596,7 +2915,7 @@ mod tests {
                 ),
             ]
         };
-        let first = analyze_install_candidates(&config, &name, batch()).unwrap();
+        let first = analyze_install_candidates(&config, &name, batch(), &[]).unwrap();
 
         assert!(first.pre_install_findings.iter().any(|finding| {
             finding.reason == "dependency_version_mismatch"
@@ -2617,7 +2936,7 @@ mod tests {
 
         // Re-analysis returns a fresh fingerprint for the changed instance and
         // that fingerprint authorizes the retried install.
-        let second = analyze_install_candidates(&config, &name, batch()).unwrap();
+        let second = analyze_install_candidates(&config, &name, batch(), &[]).unwrap();
         assert_ne!(second.snapshot_fingerprint, first.snapshot_fingerprint);
         assert_eq!(
             verify_install_batch_snapshot(&mods, &second.snapshot_fingerprint).unwrap(),

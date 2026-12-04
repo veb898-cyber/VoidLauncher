@@ -888,6 +888,15 @@ export const ru: Record<string, string> = {
   'manager.close_updates_confirm':     'Закрыть',
   'manager.updates_cancelled':         'Обновление остановлено.',
   'manager.updates_stopping':          'Остановка после текущего файла…',
+  'manager.update_review_title':       'Проверка обновления',
+  'manager.update_review_heading_one': 'Обновление «{name}»',
+  'manager.update_review_heading_many': 'Обновление выбранных модов ({count})',
+  'manager.update_review_hint':        'Проверьте, не появятся ли конфликты после установки новых версий.',
+  'manager.update_review_confirm':     'Обновить',
+  'manager.update_review_confirm_many': 'Обновить всё',
+  'manager.update_review_stale':       'Список обновлений изменился. Проверьте совместимость снова.',
+  'manager.update_review_snapshot_changed': 'Файлы модов изменились во время обновления. Оставшиеся обновления не установлены — проверьте их снова.',
+  'manager.update_error_unknown':      'Неизвестная ошибка',
 
   // ── Mod list export ─────────────────────────────────────────
   'mod_export.button':                 'Экспортировать список',

@@ -1132,6 +1132,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
       const payload = await invoke<unknown>('cmd_analyze_install_compatibility', {
         instanceName,
         candidates,
+        replacedFilenames: [],
       });
       const validation = validateInstallCompatibility(payload);
       if (!validation.ok) throw new Error(validation.error);

@@ -3330,6 +3330,68 @@ html:not([data-theme='lg']) .settings-page--active {
   font-size: var(--font-size-xs);
 }
 
+/* Update context above the reused compatibility review card. */
+.content-update-review__context {
+  margin-bottom: var(--space-md);
+  padding: var(--space-md);
+  border: 1px solid var(--surface-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+.content-update-review__heading {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+.content-update-review__hint {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-update-review__versions {
+  display: grid;
+  gap: 4px;
+  margin: var(--space-sm) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--font-size-xs);
+}
+.content-update-review__version {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.content-update-review__name { font-weight: 500; }
+.content-update-review__old {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+}
+.content-update-review__new {
+  color: var(--success);
+  font-weight: 500;
+}
+.content-update-review__progress { margin-top: var(--space-md); }
+.content-update-review__progress-label {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+}
+.content-update-review__progress-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--bg-secondary);
+}
+.content-update-review__progress-bar {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--primary);
+  transition: width 0.3s ease;
+}
+
 .content-conflict-report__head {
   display: flex;
   align-items: center;
