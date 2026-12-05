@@ -178,6 +178,12 @@ describe('canApplyReviewedUpdates', () => {
     expect(canApplyReviewedUpdates(gate({ findings, allowConfirmed: true }))).toBe(true);
   });
 
+  it('keeps an unidentified missing dependency blocking', () => {
+    expect(canApplyReviewedUpdates(gate({
+      findings: [{ status: 'confirmed', reason: 'missing_dependency' }],
+    }))).toBe(false);
+  });
+
   it('blocks a review that no longer matches the update list', () => {
     expect(canApplyReviewedUpdates(gate({
       reviewedSignature: updateSelectionSignature([update({ versionId: 'older' })]),

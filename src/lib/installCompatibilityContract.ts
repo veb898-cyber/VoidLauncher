@@ -39,6 +39,11 @@ export interface PreInstallFinding {
   source: PreInstallMod | null;
   related: PreInstallMod[];
   participants: PreInstallMod[];
+  /**
+   * Stable analyzer identifiers (for example a shared internal mod ID). Used
+   * only to group repeated entries; never rendered. Older payloads omit it.
+   */
+  identifiers?: string[];
   requirement: string | null;
 }
 
@@ -160,6 +165,7 @@ export function parseInstallCompatibility(value: unknown): InstallCompatibility 
       source: item.source == null ? null : parseMod(item.source, `${path}.source`),
       related: item.related.map((mod, modIndex) => parseMod(mod, `${path}.related[${modIndex}]`)),
       participants: item.participants.map((mod, modIndex) => parseMod(mod, `${path}.participants[${modIndex}]`)),
+      identifiers: item.identifiers == null ? [] : requireStringArray(item.identifiers, `${path}.identifiers`),
       requirement: item.requirement == null ? null : requireString(item.requirement, `${path}.requirement`),
     };
   });

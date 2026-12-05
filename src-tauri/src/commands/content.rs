@@ -150,6 +150,10 @@ pub struct PreInstallFinding {
     /// Multi-participant findings (such as duplicate mod IDs) stay a group;
     /// they are never expanded into every possible pair.
     pub participants: Vec<PreInstallMod>,
+    /// Stable analyzer identifiers for this finding (for example the shared
+    /// internal mod ID). Used only to group repeated presentation entries; the
+    /// UI never shows these raw values.
+    pub identifiers: Vec<String>,
     pub requirement: Option<String>,
 }
 
@@ -810,6 +814,7 @@ fn build_pre_install_findings(
                 source,
                 related,
                 participants,
+                identifiers: finding.affected_mod_ids.clone(),
                 requirement,
             })
         })

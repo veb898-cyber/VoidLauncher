@@ -1,11 +1,16 @@
-import { AlertTriangle, CheckCircle2, HelpCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, HelpCircle } from 'lucide-react';
 import { useT } from '../../lib/i18n';
 import type {
   CandidateMetadataWarning,
   PreInstallFinding,
   PreInstallMod,
 } from '../../lib/installCompatibilityContract';
-import { groupPreInstallFindings, type PresentedCompatibilityFinding } from '../../lib/installCompatibilityPresentation';
+import {
+  groupModNames,
+  groupPreInstallFindings,
+  type PresentedCompatibilityFinding,
+  usefulUnknownFindings,
+} from '../../lib/installCompatibilityPresentation';
 import { getInstallReviewDecision } from '../../lib/installCompatibilityPolicy';
 import type { MessageKey } from '../../lib/i18n/en';
 
@@ -19,56 +24,291 @@ interface Props {
 
 type ReviewStatus = 'confirmed' | 'potential' | 'incomplete' | 'clear';
 
-function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>, withVersion = true): string {
+function uniqueMods(mods: readonly PreInstallMod[]): PreInstallMod[] {
+  const unique = new Map<string, PreInstallMod>();
+  for (const mod of mods) {
+    const key = JSON.stringify([mod.role, mod.name]);
+    const current = unique.get(key);
+    if (current) {
+      const versions = [...new Set([...current.versions, ...mod.versions])];
+      unique.set(key, { ...current, versions });
+    } else {
+      unique.set(key, { ...mod, versions: [...mod.versions] });
+    }
+  }
+  return [...unique.values()];
+}
+
+function modLabel(mod: PreInstallMod, t: ReturnType<typeof useT>): string {
   const name = mod.name.trim() || t('content.install_compat_unknown_mod');
-  const versions = withVersion ? [...new Set(mod.versions.filter(Boolean))] : [];
+  const versions = [...new Set(mod.versions.filter(Boolean))];
   const version = versions.length ? ` (${versions.join(', ')})` : '';
   const role = t(`content.install_compat_role_${mod.role}` as MessageKey);
   return `${name}${version} — ${role}`;
 }
 
-/**
- * Unknown findings all share one user-facing meaning: the launcher could not
- * obtain enough information. Technical causes stay out of the card, and every
- * candidate is listed once with its role instead of repeating the same
- * explanation per finding.
- */
-function uniqueUnknownCandidates(findings: readonly PresentedCompatibilityFinding[]): PreInstallMod[] {
-  const unique = new Map<string, PreInstallMod>();
-  const add = (mod: PreInstallMod) => {
-    if (mod.role === 'installed') return;
-    const name = mod.name.trim();
-    // Named candidates merge their versions; unnamed ones stay distinct by
-    // version so two unrelated unknown files do not collapse into one row.
-    const key = name
-      ? JSON.stringify([mod.role, name])
-      : JSON.stringify([mod.role, '', [...mod.versions].sort()]);
-    const existing = unique.get(key);
-    if (existing) {
-      for (const version of mod.versions) {
-        if (!existing.versions.includes(version)) existing.versions.push(version);
-      }
-    } else {
-      unique.set(key, { ...mod, versions: [...mod.versions] });
-    }
-  };
-  for (const finding of findings) {
-    if (finding.source) add(finding.source);
-    // An unverified incompatibility may attribute the installed counterpart as
-    // the source; its candidate side still belongs in the list.
-    for (const related of finding.related) add(related);
-  }
-  return [...unique.values()];
+function compactNames(names: readonly string[], limit = 3): string {
+  if (names.length <= limit) return names.join(' · ');
+  return `${names.slice(0, limit).join(' · ')} +${names.length - limit}`;
 }
 
-function UnknownCandidateList({ findings }: { findings: readonly PresentedCompatibilityFinding[] }) {
+function ParticipantList({ mods }: { mods: readonly PreInstallMod[] }) {
   const t = useT();
-  return <ul className="content-compatibility-review__unknown-candidates" role="list">
-    {uniqueUnknownCandidates(findings).map((mod) => <li key={JSON.stringify([mod.role, mod.name, [...mod.versions].sort()])}>
+  return <ul className="content-compatibility-review__participants" role="list">
+    {uniqueMods(mods).map((mod) => <li key={JSON.stringify([mod.role, mod.name, [...mod.versions].sort()])}>
       <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
-      <span className="content-compatibility-review__participant-label">{modLabel(mod, t, false)}</span>
+      <span className="content-compatibility-review__participant-label">{modLabel(mod, t)}</span>
     </li>)}
   </ul>;
+}
+
+function unknownReasonKey(reason: string): MessageKey {
+  if (reason.startsWith('dependency_')) return 'content.install_compat_unknown_reason_dependency';
+  if (reason === 'environment_version_unknown') return 'content.install_compat_unknown_reason_environment';
+  if (reason.startsWith('loader_')) return 'content.install_compat_unknown_reason_loader';
+  if (reason.startsWith('metadata_') || reason === 'mod_identity_unknown') {
+    return 'content.install_compat_unknown_reason_metadata';
+  }
+  if (reason.startsWith('incompatibility_') || reason === 'declared_incompatibility') {
+    return 'content.install_compat_unknown_reason_incompatibility';
+  }
+  return 'content.install_compat_unknown_reason_default';
+}
+
+function issueTitle(group: PresentedCompatibilityFinding, t: ReturnType<typeof useT>): string {
+  const target = group.related[0];
+  switch (group.kind) {
+    case 'duplicate':
+      return t('content.install_compat_title_duplicate');
+    case 'missingDependency':
+      return t('content.install_compat_title_missing_unknown');
+    case 'incompatibility':
+      if (target) {
+        return t(group.presentationStatus === 'potential'
+          ? 'content.install_compat_title_incompatibility_potential_target'
+          : 'content.install_compat_title_incompatibility_target', { target: target.name });
+      }
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_title_potential'
+        : 'content.install_compat_title_incompatibility');
+    case 'loader':
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_title_loader_potential'
+        : 'content.install_compat_title_loader');
+    case 'dependency':
+      if (group.presentationStatus === 'confirmed' && target?.role === 'installed') {
+        return t('content.install_compat_title_update', { name: target.name });
+      }
+      if (group.presentationStatus === 'potential' && target) {
+        return t('content.install_compat_title_dependency_potential_target', { target: target.name });
+      }
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_title_dependency_potential'
+        : 'content.install_compat_title_dependency');
+    default:
+      return t(`content.install_compat_kind_${group.kind}`);
+  }
+}
+
+function issueShort(group: PresentedCompatibilityFinding, t: ReturnType<typeof useT>): string | null {
+  const target = group.related[0];
+  const installed = target
+    ? target.versions.filter(Boolean).join(', ') || t('content.install_compat_unknown_version')
+    : t('content.install_compat_unknown_version');
+  const required = group.requirements[0] || t('content.install_compat_unknown_version');
+  switch (group.kind) {
+    case 'duplicate': {
+      const count = new Set(group.participants.map((mod) => mod.name.trim()).filter(Boolean)).size;
+      return t('content.install_compat_duplicate_short', { count: String(count) });
+    }
+    case 'missingDependency':
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_missing_dependency_potential_short'
+        : 'content.install_compat_missing_dependency_short', { source: group.source?.name ?? '' });
+    case 'incompatibility':
+      if (!group.source || !target) return null;
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_incompatibility_potential_short'
+        : 'content.install_compat_incompatibility_short', {
+        source: group.source.name,
+        target: target.name,
+      });
+    case 'loader':
+      return t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_loader_potential_short'
+        : 'content.install_compat_loader_short');
+    case 'dependency':
+      if (!group.source || !target) return null;
+      return group.presentationStatus === 'potential'
+        ? t('content.install_compat_dependency_potential_short', {
+          target: target.name,
+          installed,
+        })
+        : t(target.role === 'installed'
+          ? 'content.install_compat_dependency_short'
+          : 'content.install_compat_dependency_selected_short', {
+          target: target.name,
+          required,
+          installed,
+        });
+    default:
+      return null;
+  }
+}
+
+function IssueDetails({ group }: { group: PresentedCompatibilityFinding }) {
+  const t = useT();
+  const target = group.related[0];
+  const source = group.source;
+
+  if (group.kind === 'duplicate') {
+    return <ParticipantList mods={group.participants} />;
+  }
+
+  if (group.kind === 'missingDependency') {
+    return <>
+      <p>{t(group.presentationStatus === 'potential'
+        ? 'content.install_compat_missing_dependency_unknown_potential'
+        : 'content.install_compat_missing_dependency_unknown', {
+        source: source?.name ?? t('content.install_compat_unknown_mod'),
+      })}</p>
+      {source && <ParticipantList mods={[source]} />}
+    </>;
+  }
+
+  if (group.kind === 'dependency' && target) {
+    if (group.presentationStatus === 'potential') {
+      // Several installed mods may depend on the same target. Keep one compact
+      // row and list the affected sources here, once each.
+      const relations = new Map<string, { source: PreInstallMod; requirement: string | null }>();
+      for (const finding of group.findings) {
+        if (!finding.source) continue;
+        const key = JSON.stringify([finding.source.name, finding.source.role, finding.requirement ?? '']);
+        if (!relations.has(key)) {
+          relations.set(key, { source: finding.source, requirement: finding.requirement });
+        }
+      }
+      const rows = relations.size > 0
+        ? [...relations.values()]
+        : source ? [{ source, requirement: group.requirements[0] ?? null }] : [];
+      return <>
+        {rows.map(({ source: rowSource, requirement }) => <p key={JSON.stringify([rowSource.name, rowSource.role, requirement ?? ''])}>
+          {t(target.role === 'installed'
+            ? 'content.install_compat_dependency_potential_installed'
+            : 'content.install_compat_dependency_potential_selected', {
+            source: rowSource.name,
+            target: target.name,
+            required: requirement || t('content.install_compat_unknown_version'),
+            installed: target.versions.filter(Boolean).join(', ') || t('content.install_compat_unknown_version'),
+          })}
+        </p>)}
+        <ParticipantList mods={[...group.sources, target]} />
+      </>;
+    }
+    if (!source) return null;
+    return <>
+      <p>{t(target.role === 'installed'
+        ? 'content.install_compat_dependency_mismatch'
+        : 'content.install_compat_dependency_selected', {
+        source: source.name,
+        target: target.name,
+        required: group.requirements[0] || t('content.install_compat_unknown_version'),
+        installed: target.versions.filter(Boolean).join(', ') || t('content.install_compat_unknown_version'),
+      })}</p>
+      <p>{t(target.role === 'installed'
+        ? 'content.install_compat_action_update'
+        : 'content.install_compat_action_selected', { target: target.name, source: source.name })}</p>
+      <ParticipantList mods={[source, target]} />
+    </>;
+  }
+
+  if (group.kind === 'incompatibility' && source) {
+    const allRelatedCandidates = group.related.every((mod) => mod.role === 'candidate');
+    const allRelatedInstalled = group.related.every((mod) => mod.role === 'installed');
+    const message: MessageKey = group.presentationStatus === 'potential'
+      ? 'content.install_compat_incompatibility_potential'
+      : source.role === 'candidate' && allRelatedCandidates
+        ? 'content.install_compat_incompatibility_selected'
+        : source.role === 'candidate' && allRelatedInstalled
+          ? 'content.install_compat_incompatibility_installed'
+          : source.role === 'installed' && allRelatedCandidates
+            ? 'content.install_compat_incompatibility_installed_source'
+            : 'content.install_compat_incompatibility_mixed';
+    return <>
+      <p>{t(message, {
+        source: source.name,
+        target: group.related.map((mod) => mod.name).join(', '),
+      })}</p>
+      <ParticipantList mods={[source, ...group.related]} />
+    </>;
+  }
+
+  if (group.kind === 'loader' && source) {
+    return <>
+      <p>{t('content.install_compat_kind_loader')}</p>
+      <ParticipantList mods={[source, ...group.related]} />
+    </>;
+  }
+
+  return <>
+    <p>{t(`content.install_compat_kind_${group.kind}`)}</p>
+    {source && <ParticipantList mods={[source, ...group.related]} />}
+    {group.requirements.length > 0 && <p className="content-compatibility-review__related-mods">
+      {t('content.install_compat_requirement')} {group.requirements.join(', ')}
+    </p>}
+  </>;
+}
+
+function IssueGroup({ group }: { group: PresentedCompatibilityFinding }) {
+  const t = useT();
+  const names = groupModNames(group);
+  const short = issueShort(group, t);
+  return <details
+    className={`content-compatibility-review__issue content-compatibility-review__issue--${group.presentationStatus}`}
+    data-kind={group.kind}
+  >
+    <summary className="content-compatibility-review__issue-summary">
+      <span className="content-compatibility-review__issue-marker" aria-hidden="true" />
+      <span className="content-compatibility-review__issue-text">
+        <strong>{issueTitle(group, t)}</strong>
+        {names.length > 0 && <span className="content-compatibility-review__issue-mods">{compactNames(names)}</span>}
+        {short && <span className="content-compatibility-review__issue-short">{short}</span>}
+      </span>
+      <ChevronDown className="content-compatibility-review__issue-chevron" size={14} aria-hidden="true" />
+    </summary>
+    <div className="content-compatibility-review__issue-details">
+      <IssueDetails group={group} />
+    </div>
+  </details>;
+}
+
+function UnknownSummary({ groups }: { groups: PresentedCompatibilityFinding[] }) {
+  const t = useT();
+  const names = [...new Set(groups.flatMap((group) => {
+    const mods = [...group.sources, ...group.related];
+    return mods.map((mod) => mod.name.trim()).filter(Boolean);
+  }))];
+  const reasons = [...new Set(groups.map((group) => unknownReasonKey(group.reason)))];
+
+  return <details className="content-compatibility-review__unknown">
+    <summary className="content-compatibility-review__unknown-summary">
+      <HelpCircle size={14} aria-hidden="true" />
+      <span className="content-compatibility-review__unknown-title">
+        {t('content.install_compat_unknown_heading')}
+      </span>
+      {names.length > 0 && <span className="content-compatibility-review__unknown-mods">{compactNames(names)}</span>}
+      <ChevronDown className="content-compatibility-review__issue-chevron" size={14} aria-hidden="true" />
+    </summary>
+    <div className="content-compatibility-review__unknown-details">
+      <p>{t('content.install_compat_unknown_short_reason')}</p>
+      <ul className="content-compatibility-review__unknown-reasons" role="list">
+        {reasons.map((reason) => <li key={reason}>
+          <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
+          <span>{t(reason)}</span>
+        </li>)}
+      </ul>
+    </div>
+  </details>;
 }
 
 export function InstallCompatibilityResults({
@@ -89,24 +329,14 @@ export function InstallCompatibilityResults({
     : `content.install_compat_description_${status}`;
   const statusDescription = t(descriptionKey as MessageKey);
   const StatusIcon = status === 'confirmed' ? AlertTriangle : status === 'clear' ? CheckCircle2 : HelpCircle;
+
   const visibleFindings = groupPreInstallFindings(preInstallFindings);
-  // Every finding that can block the install must be visible without opening
-  // "More details"; secondary kinds only stay collapsed while harmless.
-  const primaryFindings = visibleFindings.filter((finding) =>
-    finding.kind === 'duplicate' || finding.kind === 'dependency' || finding.kind === 'missingDependency'
-      || finding.kind === 'incompatibility' || finding.presentationStatus !== 'potential'
-  );
-  const secondaryFindings = visibleFindings.filter((finding) => !primaryFindings.includes(finding));
-  const statusGroups: PreInstallFinding['status'][] = ['confirmed', 'potential', 'unknown'];
-  const primaryGroups = statusGroups.flatMap((findingStatus) => {
-    const matches = primaryFindings.filter((finding) => finding.presentationStatus === findingStatus);
-    return matches.length ? [{ status: findingStatus, findings: matches }] : [];
-  });
-  const groups = statusGroups.flatMap((findingStatus) => {
-    const matches = secondaryFindings.filter((finding) => finding.presentationStatus === findingStatus);
-    return matches.length ? [{ status: findingStatus, findings: matches }] : [];
-  });
-  const hasDetails = groups.length > 0 || candidateMetadataWarnings.length > 0;
+  const confirmedConflicts = visibleFindings.filter((finding) =>
+    finding.presentationStatus === 'confirmed' && finding.kind !== 'missingDependency');
+  const dependencyInfo = visibleFindings.filter((finding) =>
+    finding.presentationStatus === 'confirmed' && finding.kind === 'missingDependency');
+  const potentialProblems = visibleFindings.filter((finding) => finding.presentationStatus === 'potential');
+  const unknownProblems = usefulUnknownFindings(visibleFindings);
 
   return <section className="content-compatibility-review" data-status={status} aria-label={statusText}>
     <div className="content-compatibility-review__status" role="status">
@@ -117,124 +347,37 @@ export function InstallCompatibilityResults({
       </div>
     </div>
 
-    {primaryGroups.map((group) => {
-      // An unknown-only review already has the same wording in its status
-      // headline; a second group heading would repeat it. Mixed reviews keep
-      // the heading so the two groups stay visually separate.
-      const showGroupHeading = group.status !== 'unknown' || primaryGroups.length > 1;
-      return <section key={`primary-${group.status}`} className="content-compatibility-review__group content-compatibility-review__primary-group" aria-label={t(`content.install_compat_group_${group.status}`)}>
-      {showGroupHeading && <h4>{t(`content.install_compat_group_${group.status}`)}</h4>}
-      {group.status === 'unknown'
-        ? <UnknownCandidateList findings={group.findings} />
-        : <div className="content-compatibility-review__detail-list">
-        {group.findings.map((finding, index) => {
-          const source = finding.source;
-          const target = finding.related[0];
-          const allRelatedCandidates = finding.related.every((mod) => mod.role === 'candidate');
-          const allRelatedInstalled = finding.related.every((mod) => mod.role === 'installed');
-          const incompatibilityMessage = finding.status === 'potential'
-            ? 'content.install_compat_incompatibility_potential'
-            : source?.role === 'candidate' && allRelatedCandidates
-              ? 'content.install_compat_incompatibility_selected'
-              : source?.role === 'candidate' && allRelatedInstalled
-                ? 'content.install_compat_incompatibility_installed'
-                : source?.role === 'installed' && allRelatedCandidates
-                  ? 'content.install_compat_incompatibility_installed_source'
-                  : 'content.install_compat_incompatibility_mixed';
-          const heading = finding.kind === 'duplicate'
-            ? t('content.install_compat_title_duplicate')
-            : finding.kind === 'missingDependency'
-              ? t(finding.status === 'confirmed' ? 'content.install_compat_title_missing' : 'content.install_compat_title_potential')
-            : finding.kind === 'incompatibility'
-              ? t(finding.status === 'potential' ? 'content.install_compat_title_potential' : 'content.install_compat_title_incompatibility')
-            : finding.kind === 'dependency' && finding.status === 'confirmed' && target?.role === 'installed'
-                ? t('content.install_compat_title_update', { name: target.name })
-                : finding.kind === 'dependency'
-                  ? t(finding.status === 'potential' ? 'content.install_compat_title_potential' : 'content.install_compat_title_pair')
-                  : t(`content.install_compat_kind_${finding.kind}`);
-          return <article key={`${finding.kind}-${index}`} className="content-compatibility-review__finding">
-            <strong>{heading}</strong>
-            {finding.kind === 'duplicate'
-              ? <>
-                <p>{t('content.install_compat_duplicate_explanation')}</p>
-                <ul className="content-compatibility-review__participants" role="list">{finding.participants.map((mod) => <li key={`${mod.role}-${mod.name}-${mod.versions.join(',')}`}>
-                  <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
-                  <span className="content-compatibility-review__participant-label">{modLabel(mod, t)}</span>
-                </li>)}</ul>
-              </>
-            : finding.kind === 'dependency' && source && target && finding.status === 'confirmed'
-              ? <>
-                <p>{t(target.role === 'installed' ? 'content.install_compat_dependency_mismatch' : 'content.install_compat_dependency_selected', {
-                  source: source.name,
-                  target: target.name,
-                  required: finding.requirement || t('content.install_compat_unknown_version'),
-                  installed: target.versions.join(', ') || t('content.install_compat_unknown_version'),
-                })}</p>
-                <p>{t(target.role === 'installed' ? 'content.install_compat_action_update' : 'content.install_compat_action_selected', { target: target.name, source: source.name })}</p>
-              </>
-              : finding.kind === 'dependency' && source && target && finding.status === 'potential'
-                ? <p>{t(target.role === 'installed' ? 'content.install_compat_dependency_potential_installed' : 'content.install_compat_dependency_potential_selected', {
-                  source: source.name,
-                  target: target.name,
-                  required: finding.requirement || t('content.install_compat_unknown_version'),
-                  installed: target.versions.join(', ') || t('content.install_compat_unknown_version'),
-                })}</p>
-              : finding.kind === 'incompatibility' && source && target && finding.status !== 'unknown'
-                ? <p>{t(incompatibilityMessage, {
-                  source: source.name,
-                  target: finding.related.map((mod) => mod.name).join(', '),
-                })}</p>
-              : finding.kind === 'missingDependency' && source && finding.status === 'confirmed'
-                ? <p>{t('content.install_compat_missing_dependency', { source: source.name })}</p>
-              : finding.kind === 'missingDependency' && source && finding.status === 'potential'
-                ? <p>{t('content.install_compat_missing_dependency_potential', { source: source.name })}</p>
-                : <p>{t(finding.status === 'unknown' ? 'content.install_compat_unknown_message' : 'content.install_compat_potential_message', { name: source?.name ?? t('content.install_compat_unknown_mod') })}</p>}
-          </article>;
-        })}
-        </div>}
-    </section>;
-    })}
+    {confirmedConflicts.length > 0 && <section className="content-compatibility-review__group" aria-label={t('content.install_compat_group_confirmed')}>
+      <h4>{t('content.install_compat_group_confirmed')}</h4>
+      {confirmedConflicts.map((group) => <IssueGroup key={group.id} group={group} />)}
+    </section>}
 
-    {hasDetails && <details className="content-compatibility-review__details">
-      <summary>{t('content.install_compat_details')}</summary>
-      <div className="content-compatibility-review__detail-list">
-        {groups.map((group) => <section key={group.status} className="content-compatibility-review__group">
-          <h4>{t(`content.install_compat_group_${group.status}`)}</h4>
-          {group.status === 'unknown'
-            ? <UnknownCandidateList findings={group.findings} />
-            : group.findings.map((finding, index) => <article key={`${group.status}-${index}`} className="content-compatibility-review__finding">
-            {finding.kind === 'missingDependency' && finding.source
-              ? <p>{t('content.install_compat_missing_dependency', { source: finding.source.name })}</p>
-              : finding.kind === 'dependency' && finding.status !== 'unknown' && finding.source && finding.related.length === 1
-              ? <p>{t('content.install_compat_dependency_mismatch', {
-                source: finding.source.name,
-                target: finding.related[0].name,
-                required: finding.requirement || t('content.install_compat_unknown_version'),
-                installed: finding.related[0].versions.join(', ') || t('content.install_compat_unknown_version'),
-              })}</p>
-              : <>
-                <p>{t(`content.install_compat_kind_${finding.kind}`)}</p>
-                {finding.source && <p className="content-compatibility-review__related-mods">{modLabel(finding.source, t)}</p>}
-                {finding.related.length > 0 && <p className="content-compatibility-review__related-mods">{finding.related.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
-                {finding.participants.length > 1 && <p className="content-compatibility-review__related-mods">{finding.participants.map((mod) => modLabel(mod, t)).join(' · ')}</p>}
-                {finding.requirement && <p className="content-compatibility-review__related-mods">{t('content.install_compat_requirement')} {finding.requirement}</p>}
-              </>}
-          </article>)}
-        </section>)}
+    {dependencyInfo.length > 0 && <section className="content-compatibility-review__group" aria-label={t('content.install_compat_group_dependency_info')}>
+      <h4>{t('content.install_compat_group_dependency_info')}</h4>
+      {dependencyInfo.map((group) => <IssueGroup key={group.id} group={group} />)}
+    </section>}
 
-        {candidateMetadataWarnings.length > 0 && <section className="content-compatibility-review__group">
-          <h4>{t('content.install_compat_unverified_candidates')}</h4>
-          <ul className="content-compatibility-review__metadata-warnings" role="list">
-            {candidateMetadataWarnings.map((warning, index) => <li key={`${warning.candidateName}-${index}`}>
-              <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
-              <span className="content-compatibility-review__participant-label">
-                <strong>{warning.candidateName}{warning.candidateVersion ? ` (${warning.candidateVersion})` : ''}:</strong>{' '}
-                {t(`content.install_compat_metadata_${warning.issue}`)}
-              </span>
-            </li>)}
-          </ul>
-        </section>}
-      </div>
+    {potentialProblems.length > 0 && <section className="content-compatibility-review__group" aria-label={t('content.install_compat_group_potential')}>
+      <h4>{t('content.install_compat_group_potential')}</h4>
+      {potentialProblems.some((group) => group.kind === 'duplicate') && <p className="content-compatibility-review__section-note">
+        {t('content.install_compat_duplicate_explanation')}
+      </p>}
+      {potentialProblems.map((group) => <IssueGroup key={group.id} group={group} />)}
+    </section>}
+
+    {unknownProblems.length > 0 && <UnknownSummary groups={unknownProblems} />}
+
+    {candidateMetadataWarnings.length > 0 && <details className="content-compatibility-review__details">
+      <summary>{t('content.install_compat_unverified_candidates')} ({candidateMetadataWarnings.length})</summary>
+      <ul className="content-compatibility-review__metadata-warnings" role="list">
+        {candidateMetadataWarnings.map((warning, index) => <li key={`${warning.candidateName}-${index}`}>
+          <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
+          <span className="content-compatibility-review__participant-label">
+            <strong>{warning.candidateName}{warning.candidateVersion ? ` (${warning.candidateVersion})` : ''}:</strong>{' '}
+            {t(`content.install_compat_metadata_${warning.issue}`)}
+          </span>
+        </li>)}
+      </ul>
     </details>}
 
     {decision.requiresOverride && <div>

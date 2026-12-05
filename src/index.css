@@ -3261,6 +3261,119 @@ html:not([data-theme='lg']) .settings-page--active {
   font-size: var(--font-size-xs);
   font-weight: 600;
 }
+.content-compatibility-review__section-note {
+  margin: 0 0 4px;
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+}
+
+/* Compact issue rows: one summary line per real problem, details on demand. */
+.content-compatibility-review__issue {
+  border-top: 1px solid var(--surface-border);
+  padding: 1px 0;
+}
+.content-compatibility-review__issue:first-of-type { border-top: 0; }
+.content-compatibility-review__issue-summary,
+.content-compatibility-review__unknown-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 2px;
+  list-style: none;
+  cursor: pointer;
+}
+.content-compatibility-review__issue-summary::-webkit-details-marker,
+.content-compatibility-review__unknown-summary::-webkit-details-marker { display: none; }
+.content-compatibility-review__issue-marker {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.content-compatibility-review__issue--confirmed .content-compatibility-review__issue-marker {
+  background: var(--color-danger);
+}
+.content-compatibility-review__issue-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.content-compatibility-review__issue-text strong {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+.content-compatibility-review__issue-mods {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__issue-short {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__issue-chevron {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  margin-left: auto;
+  color: var(--text-tertiary);
+  transition: transform 160ms ease-out;
+}
+.content-compatibility-review__issue[open] > .content-compatibility-review__issue-summary .content-compatibility-review__issue-chevron,
+.content-compatibility-review__unknown[open] > .content-compatibility-review__unknown-summary .content-compatibility-review__issue-chevron {
+  transform: rotate(180deg);
+}
+.content-compatibility-review__issue-details {
+  padding: 0 2px 6px 12px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-compatibility-review__issue-details p { margin: 3px 0; }
+.content-compatibility-review__unknown {
+  margin-top: var(--space-sm);
+  border-top: 1px solid var(--surface-border);
+  padding-top: 2px;
+}
+.content-compatibility-review__unknown-summary {
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-compatibility-review__unknown-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.content-compatibility-review__unknown-mods {
+  min-width: 0;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__unknown-details {
+  padding: 0 2px 6px 20px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-compatibility-review__unknown-details p { margin: 3px 0; }
+.content-compatibility-review__unknown-reasons {
+  display: grid;
+  gap: 3px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.content-compatibility-review__unknown-reasons li {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .content-compatibility-review__finding {
   min-width: 0;
   font-size: var(--font-size-xs);

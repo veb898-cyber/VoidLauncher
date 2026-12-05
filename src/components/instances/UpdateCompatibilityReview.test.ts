@@ -101,6 +101,58 @@ describe('UpdateCompatibilityReview', () => {
     expect(html).toContain('(0.92.0)');
   });
 
+  it('groups repeated duplicate warnings inside the update review', () => {
+    const duplicate = (names: string[]) => ({
+      status: 'confirmed' as const,
+      kind: 'duplicate' as const,
+      reason: 'duplicate_mod_id',
+      source: null,
+      related: [],
+      participants: names.map((name, index) => ({
+        name,
+        role: index === 0 ? 'candidate' as const : 'installed' as const,
+        versions: ['1.0'],
+      })),
+      identifiers: ['shared_id'],
+      requirement: null,
+    });
+    const html = render({
+      compatibility: compatibility({
+        preInstallFindings: [
+          duplicate(['Sodium', 'Mod A', 'Mod B']),
+          duplicate(['Mod B', 'Sodium']),
+        ],
+      }),
+    });
+
+    expect(html.match(/Several mods use the same internal identifier/g)).toHaveLength(1);
+    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
+    expect(html).not.toContain('shared_id');
+    expect(html).toContain('data-status="potential"');
+  });
+
+  it('does not add a meaningless "could not verify" block for the updated mod alone', () => {
+    const html = render({
+      compatibility: compatibility({
+        preInstallComplete: false,
+        preInstallFindings: [{
+          status: 'unknown',
+          kind: 'metadata',
+          reason: 'metadata_incomplete',
+          source: { name: 'Sodium', role: 'candidate', versions: ['0.9.4'] },
+          related: [],
+          participants: [],
+          identifiers: [],
+          requirement: null,
+        }],
+      }),
+    });
+
+    expect(html).toContain('Could not fully check compatibility');
+    expect(html).not.toContain('content-compatibility-review__unknown');
+    expect(html).not.toContain('Could not verify compatibility with other mods');
+  });
+
   it('shows analysis progress and update progress separately', () => {
     const busy = render({ compatibility: null, busy: true });
     expect(busy).toContain('Checking the installed mods and the complete install plan');
