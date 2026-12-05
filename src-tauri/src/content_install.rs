@@ -141,7 +141,7 @@ pub(crate) fn resolve_modrinth(
     }
 
     let file = matches[0];
-    if !file.url.starts_with("https://") || !crate::is_allowed_download_host(&file.url) {
+    if !crate::is_allowed_download_host(&file.url) {
         return Err(content_error(
             "Modrinth returned a download URL outside the trusted HTTPS allowlist",
         ));

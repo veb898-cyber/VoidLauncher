@@ -9,6 +9,9 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:e2e:build": "npm run build && node e2e/build.mjs",
+    "test:e2e": "npm run test:e2e:build && node --test e2e/compatibility-review.test.mjs",
+    "test:e2e:only": "node --test e2e/compatibility-review.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -33,6 +36,7 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",
+    "fflate": "^0.8.3",
     "jsdom": "^29.1.1",
     "typescript": "~5.8.3",
     "vite": "^7.3.8",

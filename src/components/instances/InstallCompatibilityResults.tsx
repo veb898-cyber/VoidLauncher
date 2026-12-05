@@ -273,6 +273,7 @@ function IssueGroup({ group }: { group: PresentedCompatibilityFinding }) {
   return <details
     className={`content-compatibility-review__issue content-compatibility-review__issue--${group.presentationStatus}`}
     data-kind={group.kind}
+    data-testid="compat-issue"
   >
     <summary className="content-compatibility-review__issue-summary">
       <span className="content-compatibility-review__issue-marker" aria-hidden="true" />
@@ -347,8 +348,8 @@ function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[
     return `${name}${version} — ${roles}`;
   };
 
-  return <details className="content-compatibility-review__duplicates" data-kind="duplicate-aggregate">
-    <summary className="content-compatibility-review__issue-summary content-compatibility-review__duplicates-summary">
+  return <details className="content-compatibility-review__duplicates" data-kind="duplicate-aggregate" data-testid="duplicates">
+    <summary data-testid="duplicates-summary" className="content-compatibility-review__issue-summary content-compatibility-review__duplicates-summary">
       <span className="content-compatibility-review__issue-marker" aria-hidden="true" />
       <span className="content-compatibility-review__issue-text">
         <strong>{t('content.install_compat_duplicate_aggregate_title', { count: String(groups.length) })}</strong>
@@ -360,7 +361,7 @@ function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[
     </summary>
     <div className="content-compatibility-review__duplicates-details">
       <p>{t('content.install_compat_duplicate_aggregate_short')}</p>
-      <div className="content-compatibility-review__duplicates-mods">
+      <div className="content-compatibility-review__duplicates-mods" data-testid="duplicates-mods">
         <h5>{t('content.install_compat_duplicate_affected_mods', { count: String(mods.length) })}</h5>
         <ul className="content-compatibility-review__duplicates-mods-list" role="list">
           {mods.map((mod) => <li key={mod.name.toLocaleLowerCase() || modLabel(mod)}>
@@ -369,7 +370,7 @@ function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[
           </li>)}
         </ul>
       </div>
-      <details className="content-compatibility-review__duplicates-technical">
+      <details className="content-compatibility-review__duplicates-technical" data-testid="duplicates-technical">
         <summary>
           <span>{t('content.install_compat_duplicate_technical_details', { count: String(groups.length) })}</span>
           <ChevronDown className="content-compatibility-review__issue-chevron" size={13} aria-hidden="true" />
@@ -377,7 +378,7 @@ function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[
         <div className="content-compatibility-review__duplicates-groups">
           {groups.map((group, index) => {
             const count = new Set(group.participants.map((participant) => participant.name.trim()).filter(Boolean)).size;
-            return <section key={group.id} className="content-compatibility-review__duplicate-group">
+            return <section key={group.id} className="content-compatibility-review__duplicate-group" data-testid="duplicate-group">
               <h5>{t('content.install_compat_duplicate_group_title', {
                 index: String(index + 1),
                 count: String(count),
@@ -420,7 +421,7 @@ export function InstallCompatibilityResults({
   const otherPotentialProblems = potentialProblems.filter((finding) => finding.kind !== 'duplicate');
   const unknownProblems = usefulUnknownFindings(visibleFindings);
 
-  return <section className="content-compatibility-review" data-status={status} aria-label={statusText}>
+  return <section className="content-compatibility-review" data-status={status} data-testid="compatibility-review" aria-label={statusText}>
     <div className="content-compatibility-review__status" role="status">
       <StatusIcon className="content-compatibility-review__status-icon" size={17} aria-hidden="true" />
       <div>
@@ -462,7 +463,7 @@ export function InstallCompatibilityResults({
 
     {decision.requiresOverride && <div>
       <label className="content-compatibility-review__override">
-        <input type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
+        <input data-testid="compat-override" type="checkbox" checked={allowConfirmedConflicts} onChange={(event) => onAllowConfirmedConflictsChange(event.target.checked)} />
         <span>{t('content.install_compat_override')}</span>
       </label>
       <p className="content-compatibility-review__override-warning">{t('content.install_compat_override_warning')}</p>

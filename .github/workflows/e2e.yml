@@ -1,0 +1,87 @@
+name: Compatibility Review E2E
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'e2e/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'docs/compatibility-review-e2e.md'
+      - '.github/workflows/e2e.yml'
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Optional Node test-name pattern (for example "A:")
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compatibility-review:
+    name: Windows WebView2 E2E
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify WebView2 runtime
+        shell: pwsh
+        run: |
+          $root = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application'
+          if (-not (Test-Path $root)) {
+            throw "WebView2 runtime is not installed on this runner"
+          }
+          Get-ChildItem $root -Directory | Select-Object -First 3 Name
+
+      - name: Build E2E application
+        run: npm run test:e2e:build
+
+      - name: Run Compatibility Review E2E
+        shell: pwsh
+        env:
+          E2E_SCENARIO: ${{ inputs.scenario }}
+        run: |
+          $scenario = $env:E2E_SCENARIO
+          if ($scenario) {
+            node --test "--test-name-pattern=$scenario" e2e/compatibility-review.test.mjs
+          } else {
+            npm run test:e2e:only
+          }
+
+      - name: Upload E2E diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-review-e2e-artifacts
+          path: e2e-artifacts
+          if-no-files-found: ignore
+          retention-days: 14

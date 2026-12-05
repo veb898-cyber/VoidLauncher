@@ -34,7 +34,7 @@ export function UpdateCompatibilityReview({
   const t = useT();
   const single = updates.length === 1;
 
-  return <div className="content-update-review">
+  return <div className="content-update-review" data-testid="update-review">
     <div className="content-update-review__context">
       <div className="content-update-review__heading">
         {single
