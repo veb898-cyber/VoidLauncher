@@ -400,7 +400,7 @@ pub fn normalize_cf_dep_type(relation_type: u32) -> Option<&'static str> {
 }
 
 /// The downloadable file of a planned version — everything the frontend
-/// needs to call `cmd_download_to_folder`.
+/// needs to pass to `cmd_download_compatibility_batch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanFile {
     pub url: String,

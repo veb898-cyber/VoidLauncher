@@ -26,6 +26,22 @@ describe('translation interpolation', () => {  it('treats replacement-pattern ch
   });
 });
 
+describe('resource pack priority tooltips', () => {
+  it('describes the priority effect of both move buttons', () => {
+    setLanguage('ru');
+    expect(t('manager.move_up_priority')).toBe(
+      'Перемещает ресурспак выше в списке, повышая его приоритет',
+    );
+    expect(t('manager.move_down_priority')).toBe(
+      'Перемещает ресурспак ниже в списке, понижая его приоритет',
+    );
+
+    setLanguage('en');
+    expect(t('manager.move_up_priority')).toContain('raising its priority');
+    expect(t('manager.move_down_priority')).toContain('lowering its priority');
+  });
+});
+
 describe('formatPlayTime', () => {
   it('formats hours and minutes in English', () => {
     expect(formatPlayTime(3661)).toBe('1 hour 1 minute');

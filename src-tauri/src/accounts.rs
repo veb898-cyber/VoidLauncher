@@ -3,7 +3,14 @@ use serde::{Deserialize, Serialize};
 /// Service name used for every Windows Credential Manager entry.
 /// Credentials are stored in the OS vault (DPAPI-protected, tied to the
 /// current Windows user), never in files on disk.
+#[cfg(not(all(feature = "e2e", not(test))))]
 const CM_SERVICE: &str = "VoidLauncher";
+
+// E2E builds compile out the real vault calls. Keep the dependency referenced
+// so `cargo check --features e2e` does not report it as unused.
+#[cfg(all(feature = "e2e", not(test)))]
+#[allow(unused_imports)]
+use keyring::Error as _;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum AccountType {
@@ -161,28 +168,55 @@ struct OsCredentialStore;
 
 impl CredentialStore for OsCredentialStore {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        let entry =
-            keyring::Entry::new(CM_SERVICE, key).map_err(|e| format!("vault init failed: {e}"))?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("vault read failed: {e}")),
+        // E2E builds must never touch the real Windows Credential Manager.
+        // The account/vault protocol still runs unchanged over this no-op
+        // store, so account-list/loading code stays realistic.
+        #[cfg(all(feature = "e2e", not(test)))]
+        {
+            let _ = key;
+            Ok(None)
+        }
+        #[cfg(not(all(feature = "e2e", not(test))))]
+        {
+            let entry = keyring::Entry::new(CM_SERVICE, key)
+                .map_err(|e| format!("vault init failed: {e}"))?;
+            match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(format!("vault read failed: {e}")),
+            }
         }
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        keyring::Entry::new(CM_SERVICE, key)
-            .map_err(|e| format!("vault init failed: {e}"))?
-            .set_password(value)
-            .map_err(|e| format!("vault write failed: {e}"))
+        #[cfg(all(feature = "e2e", not(test)))]
+        {
+            let _ = (key, value);
+            Ok(())
+        }
+        #[cfg(not(all(feature = "e2e", not(test))))]
+        {
+            keyring::Entry::new(CM_SERVICE, key)
+                .map_err(|e| format!("vault init failed: {e}"))?
+                .set_password(value)
+                .map_err(|e| format!("vault write failed: {e}"))
+        }
     }
 
     fn delete(&self, key: &str) -> Result<(), String> {
-        let entry =
-            keyring::Entry::new(CM_SERVICE, key).map_err(|e| format!("vault init failed: {e}"))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(format!("vault delete failed: {e}")),
+        #[cfg(all(feature = "e2e", not(test)))]
+        {
+            let _ = key;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "e2e", not(test))))]
+        {
+            let entry = keyring::Entry::new(CM_SERVICE, key)
+                .map_err(|e| format!("vault init failed: {e}"))?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(format!("vault delete failed: {e}")),
+            }
         }
     }
 }

@@ -3173,6 +3173,7 @@ pub(crate) async fn import_mrpack(
     // Detect loader from dependencies
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name: instance_name.to_string(),
         mc_version,
         loader: ldr_type,
@@ -3794,6 +3795,7 @@ pub(crate) async fn import_curseforge_pack(
 
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name: instance_name.to_string(),
         mc_version: mc_version.clone(),
         loader: ldr_type,
@@ -4220,6 +4222,7 @@ fn import_atlauncher_pack(
 
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name: instance_name.to_string(),
         mc_version,
         loader,

@@ -6,7 +6,9 @@ use crate::config::AppConfig;
 use crate::events;
 use crate::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{AppHandle, Manager, Runtime, State, Webview};
+#[cfg(not(feature = "e2e"))]
+use tauri::Manager;
+use tauri::{AppHandle, Runtime, State, Webview};
 
 /// Metadata shape expected by the JS `Update` class from
 /// `@tauri-apps/plugin-updater`.
@@ -22,12 +24,24 @@ pub struct UpdaterCheckMetadata {
 
 /// Check for an update using exactly the requested connection policy.
 ///
+/// E2E builds must not depend on GitHub availability or open an update modal
+/// in the middle of a scenario.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn cmd_updater_check<R: Runtime>(
+    _webview: Webview<R>,
+    _mode: String,
+) -> Result<Option<UpdaterCheckMetadata>, String> {
+    Ok(None)
+}
+
 /// The plugin's JS API only exposes a proxy URL and cannot force a direct
 /// connection, so the renderer calls this command instead of the plugin's
 /// `check` for both attempts. It uses the plugin's public `UpdaterExt` API and
 /// returns the same metadata/resource the plugin's own command would; the
 /// returned `Update` still performs the plugin's normal signature and
 /// installer validation.
+#[cfg(not(feature = "e2e"))]
 #[tauri::command]
 pub async fn cmd_updater_check<R: Runtime>(
     webview: Webview<R>,
@@ -81,6 +95,7 @@ pub async fn cmd_updater_check<R: Runtime>(
 /// the webview command so the parent/child proxy rules can be unit-tested:
 /// a disabled master switch always means direct, and strict mode rejects any
 /// direct attempt even if the renderer asks for one.
+#[cfg(any(test, not(feature = "e2e")))]
 fn resolve_updater_mode(
     proxy_enabled: bool,
     proxy_only: bool,
@@ -750,6 +765,14 @@ pub async fn cmd_detect_system_ram() -> u64 {
 /// before the first render, and applies the answer only while no language
 /// preference is persisted yet — an explicit choice made later in Settings
 /// always wins, because that choice is what gets persisted.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn cmd_get_installer_language() -> Option<String> {
+    // E2E must not read the user's installer-language registry value.
+    None
+}
+
+#[cfg(not(feature = "e2e"))]
 #[tauri::command]
 pub fn cmd_get_installer_language() -> Option<String> {
     installer_language()
@@ -759,6 +782,7 @@ pub fn cmd_get_installer_language() -> Option<String> {
 /// exactly those two languages), `None` when the dialog was never shown
 /// (portable run, silent install without a stored value) or the stored value
 /// is not a language we ship.
+#[cfg(any(test, not(feature = "e2e")))]
 fn lang_id_to_ui_language(lang_id: u32) -> Option<String> {
     // The low ten bits are the primary language; the rest is the sublanguage
     // (en-US 1033 and en-GB 2057 share 0x09, ru-RU 1049 shares 0x19).
@@ -769,7 +793,7 @@ fn lang_id_to_ui_language(lang_id: u32) -> Option<String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "e2e")))]
 fn installer_language() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
@@ -781,7 +805,7 @@ fn installer_language() -> Option<String> {
     lang_id_to_ui_language(raw.trim().parse::<u32>().ok()?)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "e2e")))]
 fn installer_language() -> Option<String> {
     None
 }

@@ -12,6 +12,14 @@ import { addToast } from '../ui/Toast';
 import { logUiMessage } from '../../lib/uiLog';
 import { ContentBrowser, type ContentType } from './ContentBrowser';
 import { ModListExportDialog } from './ModListExportDialog';
+import { UpdateCompatibilityReview } from './UpdateCompatibilityReview';
+import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
+import {
+  buildUpdateReviewRequest,
+  canApplyReviewedUpdates,
+  updateReviewNotice,
+  updateSelectionSignature,
+} from '../../lib/updateCompatibility';
 import { useFocusStore } from '../../stores/focusStore';
 import { useEventStore } from '../../hooks/useGameEvents';
 import { isInstanceRunning } from '../../lib/runningGames';
@@ -27,14 +35,7 @@ import {
 } from '../../stores/updateCheckStore';
 import { RemoteIcon } from '../../lib/remoteImage';
 import type { CompatState } from '../../lib/contentProviders';
-import {
-  CompatibilityRequestTracker,
-  DeferredCompatibilityRefresh,
-  countCompatibilityFindings,
-  filterCompatibilityFindings,
-  type CompatibilityFilter,
-  type LocalCompatibilityReport,
-} from '../../lib/localCompatibility';
+import { DeferredContentRefresh } from '../../lib/deferredContentRefresh';
 import { moveActiveContent, resourcePacksOptionsOrder } from '../../lib/contentOrder';
 import {
   modLoadersLabel,
@@ -125,6 +126,21 @@ interface ContentItem {
 /** Match the backend's name ordering for disabled entries. */
 function compareContentNames(a: ContentItem, b: ContentItem): number {
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+interface UpdateReviewState {
+  updates: UpdateInfo[];
+  scope: 'single' | 'all';
+  signature: string;
+  compatibility: InstallCompatibility | null;
+  busy: boolean;
+  error: string | null;
+}
+
+let updateRequestSeq = 0;
+function nextUpdateRequestId(): string {
+  updateRequestSeq += 1;
+  return `upd-${Date.now().toString(36)}-${updateRequestSeq}`;
 }
 
 /**
@@ -422,14 +438,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   const [removing, setRemoving] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; filename: string } | null>(null);
   const [compatibility, setCompatibility] = useState<Record<string, CompatState>>({});
-  const [localCompatibility, setLocalCompatibility] = useState<LocalCompatibilityReport | null>(null);
-  const [localCompatibilityCheckedAt, setLocalCompatibilityCheckedAt] = useState<number | null>(null);
-  const [localCompatibilityError, setLocalCompatibilityError] = useState<string | null>(null);
-  const [localCompatibilityLoading, setLocalCompatibilityLoading] = useState(false);
-  const deferredCompatibilityRefresh = useRef(new DeferredCompatibilityRefresh());
-  const [localCompatibilityExpanded, setLocalCompatibilityExpanded] = useState(false);
-  const [localCompatibilityFilter, setLocalCompatibilityFilter] = useState<CompatibilityFilter>('all');
-  const localCompatibilityRequests = useRef(new CompatibilityRequestTracker());
+  const deferredContentRefresh = useRef(new DeferredContentRefresh());
   const updateCheckKey = `${instanceName}:${SUBFOLDER[contentType]}`;
   const updateCheck = useUpdateCheckStore((s) => s.checks[updateCheckKey]) ?? EMPTY_UPDATE_CHECK;
   const startUpdateCheck = useUpdateCheckStore((s) => s.start);
@@ -453,6 +462,10 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   const [confirmCloseUpdates, setConfirmCloseUpdates] = useState(false);
   const [stoppingUpdates, setStoppingUpdates] = useState(false);
   const abortUpdatesRef = useRef(false);
+  const [updateReview, setUpdateReview] = useState<UpdateReviewState | null>(null);
+  const [allowUpdateConflicts, setAllowUpdateConflicts] = useState(false);
+  const [applyingUpdates, setApplyingUpdates] = useState(false);
+  const updateReviewReqRef = useRef(0);
   // Heavy effects (file watcher, compatibility checks) are skipped while the window
   // is unfocused AND a game is running — this is the "frozen" state. State and UI
   // remain mounted; only the network/CPU work is suspended.
@@ -602,45 +615,8 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     });
   }, [instanceName, subfolder, contentType, cacheIcon]);
 
-  const invalidateLocalCompatibility = useCallback(() => {
-    localCompatibilityRequests.current.invalidate();
-    setLocalCompatibility(null);
-    setLocalCompatibilityCheckedAt(null);
-    setLocalCompatibilityError(null);
-    setLocalCompatibilityLoading(false);
-  }, []);
-
-  const refreshLocalCompatibility = useCallback(async () => {
-    if (contentType !== 'mod') return;
-    const gen = localCompatibilityRequests.current.begin();
-    if (gen === null) return;
-    setLocalCompatibility(null);
-    setLocalCompatibilityCheckedAt(null);
-    setLocalCompatibilityError(null);
-    setLocalCompatibilityLoading(true);
-    try {
-      const report = await invoke<LocalCompatibilityReport>(
-        'cmd_analyze_instance_mod_compatibility',
-        { instanceName },
-      );
-      if (!localCompatibilityRequests.current.isCurrent(gen)) return;
-      setLocalCompatibility(report);
-      setLocalCompatibilityCheckedAt(Date.now());
-    } catch (error) {
-      if (localCompatibilityRequests.current.isCurrent(gen)) setLocalCompatibilityError(String(error));
-    } finally {
-      const rerunRequested = localCompatibilityRequests.current.finish(gen);
-      if (localCompatibilityRequests.current.isCurrent(gen)) setLocalCompatibilityLoading(false);
-      if (rerunRequested) void refreshLocalCompatibility();
-    }
-  }, [contentType, instanceName]);
-
   const loadItems = useCallback(async () => {
-    deferredCompatibilityRefresh.current.clear();
-    if (contentType === 'mod') {
-      invalidateLocalCompatibility();
-      void refreshLocalCompatibility();
-    }
+    deferredContentRefresh.current.clear();
     const gen = ++loadGen.current;
     setLoading(true);
     setIconsResolving(true);
@@ -740,7 +716,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         setIconsResolving(false);
       }
     }
-  }, [instanceName, contentType, subfolder, fetchPackIcons, label, cacheIcon, invalidateLocalCompatibility, refreshLocalCompatibility]);
+  }, [instanceName, contentType, subfolder, fetchPackIcons, label, cacheIcon]);
 
   useEffect(() => {
     loadItems();
@@ -773,7 +749,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   useEffect(() => {
     const shouldSkip = !!(showBrowser || checkingUpdates || updates || contextMenu);
     skipReloadRef.current = shouldSkip;
-    if (deferredCompatibilityRefresh.current.consume(shouldSkip || isFrozen)) loadItems();
+    if (deferredContentRefresh.current.consume(shouldSkip || isFrozen)) loadItems();
   }, [showBrowser, checkingUpdates, updates, contextMenu, isFrozen, loadItems]);
 
   useEffect(() => {
@@ -800,7 +776,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
           // when focus returns. This avoids running fetches in the background.
           if (isFrozen) return;
           if (skipReloadRef.current) {
-            deferredCompatibilityRefresh.current.defer();
+            deferredContentRefresh.current.defer();
             return;
           }
           loadItems();
@@ -1238,7 +1214,170 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     updateFailureTimerRef.current = setTimeout(flushUpdateFailures, 900);
   };
 
-  const handleApplyUpdate = async (update: UpdateInfo, silent = false) => {
+  const isModUpdate = subfolder === 'mods';
+
+  // ---------------------------------------------------------------------
+  // Mod updates: analyze the new versions as replacements first, then publish
+  // the reviewed batch. Resource packs and shaders keep the legacy single-file
+  // path because the mod compatibility review does not apply to them.
+  // ---------------------------------------------------------------------
+
+  const closeUpdateReview = () => {
+    if (applyingUpdates) return;
+    updateReviewReqRef.current += 1;
+    setUpdateReview(null);
+    setAllowUpdateConflicts(false);
+  };
+
+  const currentReviewUpdates = (review: UpdateReviewState): UpdateInfo[] => {
+    if (review.scope === 'all') return updates ?? [];
+    const oldFilename = review.updates[0]?.oldFilename;
+    return (updates ?? []).filter((update) => update.oldFilename === oldFilename);
+  };
+
+  const openUpdateReview = async (reviewUpdates: UpdateInfo[], scope: 'single' | 'all') => {
+    if (reviewUpdates.length === 0 || applyingUpdates) return;
+    const selected = [...reviewUpdates];
+    const request = buildUpdateReviewRequest(selected);
+    const signature = request.signature;
+    const requestId = ++updateReviewReqRef.current;
+    setAllowUpdateConflicts(false);
+    setUpdateReview({ updates: selected, scope, signature, compatibility: null, busy: true, error: null });
+    try {
+      const payload = await invoke<unknown>('cmd_analyze_install_compatibility', {
+        instanceName,
+        candidates: request.candidates,
+        replacedFilenames: request.replacedFilenames,
+      });
+      const validation = validateInstallCompatibility(payload);
+      if (!validation.ok) throw new Error(validation.error);
+      if (requestId !== updateReviewReqRef.current) return;
+      setUpdateReview((current) => current && current.signature === signature
+        ? { ...current, compatibility: validation.value, busy: false }
+        : current);
+    } catch (error: any) {
+      if (requestId !== updateReviewReqRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      setUpdateReview((current) => current && current.signature === signature
+        ? { ...current, busy: false, error: message }
+        : current);
+    }
+  };
+
+  const applyReviewedUpdates = async () => {
+    const review = updateReview;
+    if (!review || applyingUpdates) return;
+    const compatibility = review.compatibility;
+    if (!compatibility) return;
+    if (!canApplyReviewedUpdates({
+      reviewedSignature: review.signature,
+      currentUpdates: currentReviewUpdates(review),
+      findings: compatibility.preInstallFindings,
+      busy: review.busy,
+      hasSnapshot: Boolean(compatibility.snapshotFingerprint),
+      allowConfirmed: allowUpdateConflicts,
+    })) return;
+
+    const attempted = review.updates;
+    setApplyingUpdates(true);
+    setUpdateProgress({ current: 0, total: attempted.length });
+    const items = attempted.map((update) => ({
+      downloadUrl: update.downloadUrl,
+      fileName: update.filename,
+      subfolder,
+      projectId: update.projectId,
+      projectName: update.name || null,
+      versionId: update.versionId,
+      versionNumber: update.newVersion,
+      provider: update.provider,
+      oldFilename: update.oldFilename,
+      expectedSha1: update.expectedSha1 || '',
+      fileId: update.fileId ?? null,
+      requestId: nextUpdateRequestId(),
+    }));
+    const successes: string[] = [];
+    const errors: { name: string; error: string }[] = [];
+    let snapshotChanged = false;
+    try {
+      const results = await invoke<Array<{
+        success: boolean;
+        fileName: string | null;
+        error: string | null;
+        snapshotChanged: boolean;
+      }>>('cmd_download_compatibility_batch', {
+        instanceName,
+        expectedModSnapshot: compatibility.snapshotFingerprint,
+        items,
+      });
+      for (const [index, result] of results.entries()) {
+        const update = attempted[index];
+        if (!update) break;
+        if (result.success) {
+          successes.push(update.name);
+          removeUpdate(updateCheckKey, update.oldFilename);
+        } else {
+          errors.push({ name: update.name, error: result.error ?? t('manager.update_error_unknown') });
+        }
+        if (result.snapshotChanged) {
+          snapshotChanged = true;
+          break;
+        }
+      }
+      // The backend stops before an item whose snapshot is stale; the rest of
+      // the batch was never attempted.
+      if (results.length < attempted.length && !snapshotChanged) snapshotChanged = true;
+    } catch (error: any) {
+      const message = error?.toString?.() ?? String(error);
+      if (message.toLowerCase().includes('changed after compatibility review')) {
+        snapshotChanged = true;
+      } else {
+        errors.push(...attempted.map((update) => ({ name: update.name, error: message })));
+      }
+    } finally {
+      setApplyingUpdates(false);
+      setUpdateProgress(null);
+      setUpdateReview(null);
+      setAllowUpdateConflicts(false);
+    }
+
+    loadItems();
+
+    if (snapshotChanged) {
+      const notice = updateReviewNotice('snapshotChanged');
+      addToast(t(notice.messageKey, {
+        success: successes.length.toString(),
+      }), notice.severity);
+      return;
+    }
+    if (errors.length === 0) {
+      if (review.scope === 'all') {
+        addToast(t('manager.updated_all_success', { count: successes.length.toString() }), 'success');
+        dismissUpdateCheck(updateCheckKey);
+      } else {
+        const done = attempted[0];
+        if (done) logUiMessage(t('manager.updated_toast', { name: done.name, version: done.newVersion }), 'info', 'ui');
+        if ((updates?.length ?? 0) <= attempted.length) dismissUpdateCheck(updateCheckKey);
+      }
+      return;
+    }
+    for (const err of errors) {
+      logUiMessage(t('manager.update_error', { name: err.name, error: err.error }), 'error', 'ui');
+    }
+    if (review.scope === 'all') {
+      addToast(errors.length === attempted.length
+        ? t('manager.updated_all_failed')
+        : t('manager.updated_all_partial', { success: successes.length.toString(), failed: errors.length.toString() }), 'error');
+      dismissUpdateCheck(updateCheckKey);
+    } else if (errors[0]) {
+      reportUpdateFailure(errors[0].name, errors[0].error);
+    }
+  };
+
+  // ---------------------------------------------------------------------
+  // Legacy single-file updates (resource packs / shaders).
+  // ---------------------------------------------------------------------
+
+  const applyLegacyUpdate = async (update: UpdateInfo, silent = false) => {
     setDownloadingMods((prev) => new Set(prev).add(update.filename));
     try {
       await invoke('cmd_download_to_folder', {
@@ -1267,7 +1406,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     return { name: update.name, success: true };
   };
 
-  const handleApplyAllUpdates = async () => {
+  const applyLegacyAllUpdates = async () => {
     if (!updates) return;
     abortUpdatesRef.current = false;
     setStoppingUpdates(false);
@@ -1321,7 +1460,56 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     }
   };
 
-  const updatesBusy = updateProgress !== null || downloadingMods.size > 0;
+  const handleApplyUpdate = (update: UpdateInfo) => {
+    if (isModUpdate) {
+      void openUpdateReview([update], 'single');
+      return;
+    }
+    void applyLegacyUpdate(update);
+  };
+
+  const handleApplyAllUpdates = () => {
+    if (!updates) return;
+    if (isModUpdate) {
+      void openUpdateReview([...updates], 'all');
+      return;
+    }
+    void applyLegacyAllUpdates();
+  };
+
+  const updatesBusy = updateProgress !== null || downloadingMods.size > 0 || applyingUpdates;
+
+  // A changed update list (another check, a removed row) invalidates a review
+  // that was produced for the previous versions.
+  useEffect(() => {
+    if (!updateReview || applyingUpdates) return;
+    if (updateSelectionSignature(currentReviewUpdates(updateReview)) !== updateReview.signature) {
+      updateReviewReqRef.current += 1;
+      setUpdateReview(null);
+      setAllowUpdateConflicts(false);
+      const notice = updateReviewNotice('staleReview');
+      addToast(t(notice.messageKey), notice.severity);
+    }
+  }, [updates, updateReview, applyingUpdates]);
+
+  // Per-item progress for the reviewed batch: the backend announces each item
+  // right before its transaction starts.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) => listen<{ requestId: string }>('content_install_batch_item_started', () => {
+        setUpdateProgress((prev) => prev && prev.current < prev.total
+          ? { ...prev, current: prev.current + 1 }
+          : prev);
+      }))
+      .then((fn) => { if (disposed) fn(); else unlisten = fn; })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // The operation may finish while the confirmation is open. Do not leave a
   // stale "close and interrupt?" dialog over an already completed update.
@@ -1330,6 +1518,11 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   }, [updatesBusy]);
 
   const requestCloseUpdates = () => {
+    if (applyingUpdates) return;
+    if (updateReview) {
+      closeUpdateReview();
+      return;
+    }
     if (stoppingUpdates) return;
     if (updatesBusy) {
       setConfirmCloseUpdates(true);
@@ -1347,6 +1540,17 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     setStoppingUpdates(true);
     setConfirmCloseUpdates(false);
   };
+
+  const updateReviewCanApply = updateReview
+    ? canApplyReviewedUpdates({
+      reviewedSignature: updateReview.signature,
+      currentUpdates: currentReviewUpdates(updateReview),
+      findings: updateReview.compatibility?.preInstallFindings ?? null,
+      busy: updateReview.busy || updateReview.compatibility === null,
+      hasSnapshot: Boolean(updateReview.compatibility?.snapshotFingerprint),
+      allowConfirmed: allowUpdateConflicts,
+    })
+    : false;
 
   const filtered = useMemo(() => {
     const query = search.toLowerCase();
@@ -1384,16 +1588,13 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     subfolder === 'resourcepacks' && selectedItems.length === 1 && selectedItems[0].enabled
       ? activeResourcePacks.findIndex((it) => it.filename === selectedItems[0].filename)
       : -1;
+  const resourcePackMoveUpDisabled = reordering || selectedResourcePackPos <= 0;
+  const resourcePackMoveDownDisabled =
+    reordering || selectedResourcePackPos < 0 || selectedResourcePackPos >= activeResourcePacks.length - 1;
   const compatTarget = useMemo(
     () => [mcVersion ? `MC ${mcVersion}` : '', loader && loader !== 'Vanilla' ? loader : ''].filter(Boolean).join(' / '),
     [mcVersion, loader]
   );
-  const localFindingCounts = useMemo(
-    () => countCompatibilityFindings(localCompatibility?.findings ?? []),
-    [localCompatibility],
-  );
-  const visibleLocalFindings = filterCompatibilityFindings(localCompatibility?.findings ?? [], localCompatibilityFilter);
-  const localModNames = useMemo(() => new Map(items.filter((item) => item.mod_id).map((item) => [item.mod_id!, item.name])), [items]);
 
   if (showBrowser) {
     // Normalize: lowercase + underscore→dash so fabric mod ids (e.g. "My_Cool_Mod")
@@ -1455,84 +1656,6 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
             {label} <span style={{ fontWeight: 400, color: 'var(--text-tertiary)', fontSize: 'var(--font-size-sm)' }}>{t('packs.installed_count', { n: items.length.toString() })}</span>
           </h2>
         </div>
-
-        {contentType === 'mod' && (
-          <section aria-label={t('compatibility.local_title')} style={{ borderBottom: '1px solid var(--surface-border)', padding: 'var(--space-sm) var(--space-2xl)', flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', minHeight: 32 }}>
-              <button type="button" onClick={() => setLocalCompatibilityExpanded((value) => !value)} aria-expanded={localCompatibilityExpanded}
-                style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', flex: 1, padding: 0, border: 0, background: 'transparent', color: 'var(--text-primary)', textAlign: 'left', cursor: 'pointer' }}>
-                <ChevronDown size={14} style={{ transform: localCompatibilityExpanded ? 'rotate(0deg)' : 'rotate(-90deg)', transition: 'transform 180ms ease-out', flexShrink: 0 }} />
-                <strong style={{ fontSize: 'var(--font-size-sm)' }}>{t('compatibility.local_title')}</strong>
-                {localCompatibilityLoading ? (
-                  <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)' }}>{t('compatibility.checking')}</span>
-                ) : localCompatibilityError ? (
-                  <span style={{ color: 'var(--color-danger)', fontSize: 'var(--font-size-xs)' }}>{t('compatibility.failed')}</span>
-                ) : localCompatibility ? (
-                  <span style={{ color: localCompatibility.complete ? 'var(--color-success)' : 'var(--warning)', fontSize: 'var(--font-size-xs)' }}>
-                    {localCompatibility.complete ? t('compatibility.complete') : t('compatibility.incomplete')}
-                  </span>
-                ) : null}
-                {localCompatibility && <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)', fontVariantNumeric: 'tabular-nums' }}>{t('compatibility.summary_counts', { total: localFindingCounts.total, confirmed: localFindingCounts.confirmed, potential: localFindingCounts.potential, unknown: localFindingCounts.unknown })}</span>}
-              </button>
-              {localCompatibilityCheckedAt !== null && !localCompatibilityLoading && (
-                <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)', whiteSpace: 'nowrap' }}>
-                  {t('compatibility.checked_at', { time: new Date(localCompatibilityCheckedAt).toLocaleTimeString() })}
-                </span>
-              )}
-              <Button size="sm" variant="ghost" onClick={refreshLocalCompatibility} disabled={localCompatibilityLoading} aria-label={t('compatibility.refresh')} title={t('compatibility.refresh')}>
-                <RefreshIcon spinning={localCompatibilityLoading} minimumMs={BUILDS_REFRESH_MIN_SPIN_MS} />
-                {t('compatibility.refresh')}
-              </Button>
-            </div>
-            {localCompatibilityExpanded && (
-              <div style={{ padding: 'var(--space-sm) 0 2px var(--space-lg)' }}>
-                {localCompatibilityError && (
-                  <div role="alert" style={{ color: 'var(--color-danger)', fontSize: 'var(--font-size-xs)', marginBottom: 'var(--space-sm)' }}>
-                    {t('compatibility.error_detail', { error: localCompatibilityError })}
-                  </div>
-                )}
-                {localCompatibility && (
-                  <>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', flexWrap: 'wrap', marginBottom: 'var(--space-sm)' }}>
-                      <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)' }}>{t('compatibility.files_analyzed', { n: localCompatibility.filesAnalyzed })}</span>
-                      {(['all', 'confirmed', 'potential', 'unknown'] as const).map((filter) => (
-                        <button key={filter} type="button" onClick={() => setLocalCompatibilityFilter(filter)} aria-pressed={localCompatibilityFilter === filter}
-                          style={{ border: '1px solid var(--surface-border)', borderRadius: 'var(--radius-sm)', padding: '2px 7px', background: localCompatibilityFilter === filter ? 'var(--primary-dim)' : 'transparent', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 'var(--font-size-xs)' }}>
-                          {t(`compatibility.filter_${filter}` as Parameters<typeof t>[0])} ({filter === 'all' ? localFindingCounts.total : localFindingCounts[filter]})
-                        </button>
-                      ))}
-                    </div>
-                    {visibleLocalFindings.length === 0 ? (
-                      <div style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)' }}>
-                        {localCompatibility.findings.length === 0 && localCompatibility.complete
-                          ? t('compatibility.no_findings')
-                          : t('compatibility.no_filter_findings')}
-                      </div>
-                    ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-xs)', maxHeight: 280, overflowY: 'auto' }}>
-                        {visibleLocalFindings.map((finding, index) => (
-                          <details key={`${finding.code}:${finding.affectedFiles.join('|')}:${index}`} style={{ border: '1px solid var(--surface-border)', borderRadius: 'var(--radius-sm)', padding: 'var(--space-xs) var(--space-sm)' }}>
-                            <summary style={{ cursor: 'pointer', color: finding.status === 'confirmed' ? 'var(--color-danger)' : finding.status === 'potential' ? 'var(--warning)' : 'var(--text-secondary)', fontSize: 'var(--font-size-xs)' }}>
-                              <strong>{t(`compatibility.status_${finding.status}` as Parameters<typeof t>[0])}</strong> · {finding.explanation}
-                            </summary>
-                            <div style={{ padding: 'var(--space-sm) 0 0 var(--space-md)', display: 'grid', gap: 4, color: 'var(--text-secondary)', fontSize: 'var(--font-size-xs)', lineHeight: 1.45 }}>
-                              <div><strong>{t('compatibility.mods_label')}</strong> {finding.affectedModIds.length ? finding.affectedModIds.map((id) => `${localModNames.get(id) ?? id} (${id})`).join(', ') : t('compatibility.unknown_mod')}</div>
-                              {finding.dependency && <div><strong>{t('compatibility.requirement_label')}</strong> {finding.dependency.modId}: {finding.dependency.requirement || finding.dependency.alternatives.join(' OR ') || t('compatibility.any_version')}</div>}
-                              {finding.dependency?.providers.map((provider) => <div key={`${provider.filename}:${provider.version}`}><strong>{t('compatibility.provider_version')}</strong> {provider.filename} — {provider.version || t('manager.version_unknown')}</div>)}
-                              <div><strong>{t('compatibility.source_label')}</strong> {finding.source}</div>
-                              <div><strong>{t('compatibility.files_label')}</strong> {finding.affectedFiles.length ? finding.affectedFiles.join(', ') : t('compatibility.none')}</div>
-                              <div><strong>{t('compatibility.basis_label')}</strong> {finding.basis}</div>
-                            </div>
-                          </details>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-          </section>
-        )}
 
         {/* Table header — column labels have no meaning for the card list */}
         {!cardsView && (
@@ -1656,7 +1779,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
           </Button>
         )}
         <div style={{ height: 1, background: 'var(--surface-border)', margin: '4px 0' }} />
-        <Button size="sm" variant="ghost" onClick={handleCheckUpdates} disabled={checkingUpdates} style={{ width: '100%', whiteSpace: 'normal' }}>
+        <Button data-testid="content-check-updates" size="sm" variant="ghost" onClick={handleCheckUpdates} disabled={checkingUpdates} style={{ width: '100%', whiteSpace: 'normal' }}>
           <RefreshIcon spinning={checkingUpdates} minimumMs={BUILDS_REFRESH_MIN_SPIN_MS} style={{ flexShrink: 0 }} />
           {t('common.check_updates')}
         </Button>
@@ -1673,26 +1796,56 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
           <>
             <div style={{ height: 1, background: 'var(--surface-border)', margin: '4px 0' }} />
             <div style={{ display: 'flex', gap: 4 }}>
-              <Button
-                size="sm"
-                variant="ghost"
-                style={{ flex: 1, minWidth: 0, whiteSpace: 'normal' }}
-                disabled={reordering || selectedResourcePackPos <= 0}
-                onClick={() => moveResourcePack(selectedItems[0], 'up')}
-                title={t('manager.move_up')}
-              >
-                <ChevronUp size={14} style={{ flexShrink: 0 }} /> {t('manager.move_up')}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                style={{ flex: 1, minWidth: 0, whiteSpace: 'normal' }}
-                disabled={reordering || selectedResourcePackPos >= activeResourcePacks.length - 1}
-                onClick={() => moveResourcePack(selectedItems[0], 'down')}
-                title={t('manager.move_down')}
-              >
-                <ChevronDown size={14} style={{ flexShrink: 0 }} /> {t('manager.move_down')}
-              </Button>
+              <Tooltip content={t('manager.move_up_priority')}>
+                <span
+                  style={{
+                    display: 'flex',
+                    flex: 1,
+                    minWidth: 0,
+                    cursor: resourcePackMoveUpDisabled ? 'not-allowed' : undefined,
+                  }}
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      whiteSpace: 'normal',
+                      pointerEvents: resourcePackMoveUpDisabled ? 'none' : undefined,
+                    }}
+                    disabled={resourcePackMoveUpDisabled}
+                    onClick={() => moveResourcePack(selectedItems[0], 'up')}
+                  >
+                    <ChevronUp size={14} style={{ flexShrink: 0 }} /> {t('manager.move_up')}
+                  </Button>
+                </span>
+              </Tooltip>
+              <Tooltip content={t('manager.move_down_priority')}>
+                <span
+                  style={{
+                    display: 'flex',
+                    flex: 1,
+                    minWidth: 0,
+                    cursor: resourcePackMoveDownDisabled ? 'not-allowed' : undefined,
+                  }}
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      whiteSpace: 'normal',
+                      pointerEvents: resourcePackMoveDownDisabled ? 'none' : undefined,
+                    }}
+                    disabled={resourcePackMoveDownDisabled}
+                    onClick={() => moveResourcePack(selectedItems[0], 'down')}
+                  >
+                    <ChevronDown size={14} style={{ flexShrink: 0 }} /> {t('manager.move_down')}
+                  </Button>
+                </span>
+              </Tooltip>
             </div>
           </>
         )}
@@ -1790,18 +1943,49 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         />
       )}
 
+      {/* Mod update review: the shared pre-install compatibility card with the
+          update context on top. The reviewed batch is published only through
+          the transactional compatibility batch command. */}
+      <Modal
+        open={!!updateReview}
+        onClose={closeUpdateReview}
+        title={t('manager.update_review_title')}
+        maxWidth={640}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)' }}>
+            <Button data-testid="update-review-cancel" variant="ghost" onClick={closeUpdateReview} disabled={applyingUpdates}>{t('common.cancel')}</Button>
+            <Button data-testid="update-review-apply" onClick={() => { void applyReviewedUpdates(); }} disabled={!updateReviewCanApply || applyingUpdates}>
+              {applyingUpdates ? '...' : updateReview?.scope === 'all'
+                ? t('manager.update_review_confirm_many')
+                : t('manager.update_review_confirm')}
+            </Button>
+          </div>
+        }
+      >
+        {updateReview && <UpdateCompatibilityReview
+          updates={updateReview.updates}
+          compatibility={updateReview.compatibility}
+          busy={updateReview.busy}
+          error={updateReview.error}
+          applying={applyingUpdates}
+          progress={updateProgress}
+          allowConfirmedConflicts={allowUpdateConflicts}
+          onAllowConfirmedConflictsChange={setAllowUpdateConflicts}
+        />}
+      </Modal>
+
       {/* Update Dialog — shared modal (lg: scrim + glass sheet). Closing by
           overlay/Escape behaves like the old header ✕; the footer cancel
           stays disabled while the batch is running. */}
       <Modal
-        open={!!updates}
+        open={!!updates && !updateReview}
         onClose={requestCloseUpdates}
         title={updates ? t('manager.updates_title', { count: updates.length.toString() }) : ''}
         maxWidth={600}
         footer={
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)' }}>
             <Button variant="ghost" onClick={requestCloseUpdates} disabled={stoppingUpdates}>{t('common.cancel')}</Button>
-            <Button onClick={handleApplyAllUpdates} disabled={!!updateProgress}>
+            <Button data-testid="updates-apply-all" onClick={handleApplyAllUpdates} disabled={!!updateProgress}>
               {updateProgress ? '...' : t('manager.update_all', { count: (updates?.length ?? 0).toString() })}
             </Button>
           </div>
@@ -1809,7 +1993,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
       >
         <div style={{ overflowY: 'auto', marginBottom: 'var(--space-md)' }}>
           {(updates ?? []).map((u, i) => (
-            <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary)', marginBottom: 4 }}>
+            <div key={i} data-testid={`update-row-${u.oldFilename}`} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary)', marginBottom: 4 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 500, fontSize: 'var(--font-size-sm)' }}>{u.name}</div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', fontSize: 'var(--font-size-xs)', color: 'var(--text-tertiary)', marginTop: 2 }}>
@@ -1818,7 +2002,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
                   <span style={{ color: 'var(--success)', fontWeight: 500 }}>{u.newVersion}</span>
                 </div>
               </div>
-              <Button size="sm" onClick={() => handleApplyUpdate(u)} disabled={downloadingMods.has(u.filename)} style={{ flexShrink: 0 }}>
+              <Button data-testid={`update-apply-${u.oldFilename}`} size="sm" onClick={() => handleApplyUpdate(u)} disabled={downloadingMods.has(u.filename)} style={{ flexShrink: 0 }}>
                 {downloadingMods.has(u.filename) ? '...' : t('common.update')}
               </Button>
             </div>
