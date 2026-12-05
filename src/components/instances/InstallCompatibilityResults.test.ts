@@ -49,14 +49,14 @@ function duplicate(
 }
 
 function affectedModsBlock(html: string): string {
-  const start = html.indexOf('<div class="content-compatibility-review__duplicates-mods">');
+  const start = html.indexOf('data-testid="duplicates-mods"');
   if (start === -1) return '';
-  const end = html.indexOf('<details class="content-compatibility-review__duplicates-technical"', start);
+  const end = html.indexOf('data-testid="duplicates-technical"', start);
   return html.slice(start, end === -1 ? undefined : end);
 }
 
 function technicalDetailsBlock(html: string): string {
-  const start = html.indexOf('<details class="content-compatibility-review__duplicates-technical"');
+  const start = html.indexOf('data-testid="duplicates-technical"');
   if (start === -1) return '';
   const end = html.indexOf('</details>', start);
   return html.slice(start, end === -1 ? undefined : end + '</details>'.length);

@@ -1776,7 +1776,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
           </Button>
         )}
         <div style={{ height: 1, background: 'var(--surface-border)', margin: '4px 0' }} />
-        <Button size="sm" variant="ghost" onClick={handleCheckUpdates} disabled={checkingUpdates} style={{ width: '100%', whiteSpace: 'normal' }}>
+        <Button data-testid="content-check-updates" size="sm" variant="ghost" onClick={handleCheckUpdates} disabled={checkingUpdates} style={{ width: '100%', whiteSpace: 'normal' }}>
           <RefreshIcon spinning={checkingUpdates} minimumMs={BUILDS_REFRESH_MIN_SPIN_MS} style={{ flexShrink: 0 }} />
           {t('common.check_updates')}
         </Button>
@@ -1920,8 +1920,8 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         maxWidth={640}
         footer={
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)' }}>
-            <Button variant="ghost" onClick={closeUpdateReview} disabled={applyingUpdates}>{t('common.cancel')}</Button>
-            <Button onClick={() => { void applyReviewedUpdates(); }} disabled={!updateReviewCanApply || applyingUpdates}>
+            <Button data-testid="update-review-cancel" variant="ghost" onClick={closeUpdateReview} disabled={applyingUpdates}>{t('common.cancel')}</Button>
+            <Button data-testid="update-review-apply" onClick={() => { void applyReviewedUpdates(); }} disabled={!updateReviewCanApply || applyingUpdates}>
               {applyingUpdates ? '...' : updateReview?.scope === 'all'
                 ? t('manager.update_review_confirm_many')
                 : t('manager.update_review_confirm')}
@@ -1952,7 +1952,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         footer={
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)' }}>
             <Button variant="ghost" onClick={requestCloseUpdates} disabled={stoppingUpdates}>{t('common.cancel')}</Button>
-            <Button onClick={handleApplyAllUpdates} disabled={!!updateProgress}>
+            <Button data-testid="updates-apply-all" onClick={handleApplyAllUpdates} disabled={!!updateProgress}>
               {updateProgress ? '...' : t('manager.update_all', { count: (updates?.length ?? 0).toString() })}
             </Button>
           </div>
@@ -1960,7 +1960,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
       >
         <div style={{ overflowY: 'auto', marginBottom: 'var(--space-md)' }}>
           {(updates ?? []).map((u, i) => (
-            <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary)', marginBottom: 4 }}>
+            <div key={i} data-testid={`update-row-${u.oldFilename}`} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', padding: '8px 12px', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary)', marginBottom: 4 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 500, fontSize: 'var(--font-size-sm)' }}>{u.name}</div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)', fontSize: 'var(--font-size-xs)', color: 'var(--text-tertiary)', marginTop: 2 }}>
@@ -1969,7 +1969,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
                   <span style={{ color: 'var(--success)', fontWeight: 500 }}>{u.newVersion}</span>
                 </div>
               </div>
-              <Button size="sm" onClick={() => handleApplyUpdate(u)} disabled={downloadingMods.has(u.filename)} style={{ flexShrink: 0 }}>
+              <Button data-testid={`update-apply-${u.oldFilename}`} size="sm" onClick={() => handleApplyUpdate(u)} disabled={downloadingMods.has(u.filename)} style={{ flexShrink: 0 }}>
                 {downloadingMods.has(u.filename) ? '...' : t('common.update')}
               </Button>
             </div>
