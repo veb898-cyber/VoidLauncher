@@ -95,9 +95,14 @@ pub(crate) fn is_allowed_download_host(raw: &str) -> bool {
     // builds still use the strict HTTPS allowlist. Parsing (not string
     // prefix matching) keeps userinfo URLs such as
     // `http://127.0.0.1:1@evil.example/` from passing this branch.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e"))]
     if let Ok(url) = reqwest::Url::parse(raw) {
-        if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+        if url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
             return true;
         }
     }
@@ -106,39 +111,53 @@ pub(crate) fn is_allowed_download_host(raw: &str) -> bool {
 
 // ==================== App Builder ====================
 
+/// The launcher's writable data root. E2E builds can point it at an isolated
+/// temporary directory; production builds always use the user's app-data folder.
+fn app_data_dir() -> std::path::PathBuf {
+    #[cfg(feature = "e2e")]
+    if let Some(dir) = std::env::var_os("VOIDLAUNCHER_E2E_DATA_DIR") {
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("VoidLauncher")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The launcher owns one shared data directory. Acquire the process-wide
     // slot before the logger or config touches anything: a second process must
     // not race repairs, downloads or instance edits. The guard lives until
     // this function returns (i.e. for the whole Tauri event loop).
-    let _single_instance =
-        match single_instance::acquire_with_handoff(single_instance::APP_MUTEX_NAME) {
-            Ok(guard) => guard,
-            Err(single_instance::AcquireError::AlreadyRunning) => {
-                single_instance::show_already_running();
-                return;
-            }
-            Err(error) => {
-                single_instance::show_startup_error(&error.to_string());
-                return;
-            }
-        };
+    #[cfg(feature = "e2e")]
+    let mutex_name = std::env::var("VOIDLAUNCHER_E2E_MUTEX")
+        .unwrap_or_else(|_| single_instance::APP_MUTEX_NAME.to_string());
+    #[cfg(not(feature = "e2e"))]
+    let mutex_name = single_instance::APP_MUTEX_NAME.to_string();
+    let _single_instance = match single_instance::acquire_with_handoff(&mutex_name) {
+        Ok(guard) => guard,
+        Err(single_instance::AcquireError::AlreadyRunning) => {
+            single_instance::show_already_running();
+            return;
+        }
+        Err(error) => {
+            single_instance::show_startup_error(&error.to_string());
+            return;
+        }
+    };
 
     // Panic hook: write to a known file so we can debug crashes
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let msg = format!("{}", info);
         let _ = std::fs::write(std::env::temp_dir().join("voidlauncher_panic.txt"), &msg);
-        if let Some(d) = dirs::data_dir() {
-            let _ = std::fs::write(d.join("VoidLauncher").join("panic.log"), &msg);
-        }
+        let _ = std::fs::write(app_data_dir().join("panic.log"), &msg);
         orig_hook(info);
     }));
 
-    let data_dir = dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("VoidLauncher");
+    let data_dir = app_data_dir();
 
     // File logger MUST be initialized first, before any other code path
     // that might emit a tracing event or call eprintln! (e.g. AppConfig::load
@@ -146,6 +165,10 @@ pub fn run() {
     logger::init(&data_dir);
 
     let config = AppConfig::load(&data_dir);
+    // E2E runs never read or write the user's OS credential vault.
+    #[cfg(feature = "e2e")]
+    let mut auth_state = auth::AuthState::default();
+    #[cfg(not(feature = "e2e"))]
     let mut auth_state = auth::load_auth_state(&config.auth_file()).unwrap_or_default();
 
     // One-time cleanup of the retired persistent icon cache. It grew to

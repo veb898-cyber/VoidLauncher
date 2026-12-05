@@ -15,6 +15,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 # `cargo build --release` WITHOUT this feature produces an exe that loads
 # http://localhost:1420 (the tauri devUrl) and shows a connection error.
 custom-protocol = ["tauri/custom-protocol"]
+# Test-only build used by the checked-in WebView2 E2E suite. It allows an
+# isolated data directory, a unique single-instance mutex and a loopback fixture
+# origin; production builds never enable it.
+e2e = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

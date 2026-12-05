@@ -169,6 +169,26 @@ pub fn is_host_allowed(host: &str) -> bool {
     })
 }
 
+/// Test-only loopback origin for controlled E2E/provider fixtures. A parsed
+/// check (rather than a string prefix) rejects userinfo URLs such as
+/// `http://127.0.0.1:1@evil.example/`. Production builds always use the strict
+/// HTTPS allowlist.
+#[cfg(any(test, feature = "e2e"))]
+fn allow_loopback_origin(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim()).is_ok_and(|url| {
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+#[cfg(not(any(test, feature = "e2e")))]
+fn allow_loopback_origin(_raw: &str) -> bool {
+    false
+}
+
 /// Validate the parts shared by every downloader URL. The host allowlist is
 /// deliberately left to the caller: the global downloader uses the launcher
 /// allowlist, while pinned module clients use their own host set.
@@ -1261,12 +1281,12 @@ fn prepare_partial_download(path: &Path, identity: &str) -> u64 {
 /// retry-exhaustion test does not spend half a minute sleeping; production
 /// keeps the historical exponential delay.
 fn retry_backoff(attempt: u32) -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e"))]
     {
         let _ = attempt;
         Duration::from_millis(1)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "e2e")))]
     {
         Duration::from_secs(2u64.pow(attempt))
     }
@@ -1427,8 +1447,8 @@ async fn download_to_part_observed_with_hash(
     } else {
         raw.to_string()
     };
-    let url = if cfg!(test) && raw.starts_with("http://127.0.0.1:") {
-        // Test-only: a controlled loopback HTTP origin for fault injection.
+    let url = if allow_loopback_origin(raw) {
+        // Test-only: a controlled loopback HTTP origin for E2E/fault injection.
         // Release builds always validate against the HTTPS allowlist below.
         raw.to_string()
     } else {
@@ -3075,6 +3095,17 @@ pub(crate) mod tests {
                 "URL must be rejected before any request: {url:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_loopback_origin_requires_a_bare_loopback_host() {
+        assert!(allow_loopback_origin("http://127.0.0.1:8080/files/a.jar"));
+        assert!(!allow_loopback_origin("http://127.0.0.1/files/a.jar"));
+        assert!(!allow_loopback_origin("https://127.0.0.1:8080/files/a.jar"));
+        assert!(!allow_loopback_origin(
+            "http://127.0.0.1:8080@evil.example/files/a.jar"
+        ));
+        assert!(!allow_loopback_origin("http://localhost:8080/files/a.jar"));
     }
 
     #[test]

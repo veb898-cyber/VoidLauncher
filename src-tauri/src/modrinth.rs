@@ -2,6 +2,22 @@ use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 const BASE_URL: &str = "https://api.modrinth.com/v2";
+
+/// Test builds may point all provider calls at the loopback fixture server.
+fn base_url() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        #[cfg(feature = "e2e")]
+        if let Ok(base) = std::env::var("VOIDLAUNCHER_E2E_MODRINTH_API") {
+            let base = base.trim().trim_end_matches('/');
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+        BASE_URL.to_string()
+    })
+    .as_str()
+}
 const USER_AGENT: &str = concat!(
     "VoidLauncher/",
     env!("CARGO_PKG_VERSION"),
@@ -166,7 +182,7 @@ pub async fn search_mods(
     let index_str = index.unwrap_or("relevance");
     let url = format!(
         "{}/search?query={}&facets={}&index={}&limit={}&offset={}",
-        BASE_URL,
+        base_url(),
         urlencoding::encode(query),
         urlencoding::encode(&facets_str),
         index_str,
@@ -179,7 +195,7 @@ pub async fn search_mods(
 
 pub async fn get_project(id: &str) -> Result<ModrinthProject> {
     validate_id(id, "project id")?;
-    let url = format!("{}/project/{}", BASE_URL, id);
+    let url = format!("{}/project/{}", base_url(), id);
     api_get(&url).await
 }
 
@@ -192,7 +208,7 @@ pub async fn get_projects_by_ids(ids: &[String]) -> Result<Vec<ModrinthProject>>
     let json = serde_json::to_string(ids).map_err(|e| {
         crate::error::LauncherError::Download(format!("Failed to encode project ids: {}", e))
     })?;
-    let url = format!("{}/projects?ids={}", BASE_URL, urlencoding::encode(&json));
+    let url = format!("{}/projects?ids={}", base_url(), urlencoding::encode(&json));
     api_get(&url).await
 }
 
@@ -222,26 +238,31 @@ pub async fn get_versions(
         format!("?{}", params.join("&"))
     };
 
-    let url = format!("{}/project/{}/version{}", BASE_URL, project_id, query);
+    let url = format!("{}/project/{}/version{}", base_url(), project_id, query);
     api_get(&url).await
 }
 
 pub async fn get_version_by_id(version_id: &str) -> Result<ModrinthVersionResponse> {
     validate_id(version_id, "version id")?;
-    let url = format!("{}/version/{}", BASE_URL, version_id);
+    let url = format!("{}/version/{}", base_url(), version_id);
     api_get(&url).await
 }
 
 /// Look up a version by file hash using Modrinth's /version_file/{hash} endpoint.
 pub async fn get_version_by_hash(hash: &str, algorithm: &str) -> Result<ModrinthVersionResponse> {
-    let url = format!("{}/version_file/{}?algorithm={}", BASE_URL, hash, algorithm);
+    let url = format!(
+        "{}/version_file/{}?algorithm={}",
+        base_url(),
+        hash,
+        algorithm
+    );
     api_get(&url).await
 }
 
 /// Get all versions for a Modrinth project.
 pub async fn get_project_versions(project_id: &str) -> Result<Vec<ModrinthVersionResponse>> {
     validate_id(project_id, "project id")?;
-    let url = format!("{}/project/{}/version", BASE_URL, project_id);
+    let url = format!("{}/project/{}/version", base_url(), project_id);
     api_get(&url).await
 }
 
@@ -272,7 +293,7 @@ pub async fn check_version_updates(
     };
     let response = crate::download::send_with_fallback(
         client
-            .post(format!("{}/version_files/update", BASE_URL))
+            .post(format!("{}/version_files/update", base_url()))
             .header("User-Agent", USER_AGENT)
             .json(&body),
     )
@@ -323,7 +344,7 @@ pub async fn popular_mods(
     let index_str = index.unwrap_or("downloads");
     let url = format!(
         "{}/search?query=&facets={}&index={}&limit={}&offset={}",
-        BASE_URL,
+        base_url(),
         urlencoding::encode(&facets_str),
         index_str,
         limit,
