@@ -908,6 +908,8 @@ export const ru: Record<string, string> = {
   'manager.reorder_error':             'Не удалось изменить порядок: {error}',
   'manager.move_up':                   'Выше',
   'manager.move_down':                 'Ниже',
+  'manager.move_up_priority':          'Перемещает ресурспак выше в списке, повышая его приоритет',
+  'manager.move_down_priority':        'Перемещает ресурспак ниже в списке, понижая его приоритет',
   'manager.remove_error':              'Не удалось удалить {name}: {error}',
   'manager.remove_confirm_title':      'Удалить содержимое?',
   'manager.remove_confirm_desc':       'Удалить файлы без возможности восстановления: {count}? Их можно снова скачать из каталога.',
