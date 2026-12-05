@@ -2695,6 +2695,21 @@ fn append_path_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+mod legacy_install_guard_tests {
+    use super::reject_legacy_mod_install;
+
+    #[test]
+    fn mods_cannot_use_the_legacy_single_file_install() {
+        for name in ["mods", "Mods", "/mods/", "\\MODS\\"] {
+            assert!(reject_legacy_mod_install(name).is_err(), "{name:?}");
+        }
+        for name in ["resourcepacks", "shaderpacks", "config"] {
+            assert!(reject_legacy_mod_install(name).is_ok(), "{name:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod staged_install_cleanup_tests {
     use super::{append_path_suffix, StagedInstallFile};
 
@@ -2837,6 +2852,19 @@ pub async fn cmd_download_compatibility_batch(
     Ok(results)
 }
 
+/// The compatibility-reviewed batch is the only way to publish a mod file.
+/// This legacy single-file command stays available for resource packs and
+/// shader packs, but it must never become a shortcut around the review.
+fn reject_legacy_mod_install(subfolder: &str) -> Result<(), String> {
+    let safe = subfolder.trim_matches(|c| c == '/' || c == '\\');
+    if safe.eq_ignore_ascii_case("mods") {
+        return Err(
+            "Mod installs and updates must go through the compatibility review".to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_download_to_folder(
@@ -2857,6 +2885,7 @@ pub async fn cmd_download_to_folder(
     expected_mod_snapshot: Option<String>,
 ) -> Result<String, String> {
     validate_instance_name(&instance_name)?;
+    reject_legacy_mod_install(&subfolder)?;
     let _guard =
         crate::commands::instances::InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
     download_to_folder_inner(

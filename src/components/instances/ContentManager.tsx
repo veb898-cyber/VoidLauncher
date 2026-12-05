@@ -12,6 +12,14 @@ import { addToast } from '../ui/Toast';
 import { logUiMessage } from '../../lib/uiLog';
 import { ContentBrowser, type ContentType } from './ContentBrowser';
 import { ModListExportDialog } from './ModListExportDialog';
+import { UpdateCompatibilityReview } from './UpdateCompatibilityReview';
+import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
+import {
+  buildUpdateReviewRequest,
+  canApplyReviewedUpdates,
+  updateReviewNotice,
+  updateSelectionSignature,
+} from '../../lib/updateCompatibility';
 import { useFocusStore } from '../../stores/focusStore';
 import { useEventStore } from '../../hooks/useGameEvents';
 import { isInstanceRunning } from '../../lib/runningGames';
@@ -118,6 +126,21 @@ interface ContentItem {
 /** Match the backend's name ordering for disabled entries. */
 function compareContentNames(a: ContentItem, b: ContentItem): number {
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+interface UpdateReviewState {
+  updates: UpdateInfo[];
+  scope: 'single' | 'all';
+  signature: string;
+  compatibility: InstallCompatibility | null;
+  busy: boolean;
+  error: string | null;
+}
+
+let updateRequestSeq = 0;
+function nextUpdateRequestId(): string {
+  updateRequestSeq += 1;
+  return `upd-${Date.now().toString(36)}-${updateRequestSeq}`;
 }
 
 /**
@@ -439,6 +462,10 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   const [confirmCloseUpdates, setConfirmCloseUpdates] = useState(false);
   const [stoppingUpdates, setStoppingUpdates] = useState(false);
   const abortUpdatesRef = useRef(false);
+  const [updateReview, setUpdateReview] = useState<UpdateReviewState | null>(null);
+  const [allowUpdateConflicts, setAllowUpdateConflicts] = useState(false);
+  const [applyingUpdates, setApplyingUpdates] = useState(false);
+  const updateReviewReqRef = useRef(0);
   // Heavy effects (file watcher, compatibility checks) are skipped while the window
   // is unfocused AND a game is running — this is the "frozen" state. State and UI
   // remain mounted; only the network/CPU work is suspended.
@@ -1187,7 +1214,170 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     updateFailureTimerRef.current = setTimeout(flushUpdateFailures, 900);
   };
 
-  const handleApplyUpdate = async (update: UpdateInfo, silent = false) => {
+  const isModUpdate = subfolder === 'mods';
+
+  // ---------------------------------------------------------------------
+  // Mod updates: analyze the new versions as replacements first, then publish
+  // the reviewed batch. Resource packs and shaders keep the legacy single-file
+  // path because the mod compatibility review does not apply to them.
+  // ---------------------------------------------------------------------
+
+  const closeUpdateReview = () => {
+    if (applyingUpdates) return;
+    updateReviewReqRef.current += 1;
+    setUpdateReview(null);
+    setAllowUpdateConflicts(false);
+  };
+
+  const currentReviewUpdates = (review: UpdateReviewState): UpdateInfo[] => {
+    if (review.scope === 'all') return updates ?? [];
+    const oldFilename = review.updates[0]?.oldFilename;
+    return (updates ?? []).filter((update) => update.oldFilename === oldFilename);
+  };
+
+  const openUpdateReview = async (reviewUpdates: UpdateInfo[], scope: 'single' | 'all') => {
+    if (reviewUpdates.length === 0 || applyingUpdates) return;
+    const selected = [...reviewUpdates];
+    const request = buildUpdateReviewRequest(selected);
+    const signature = request.signature;
+    const requestId = ++updateReviewReqRef.current;
+    setAllowUpdateConflicts(false);
+    setUpdateReview({ updates: selected, scope, signature, compatibility: null, busy: true, error: null });
+    try {
+      const payload = await invoke<unknown>('cmd_analyze_install_compatibility', {
+        instanceName,
+        candidates: request.candidates,
+        replacedFilenames: request.replacedFilenames,
+      });
+      const validation = validateInstallCompatibility(payload);
+      if (!validation.ok) throw new Error(validation.error);
+      if (requestId !== updateReviewReqRef.current) return;
+      setUpdateReview((current) => current && current.signature === signature
+        ? { ...current, compatibility: validation.value, busy: false }
+        : current);
+    } catch (error: any) {
+      if (requestId !== updateReviewReqRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      setUpdateReview((current) => current && current.signature === signature
+        ? { ...current, busy: false, error: message }
+        : current);
+    }
+  };
+
+  const applyReviewedUpdates = async () => {
+    const review = updateReview;
+    if (!review || applyingUpdates) return;
+    const compatibility = review.compatibility;
+    if (!compatibility) return;
+    if (!canApplyReviewedUpdates({
+      reviewedSignature: review.signature,
+      currentUpdates: currentReviewUpdates(review),
+      findings: compatibility.preInstallFindings,
+      busy: review.busy,
+      hasSnapshot: Boolean(compatibility.snapshotFingerprint),
+      allowConfirmed: allowUpdateConflicts,
+    })) return;
+
+    const attempted = review.updates;
+    setApplyingUpdates(true);
+    setUpdateProgress({ current: 0, total: attempted.length });
+    const items = attempted.map((update) => ({
+      downloadUrl: update.downloadUrl,
+      fileName: update.filename,
+      subfolder,
+      projectId: update.projectId,
+      projectName: update.name || null,
+      versionId: update.versionId,
+      versionNumber: update.newVersion,
+      provider: update.provider,
+      oldFilename: update.oldFilename,
+      expectedSha1: update.expectedSha1 || '',
+      fileId: update.fileId ?? null,
+      requestId: nextUpdateRequestId(),
+    }));
+    const successes: string[] = [];
+    const errors: { name: string; error: string }[] = [];
+    let snapshotChanged = false;
+    try {
+      const results = await invoke<Array<{
+        success: boolean;
+        fileName: string | null;
+        error: string | null;
+        snapshotChanged: boolean;
+      }>>('cmd_download_compatibility_batch', {
+        instanceName,
+        expectedModSnapshot: compatibility.snapshotFingerprint,
+        items,
+      });
+      for (const [index, result] of results.entries()) {
+        const update = attempted[index];
+        if (!update) break;
+        if (result.success) {
+          successes.push(update.name);
+          removeUpdate(updateCheckKey, update.oldFilename);
+        } else {
+          errors.push({ name: update.name, error: result.error ?? t('manager.update_error_unknown') });
+        }
+        if (result.snapshotChanged) {
+          snapshotChanged = true;
+          break;
+        }
+      }
+      // The backend stops before an item whose snapshot is stale; the rest of
+      // the batch was never attempted.
+      if (results.length < attempted.length && !snapshotChanged) snapshotChanged = true;
+    } catch (error: any) {
+      const message = error?.toString?.() ?? String(error);
+      if (message.toLowerCase().includes('changed after compatibility review')) {
+        snapshotChanged = true;
+      } else {
+        errors.push(...attempted.map((update) => ({ name: update.name, error: message })));
+      }
+    } finally {
+      setApplyingUpdates(false);
+      setUpdateProgress(null);
+      setUpdateReview(null);
+      setAllowUpdateConflicts(false);
+    }
+
+    loadItems();
+
+    if (snapshotChanged) {
+      const notice = updateReviewNotice('snapshotChanged');
+      addToast(t(notice.messageKey, {
+        success: successes.length.toString(),
+      }), notice.severity);
+      return;
+    }
+    if (errors.length === 0) {
+      if (review.scope === 'all') {
+        addToast(t('manager.updated_all_success', { count: successes.length.toString() }), 'success');
+        dismissUpdateCheck(updateCheckKey);
+      } else {
+        const done = attempted[0];
+        if (done) logUiMessage(t('manager.updated_toast', { name: done.name, version: done.newVersion }), 'info', 'ui');
+        if ((updates?.length ?? 0) <= attempted.length) dismissUpdateCheck(updateCheckKey);
+      }
+      return;
+    }
+    for (const err of errors) {
+      logUiMessage(t('manager.update_error', { name: err.name, error: err.error }), 'error', 'ui');
+    }
+    if (review.scope === 'all') {
+      addToast(errors.length === attempted.length
+        ? t('manager.updated_all_failed')
+        : t('manager.updated_all_partial', { success: successes.length.toString(), failed: errors.length.toString() }), 'error');
+      dismissUpdateCheck(updateCheckKey);
+    } else if (errors[0]) {
+      reportUpdateFailure(errors[0].name, errors[0].error);
+    }
+  };
+
+  // ---------------------------------------------------------------------
+  // Legacy single-file updates (resource packs / shaders).
+  // ---------------------------------------------------------------------
+
+  const applyLegacyUpdate = async (update: UpdateInfo, silent = false) => {
     setDownloadingMods((prev) => new Set(prev).add(update.filename));
     try {
       await invoke('cmd_download_to_folder', {
@@ -1216,7 +1406,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     return { name: update.name, success: true };
   };
 
-  const handleApplyAllUpdates = async () => {
+  const applyLegacyAllUpdates = async () => {
     if (!updates) return;
     abortUpdatesRef.current = false;
     setStoppingUpdates(false);
@@ -1270,7 +1460,56 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     }
   };
 
-  const updatesBusy = updateProgress !== null || downloadingMods.size > 0;
+  const handleApplyUpdate = (update: UpdateInfo) => {
+    if (isModUpdate) {
+      void openUpdateReview([update], 'single');
+      return;
+    }
+    void applyLegacyUpdate(update);
+  };
+
+  const handleApplyAllUpdates = () => {
+    if (!updates) return;
+    if (isModUpdate) {
+      void openUpdateReview([...updates], 'all');
+      return;
+    }
+    void applyLegacyAllUpdates();
+  };
+
+  const updatesBusy = updateProgress !== null || downloadingMods.size > 0 || applyingUpdates;
+
+  // A changed update list (another check, a removed row) invalidates a review
+  // that was produced for the previous versions.
+  useEffect(() => {
+    if (!updateReview || applyingUpdates) return;
+    if (updateSelectionSignature(currentReviewUpdates(updateReview)) !== updateReview.signature) {
+      updateReviewReqRef.current += 1;
+      setUpdateReview(null);
+      setAllowUpdateConflicts(false);
+      const notice = updateReviewNotice('staleReview');
+      addToast(t(notice.messageKey), notice.severity);
+    }
+  }, [updates, updateReview, applyingUpdates]);
+
+  // Per-item progress for the reviewed batch: the backend announces each item
+  // right before its transaction starts.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) => listen<{ requestId: string }>('content_install_batch_item_started', () => {
+        setUpdateProgress((prev) => prev && prev.current < prev.total
+          ? { ...prev, current: prev.current + 1 }
+          : prev);
+      }))
+      .then((fn) => { if (disposed) fn(); else unlisten = fn; })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // The operation may finish while the confirmation is open. Do not leave a
   // stale "close and interrupt?" dialog over an already completed update.
@@ -1279,6 +1518,11 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   }, [updatesBusy]);
 
   const requestCloseUpdates = () => {
+    if (applyingUpdates) return;
+    if (updateReview) {
+      closeUpdateReview();
+      return;
+    }
     if (stoppingUpdates) return;
     if (updatesBusy) {
       setConfirmCloseUpdates(true);
@@ -1296,6 +1540,17 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     setStoppingUpdates(true);
     setConfirmCloseUpdates(false);
   };
+
+  const updateReviewCanApply = updateReview
+    ? canApplyReviewedUpdates({
+      reviewedSignature: updateReview.signature,
+      currentUpdates: currentReviewUpdates(updateReview),
+      findings: updateReview.compatibility?.preInstallFindings ?? null,
+      busy: updateReview.busy || updateReview.compatibility === null,
+      hasSnapshot: Boolean(updateReview.compatibility?.snapshotFingerprint),
+      allowConfirmed: allowUpdateConflicts,
+    })
+    : false;
 
   const filtered = useMemo(() => {
     const query = search.toLowerCase();
@@ -1655,11 +1910,42 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         />
       )}
 
+      {/* Mod update review: the shared pre-install compatibility card with the
+          update context on top. The reviewed batch is published only through
+          the transactional compatibility batch command. */}
+      <Modal
+        open={!!updateReview}
+        onClose={closeUpdateReview}
+        title={t('manager.update_review_title')}
+        maxWidth={640}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)' }}>
+            <Button variant="ghost" onClick={closeUpdateReview} disabled={applyingUpdates}>{t('common.cancel')}</Button>
+            <Button onClick={() => { void applyReviewedUpdates(); }} disabled={!updateReviewCanApply || applyingUpdates}>
+              {applyingUpdates ? '...' : updateReview?.scope === 'all'
+                ? t('manager.update_review_confirm_many')
+                : t('manager.update_review_confirm')}
+            </Button>
+          </div>
+        }
+      >
+        {updateReview && <UpdateCompatibilityReview
+          updates={updateReview.updates}
+          compatibility={updateReview.compatibility}
+          busy={updateReview.busy}
+          error={updateReview.error}
+          applying={applyingUpdates}
+          progress={updateProgress}
+          allowConfirmedConflicts={allowUpdateConflicts}
+          onAllowConfirmedConflictsChange={setAllowUpdateConflicts}
+        />}
+      </Modal>
+
       {/* Update Dialog — shared modal (lg: scrim + glass sheet). Closing by
           overlay/Escape behaves like the old header ✕; the footer cancel
           stays disabled while the batch is running. */}
       <Modal
-        open={!!updates}
+        open={!!updates && !updateReview}
         onClose={requestCloseUpdates}
         title={updates ? t('manager.updates_title', { count: updates.length.toString() }) : ''}
         maxWidth={600}
