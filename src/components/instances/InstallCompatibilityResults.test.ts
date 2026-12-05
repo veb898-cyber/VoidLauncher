@@ -46,6 +46,20 @@ function duplicate(
   };
 }
 
+function affectedModsBlock(html: string): string {
+  const start = html.indexOf('<div class="content-compatibility-review__duplicates-mods">');
+  if (start === -1) return '';
+  const end = html.indexOf('<details class="content-compatibility-review__duplicates-technical"', start);
+  return html.slice(start, end === -1 ? undefined : end);
+}
+
+function technicalDetailsBlock(html: string): string {
+  const start = html.indexOf('<details class="content-compatibility-review__duplicates-technical"');
+  if (start === -1) return '';
+  const end = html.indexOf('</details>', start);
+  return html.slice(start, end === -1 ? undefined : end + '</details>'.length);
+}
+
 function renderResult(
   preInstallFindings: PreInstallFinding[] = [],
   preInstallComplete = true,
@@ -88,6 +102,8 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_title_dependency_potential_target',
       'content.install_compat_duplicate_aggregate_title',
       'content.install_compat_duplicate_aggregate_short',
+      'content.install_compat_duplicate_affected_mods',
+      'content.install_compat_duplicate_technical_details',
       'content.install_compat_duplicate_group_title',
       'content.install_compat_incompatibility_short_targets',
       'content.install_compat_title_potential',
@@ -221,53 +237,70 @@ describe('InstallCompatibilityResults', () => {
       duplicate([async, veinminer, plasmo], ['shared_id']),
       duplicate([veinminer, plasmo], ['shared_id']),
     ]);
+    const affected = affectedModsBlock(html);
+    const technical = technicalDetailsBlock(html);
 
     expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
     expect(html.match(/Internal identifier matches \(1\)/g)).toHaveLength(1);
     expect(html).toContain('VeinMiner · Plasmo Voice · Async');
-    expect(html).toContain('Several mods use the same internal identifiers. Launch conflicts are possible.');
-    expect(html).toContain('Group 1 · 3 mods');
-    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
-    expect(html).toContain('selected');
-    expect(html).toContain('installed');
+    expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
+    expect(html).toContain('Affected mods (3)');
+    expect(affected.match(/VeinMiner/g)).toHaveLength(1);
+    expect(affected.match(/Plasmo Voice/g)).toHaveLength(1);
+    expect(affected.match(/Async/g)).toHaveLength(1);
+    expect(html).toContain('Technical details — 1 groups');
+    expect(technical).toContain('Group 1 · 3 mods');
+    expect(technical).toContain('VeinMiner (1.0) — selected');
+    expect(technical).toContain('Plasmo Voice (2.0) — installed');
     expect(html).not.toContain('duplicate_mod_id');
     expect(html).not.toContain('shared_id');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('keeps different duplicate identifiers as separate groups inside one aggregate', () => {
+  it('keeps different duplicate identifiers as separate groups inside technical details', () => {
     const html = renderResult([
       duplicate([mod('Mod A'), mod('Installed One', 'installed')], ['id_one']),
       duplicate([mod('Mod B'), mod('Installed Two', 'installed')], ['id_two']),
     ]);
+    const affected = affectedModsBlock(html);
+    const technical = technicalDetailsBlock(html);
 
     expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
     expect(html.match(/data-kind="duplicate"/g)).toBeNull();
     expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
-    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
-    expect(html).toContain('Group 1 · 2 mods');
-    expect(html).toContain('Group 2 · 2 mods');
-    expect(html).toContain('Mod A');
-    expect(html).toContain('Mod B');
+    expect(html).toContain('Affected mods (4)');
+    expect(affected).toContain('Mod A');
+    expect(affected).toContain('Installed One');
+    expect(affected).toContain('Mod B');
+    expect(affected).toContain('Installed Two');
+    expect(html).toContain('Technical details — 2 groups');
+    expect(technical).toContain('Group 1 · 2 mods');
+    expect(technical).toContain('Group 2 · 2 mods');
     expect(html).not.toContain('id_one');
     expect(html).not.toContain('id_two');
   });
 
-  it('renders ten duplicate groups as one summary with all groups in details', () => {
+  it('renders ten duplicate groups as one summary with all groups in technical details', () => {
     const groups = Array.from({ length: 10 }, (_, index) => duplicate([
       mod(`Mod ${index}`),
       mod(`Installed ${index}`, 'installed'),
     ], [`internal_${index}`]));
     const html = renderResult(groups);
+    const affected = affectedModsBlock(html);
+    const technical = technicalDetailsBlock(html);
 
     expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
     expect(html.match(/Internal identifier matches \(10\)/g)).toHaveLength(1);
-    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
-    expect(html.match(/Group \d+ · 2 mods/g)).toHaveLength(10);
+    expect(html).toContain('Affected mods (20)');
+    expect(html).toContain('Technical details — 10 groups');
+    expect(technical.match(/Group \d+ · 2 mods/g)).toHaveLength(10);
+    expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
     for (let index = 0; index < 10; index += 1) {
-      expect(html).toContain(`Mod ${index}`);
-      expect(html).toContain(`Installed ${index}`);
+      expect(affected).toContain(`Mod ${index}`);
+      expect(affected).toContain(`Installed ${index}`);
+      expect(technical).toContain(`Mod ${index}`);
+      expect(technical).toContain(`Installed ${index}`);
       expect(html).not.toContain(`internal_${index}`);
     }
     expect(html).toContain('+17');
@@ -281,10 +314,11 @@ describe('InstallCompatibilityResults', () => {
       duplicate(shared, ['same_id']),
       duplicate([mod('Mod C'), mod('Mod D', 'installed')], ['other_id']),
     ]);
+    const technical = technicalDetailsBlock(html);
 
     expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
-    expect(html.match(/Group \d+ · 2 mods/g)).toHaveLength(2);
-    expect(html.match(/Mod A/g)).not.toBeNull();
+    expect(html).toContain('Technical details — 2 groups');
+    expect(technical.match(/Group \d+ · 2 mods/g)).toHaveLength(2);
     expect(html).not.toContain('same_id');
     expect(html).not.toContain('other_id');
   });
@@ -300,14 +334,75 @@ describe('InstallCompatibilityResults', () => {
     expect(summary).toContain('Fabric API · Sodium · Mod Menu');
   });
 
+  it('lists six affected mods once even when they repeat across six groups', () => {
+    const names = ['Mod Menu', 'Fabric API', 'Sodium', 'Iris Shaders', 'ViaFabricPlus', 'Text Placeholder API'];
+    const groups = [
+      [0, 1, 2], [0, 1], [0, 1, 3], [0, 1], [0, 1, 4], [0, 1, 5],
+    ].map((indexes, groupIndex) => duplicate(
+      indexes.map((index) => mod(names[index], index === 0 ? 'candidate' : 'installed')),
+      [`internal_${groupIndex}`],
+    ));
+    const html = renderResult(groups);
+    const affected = affectedModsBlock(html);
+    const technical = technicalDetailsBlock(html);
+
+    expect(html.match(/Internal identifier matches \(6\)/g)).toHaveLength(1);
+    expect(html).toContain('Affected mods (6)');
+    for (const name of names) {
+      expect(affected.match(new RegExp(name, 'g'))).toHaveLength(1);
+    }
+    expect(html).toContain('Technical details — 6 groups');
+    expect(technical.match(/Group \d+ · \d+ mods/g)).toHaveLength(6);
+    for (const name of names) expect(technical).toContain(name);
+    expect(technical).toContain('selected');
+    expect(technical).toContain('installed');
+    expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
+    for (let index = 0; index < 6; index += 1) expect(html).not.toContain(`internal_${index}`);
+  });
+
+  it('merges roles and versions for a mod reused in several groups', () => {
+    const html = renderResult([
+      duplicate([mod('Mod Menu', 'candidate', ['11.0.5']), mod('Fabric API')], ['first']),
+      duplicate([mod('Mod Menu', 'installed', ['11.0.4']), mod('Fabric API')], ['second']),
+    ]);
+    const affected = affectedModsBlock(html);
+
+    expect(affected).toContain('Mod Menu (11.0.5, 11.0.4) — selected, installed');
+    expect(affected.match(/Mod Menu/g)).toHaveLength(1);
+  });
+
+  it('keeps the aggregate and technical details closed by default and groups nested', () => {
+    const html = renderResult([
+      duplicate([mod('Mod A'), mod('Mod B')], ['id_one']),
+      duplicate([mod('Mod C'), mod('Mod D')], ['id_two']),
+    ]);
+    const outerStart = html.indexOf('<details class="content-compatibility-review__duplicates"');
+    const outerTag = html.slice(outerStart, html.indexOf('>', outerStart) + 1);
+    const technicalStart = html.indexOf('<details class="content-compatibility-review__duplicates-technical"');
+    const technicalTag = html.slice(technicalStart, html.indexOf('>', technicalStart) + 1);
+    const affected = affectedModsBlock(html);
+    const technical = technicalDetailsBlock(html);
+
+    expect(outerTag).not.toContain(' open');
+    expect(technicalTag).not.toContain(' open');
+    expect(affected).not.toContain('Group 1');
+    expect(technical).toContain('Group 1 · 2 mods');
+    expect(technical).toContain('Group 2 · 2 mods');
+  });
+
   it('compacts a long participant list but keeps every name in details', () => {
     const html = renderResult([
       duplicate([
         mod('Mod A'), mod('Mod B'), mod('Mod C'), mod('Mod D'), mod('Installed One', 'installed'),
       ], ['shared']),
     ]);
+    const affected = affectedModsBlock(html);
 
     expect(html).toContain('Mod A · Mod B · Mod C +2');
+    expect(affected).toContain('Affected mods (5)');
+    for (const name of ['Mod A', 'Mod B', 'Mod C', 'Mod D', 'Installed One']) {
+      expect(affected.match(new RegExp(name, 'g'))).toHaveLength(1);
+    }
     expect(html).toContain('Group 1 · 5 mods');
     expect(html).toContain('Mod D (1.0) — selected');
     expect(html).toContain('Installed One (1.0) — installed');
@@ -570,7 +665,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('Internal identifier matches (1)');
     expect(html).not.toContain('content-compatibility-review__unknown');
     expect(html).not.toContain('Could not verify compatibility with other mods');
-    expect(html.match(/Not Enough Animations/g)).toHaveLength(2); // summary + role row
+    expect(html.match(/Not Enough Animations/g)).toHaveLength(3); // summary + affected list + technical group
     expect(html).not.toContain('Incompatibility found');
   });
 

@@ -775,6 +775,8 @@ export const ru: Record<string, string> = {
   'content.install_compat_title_dependency_potential_target': 'Совместимость с {target} не подтверждена',
   'content.install_compat_duplicate_aggregate_title': 'Совпадения внутренних идентификаторов ({count})',
   'content.install_compat_duplicate_aggregate_short': 'Несколько модов используют одинаковые внутренние идентификаторы. Возможны конфликты при запуске.',
+  'content.install_compat_duplicate_affected_mods': 'Затронутые моды ({count})',
+  'content.install_compat_duplicate_technical_details': 'Технические подробности — {count} групп',
   'content.install_compat_duplicate_group_title': 'Группа {index} · модов: {count}',
   'content.install_compat_title_potential': 'Нужно проверить совместимость',
   'content.install_compat_title_missing': 'Не хватает необходимого мода',

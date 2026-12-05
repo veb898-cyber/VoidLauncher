@@ -772,6 +772,8 @@ export const en = {
   'content.install_compat_title_dependency_potential_target': 'Compatibility with {target} needs checking',
   'content.install_compat_duplicate_aggregate_title': 'Internal identifier matches ({count})',
   'content.install_compat_duplicate_aggregate_short': 'Several mods use the same internal identifiers. Launch conflicts are possible.',
+  'content.install_compat_duplicate_affected_mods': 'Affected mods ({count})',
+  'content.install_compat_duplicate_technical_details': 'Technical details — {count} groups',
   'content.install_compat_duplicate_group_title': 'Group {index} · {count} mods',
   'content.install_compat_title_potential': 'Compatibility needs checking',
   'content.install_compat_title_missing': 'A required mod is missing',

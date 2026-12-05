@@ -3341,6 +3341,51 @@ html:not([data-theme='lg']) .settings-page--active {
   font-size: var(--font-size-xs);
 }
 .content-compatibility-review__duplicates-details > p { margin: 3px 0 6px; }
+.content-compatibility-review__duplicates-mods { margin-top: 4px; }
+.content-compatibility-review__duplicates-mods h5 {
+  margin: 0 0 3px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+.content-compatibility-review__duplicates-mods-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 12px;
+  margin: 4px 0 6px;
+  padding: 0;
+  list-style: none;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.content-compatibility-review__duplicates-mods-list li {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.content-compatibility-review__duplicates-technical {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--surface-border);
+}
+.content-compatibility-review__duplicates-technical > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+.content-compatibility-review__duplicates-technical > summary::-webkit-details-marker { display: none; }
+.content-compatibility-review__duplicates-technical[open] > summary .content-compatibility-review__issue-chevron {
+  transform: rotate(180deg);
+}
+.content-compatibility-review__duplicates-groups { padding-top: 4px; }
 .content-compatibility-review__duplicate-group {
   margin-top: 6px;
   padding-top: 6px;
@@ -3356,6 +3401,9 @@ html:not([data-theme='lg']) .settings-page--active {
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
   font-weight: 600;
+}
+@media (max-width: 560px) {
+  .content-compatibility-review__duplicates-mods-list { grid-template-columns: 1fr; }
 }
 .content-compatibility-review__issue-details {
   padding: 0 2px 6px 12px;

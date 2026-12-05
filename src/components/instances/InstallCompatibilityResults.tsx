@@ -320,32 +320,73 @@ function UnknownSummary({ groups }: { groups: PresentedCompatibilityFinding[] })
 
 function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[] }) {
   const t = useT();
-  const names = [...new Set(groups.flatMap((group) =>
-    group.participants.map((mod) => mod.name.trim()).filter(Boolean)))];
+  const uniqueMods = new Map<string, { name: string; roles: Set<PreInstallMod['role']>; versions: Set<string> }>();
+  for (const group of groups) {
+    for (const mod of group.participants) {
+      const name = mod.name.trim();
+      const key = name ? name.toLocaleLowerCase() : `unknown:${mod.role}:${[...mod.versions].sort().join(',')}`;
+      const current = uniqueMods.get(key) ?? { name, roles: new Set(), versions: new Set() };
+      current.roles.add(mod.role);
+      for (const version of mod.versions) {
+        if (version.trim()) current.versions.add(version);
+      }
+      uniqueMods.set(key, current);
+    }
+  }
+  const mods = [...uniqueMods.values()];
+  const summaryNames = [...new Set(mods.map((mod) => mod.name || t('content.install_compat_unknown_mod')))];
+  const roleOrder: PreInstallMod['role'][] = ['candidate', 'dependency', 'installed'];
+  const modLabel = (mod: (typeof mods)[number]): string => {
+    const name = mod.name || t('content.install_compat_unknown_mod');
+    const versions = [...mod.versions];
+    const version = versions.length ? ` (${versions.join(', ')})` : '';
+    const roles = [...mod.roles]
+      .sort((a, b) => roleOrder.indexOf(a) - roleOrder.indexOf(b))
+      .map((role) => t(`content.install_compat_role_${role}` as MessageKey))
+      .join(', ');
+    return `${name}${version} — ${roles}`;
+  };
+
   return <details className="content-compatibility-review__duplicates" data-kind="duplicate-aggregate">
     <summary className="content-compatibility-review__issue-summary content-compatibility-review__duplicates-summary">
       <span className="content-compatibility-review__issue-marker" aria-hidden="true" />
       <span className="content-compatibility-review__issue-text">
         <strong>{t('content.install_compat_duplicate_aggregate_title', { count: String(groups.length) })}</strong>
-        {names.length > 0 && <span className="content-compatibility-review__issue-mods">{compactNames(names)}</span>}
-        <span className="content-compatibility-review__issue-short">
-          {t('content.install_compat_duplicate_aggregate_short')}
-        </span>
+        {summaryNames.length > 0 && <span className="content-compatibility-review__issue-mods">
+          {compactNames(summaryNames)}
+        </span>}
       </span>
       <ChevronDown className="content-compatibility-review__issue-chevron" size={14} aria-hidden="true" />
     </summary>
     <div className="content-compatibility-review__duplicates-details">
-      <p>{t('content.install_compat_duplicate_explanation')}</p>
-      {groups.map((group, index) => {
-        const count = new Set(group.participants.map((mod) => mod.name.trim()).filter(Boolean)).size;
-        return <section key={group.id} className="content-compatibility-review__duplicate-group">
-          <h5>{t('content.install_compat_duplicate_group_title', {
-            index: String(index + 1),
-            count: String(count),
-          })}</h5>
-          <ParticipantList mods={group.participants} />
-        </section>;
-      })}
+      <p>{t('content.install_compat_duplicate_aggregate_short')}</p>
+      <div className="content-compatibility-review__duplicates-mods">
+        <h5>{t('content.install_compat_duplicate_affected_mods', { count: String(mods.length) })}</h5>
+        <ul className="content-compatibility-review__duplicates-mods-list" role="list">
+          {mods.map((mod) => <li key={mod.name.toLocaleLowerCase() || modLabel(mod)}>
+            <span className="content-compatibility-review__list-marker" aria-hidden="true">•</span>
+            <span className="content-compatibility-review__participant-label">{modLabel(mod)}</span>
+          </li>)}
+        </ul>
+      </div>
+      <details className="content-compatibility-review__duplicates-technical">
+        <summary>
+          <span>{t('content.install_compat_duplicate_technical_details', { count: String(groups.length) })}</span>
+          <ChevronDown className="content-compatibility-review__issue-chevron" size={13} aria-hidden="true" />
+        </summary>
+        <div className="content-compatibility-review__duplicates-groups">
+          {groups.map((group, index) => {
+            const count = new Set(group.participants.map((participant) => participant.name.trim()).filter(Boolean)).size;
+            return <section key={group.id} className="content-compatibility-review__duplicate-group">
+              <h5>{t('content.install_compat_duplicate_group_title', {
+                index: String(index + 1),
+                count: String(count),
+              })}</h5>
+              <ParticipantList mods={group.participants} />
+            </section>;
+          })}
+        </div>
+      </details>
     </div>
   </details>;
 }
