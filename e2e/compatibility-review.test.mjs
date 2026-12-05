@@ -19,6 +19,7 @@ import { collectArtifacts, launchApp } from './lib/app.mjs';
 
 async function withApp(scenario, run) {
   let app;
+  let failure = null;
   try {
     app = await launchApp({
       dataDir: scenario.dataDir,
@@ -33,6 +34,7 @@ async function withApp(scenario, run) {
     );
     await run(app);
   } catch (error) {
+    failure = error;
     if (app) {
       await app.cdp.screenshot(join(scenario.artifactDir, 'failure.png')).catch(() => {});
     }
@@ -48,10 +50,21 @@ async function withApp(scenario, run) {
     }
     throw error;
   } finally {
+    let stopError = null;
     try {
       await app?.stop();
-    } finally {
+    } catch (error) {
+      stopError = error;
+    }
+    try {
       await scenario.cleanup();
+    } catch (cleanupError) {
+      if (!failure && !stopError) throw cleanupError;
+      console.warn(`[e2e] cleanup failed: ${cleanupError?.message ?? cleanupError}`);
+    }
+    if (stopError) {
+      if (failure) console.warn(`[e2e] app stop failed after test failure: ${stopError.message}`);
+      else throw stopError;
     }
   }
 }
@@ -122,6 +135,7 @@ test('A: compatible update replaces the old jar and sidecar', { timeout: 120000 
     assert.equal(sidecar.version_id, 'e2e_a_2');
     assert.equal(sidecar.version_number, '2.0.0');
     assert.equal(sidecar.hash, sha1(newBytes));
+    assert.equal(sha1(readFileSync(join(instance.modsDir, 'e2e-a-2.0.0.jar'))), sha1(newBytes));
     assertNoStaging(instance.modsDir);
   });
 });
@@ -309,6 +323,10 @@ test('C2: Update All reports a partial batch and keeps the failed old mod', { ti
     assert.ok(!existsSync(join(instance.modsDir, 'e2e-c2-x-1.0.0.jar')), 'successful item replaced');
     assert.ok(existsSync(join(instance.modsDir, 'e2e-c2-y-1.0.0.jar')), 'failed item preserved');
     assert.ok(!existsSync(join(instance.modsDir, 'e2e-c2-y-2.0.0.jar')), 'failed item not published');
+    assert.ok(
+      !existsSync(join(instance.indexDir, 'e2e-c2-y-2.0.0.voidlauncher.json')),
+      'failed item sidecar not published',
+    );
     assert.equal(readSidecar(instance.indexDir, 'e2e-c2-x-2.0.0').version_id, 'e2e_c2_x_2');
     assert.equal(readSidecar(instance.indexDir, 'e2e-c2-y-1.0.0').version_id, 'e2e_c2_y_1');
     const body = await cdp.text('body');
@@ -553,6 +571,10 @@ test('G1: checksum failure leaves the old jar and reports an error', { timeout: 
     );
     assert.ok(existsSync(join(instance.modsDir, 'e2e-g1-1.0.0.jar')), 'old jar remains');
     assert.ok(!existsSync(join(instance.modsDir, 'e2e-g1-2.0.0.jar')), 'bad jar not published');
+    assert.ok(
+      !existsSync(join(instance.indexDir, 'e2e-g1-2.0.0.voidlauncher.json')),
+      'bad jar sidecar not published',
+    );
     assert.equal(readSidecar(instance.indexDir, 'e2e-g1-1.0.0').version_id, 'e2e_g1_1');
     assertNoStaging(instance.modsDir);
   });
@@ -599,6 +621,7 @@ test('G2: sidecar publication failure rolls back the old jar and metadata', { ti
       'sidecar failure toast',
     );
     assert.ok(existsSync(join(instance.modsDir, 'e2e-g2-1.0.0.jar')), 'old jar restored');
+    assert.equal(sha1(readFileSync(join(instance.modsDir, 'e2e-g2-1.0.0.jar'))), sha1(oldBytes));
     assert.ok(!existsSync(join(instance.modsDir, 'e2e-g2-2.0.0.jar')), 'new jar rolled back');
     assert.equal(
       readFileSync(join(instance.indexDir, 'e2e-g2-1.0.0.voidlauncher.json'), 'utf8'),
