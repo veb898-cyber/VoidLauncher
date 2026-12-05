@@ -1,5 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+// @ts-expect-error Node types are not part of the frontend TypeScript setup.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { useLanguageStore } from '../../stores/languageStore';
 import { en } from '../../lib/i18n/en';
@@ -388,6 +390,13 @@ describe('InstallCompatibilityResults', () => {
     expect(affected).not.toContain('Group 1');
     expect(technical).toContain('Group 1 · 2 mods');
     expect(technical).toContain('Group 2 · 2 mods');
+  });
+
+  it('hides the headline name preview when the duplicate aggregate is open', () => {
+    const css = readFileSync(new URL('../../index.css', import.meta.url), 'utf8');
+    expect(css).toContain(
+      '.content-compatibility-review__duplicates[open] .content-compatibility-review__duplicates-summary .content-compatibility-review__issue-mods',
+    );
   });
 
   it('compacts a long participant list but keeps every name in details', () => {

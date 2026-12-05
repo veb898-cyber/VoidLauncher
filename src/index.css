@@ -3335,6 +3335,11 @@ html:not([data-theme='lg']) .settings-page--active {
 .content-compatibility-review__duplicates[open] > .content-compatibility-review__duplicates-summary .content-compatibility-review__issue-chevron {
   transform: rotate(180deg);
 }
+/* The expanded body already lists every affected mod once; do not repeat the
+   headline preview above it. The closed summary keeps the preview. */
+.content-compatibility-review__duplicates[open] .content-compatibility-review__duplicates-summary .content-compatibility-review__issue-mods {
+  display: none;
+}
 .content-compatibility-review__duplicates-details {
   padding: 0 2px 6px 12px;
   color: var(--text-secondary);
