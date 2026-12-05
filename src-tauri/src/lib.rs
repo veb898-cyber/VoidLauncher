@@ -337,6 +337,25 @@ pub fn run() {
             // turned off. Tear it down in the background (Tailscale CLI calls
             // can take seconds and must never delay startup).
             let state = app.state::<AppState>();
+            // Migrate name-keyed playtime before any launch timer can write a
+            // v2 ledger. Without the instance list a schema-1 file would be
+            // finalized with every record unmatched, so existing stats could
+            // never be attached to their builds.
+            if let Ok(config) = state.config.lock() {
+                let data_dir = config.data_dir.clone();
+                let instances_dir = config.instances_dir();
+                drop(config);
+                match instances::list_instances(&instances_dir) {
+                    Ok(instances) => {
+                        let _ = playtime::load_playtime_for_instances(&data_dir, &instances);
+                    }
+                    Err(e) => tracing::warn!(
+                        target: "launcher",
+                        "Playtime migration skipped: {}",
+                        e
+                    ),
+                }
+            }
             let rooms_disabled = !state
                 .config
                 .lock()

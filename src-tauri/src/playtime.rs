@@ -1,3 +1,4 @@
+use crate::instances::Instance;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -15,59 +16,115 @@ static PLAYTIME_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 /// leftover from colliding with the next update.
 static PLAYTIME_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Schema 1 was a flat `instance name -> entry` map. Schema 2 keys entries by
+/// the instance's stable id so deleting and recreating a build with the same
+/// display name cannot inherit its predecessor's time.
+const PLAYTIME_SCHEMA_VERSION: u32 = 2;
+
 /// Per-instance playtime record (in minutes)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaytimeEntry {
     /// Whole minutes played (the smallest unit we commit to disk)
     #[serde(default)]
     pub minutes: u64,
 }
 
-/// JSON-backed map of instance name -> playtime entry
-pub type PlaytimeMap = HashMap<String, PlaytimeEntry>;
+/// Persistent playtime file.
+///
+/// `legacy` holds name-keyed records from schema 1 that could not be matched
+/// to exactly one existing instance. They are preserved verbatim, but are
+/// never auto-assigned afterwards: a build created later with a recycled
+/// name must start at zero.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaytimeLedger {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub instances: HashMap<String, PlaytimeEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub legacy: HashMap<String, PlaytimeEntry>,
+}
 
 fn playtime_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("playtime.json")
 }
 
-/// Read and parse the map, distinguishing "missing" (normal first run) from a
-/// corrupt/unreadable file (must not be silently replaced with an empty map).
-fn load_playtime_checked(data_dir: &Path) -> (PlaytimeMap, Option<String>) {
+/// Parse both the current ledger and the historical flat name map.
+fn parse_playtime(contents: &str) -> std::result::Result<PlaytimeLedger, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(contents)?;
+    let tagged = value.get("version").is_some_and(serde_json::Value::is_u64)
+        && value
+            .get("instances")
+            .is_some_and(serde_json::Value::is_object);
+    if tagged {
+        let mut ledger: PlaytimeLedger = serde_json::from_value(value)?;
+        if ledger.version == 0 {
+            ledger.version = PLAYTIME_SCHEMA_VERSION;
+        }
+        Ok(ledger)
+    } else {
+        // Schema 1: the whole document is `name -> {minutes}`. Keeping the
+        // parsed records in `legacy` makes the upgrade lossless even when no
+        // instance matches.
+        let legacy: HashMap<String, PlaytimeEntry> = serde_json::from_value(value)?;
+        Ok(PlaytimeLedger {
+            version: 1,
+            instances: HashMap::new(),
+            legacy,
+        })
+    }
+}
+
+/// Read and parse the ledger, distinguishing "missing" (normal first run)
+/// from a corrupt/unreadable file (must not be silently replaced).
+fn load_playtime_checked(data_dir: &Path) -> (PlaytimeLedger, Option<String>) {
     let path = playtime_path(data_dir);
     match fs::read_to_string(&path) {
-        Ok(contents) => match serde_json::from_str(&contents) {
-            Ok(map) => (map, None),
+        Ok(contents) => match parse_playtime(&contents) {
+            Ok(ledger) => (ledger, None),
             Err(e) => (
-                HashMap::new(),
+                PlaytimeLedger {
+                    version: PLAYTIME_SCHEMA_VERSION,
+                    ..PlaytimeLedger::default()
+                },
                 Some(format!("playtime.json is corrupt: {e}")),
             ),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            PlaytimeLedger {
+                version: PLAYTIME_SCHEMA_VERSION,
+                ..PlaytimeLedger::default()
+            },
+            None,
+        ),
         Err(e) => (
-            HashMap::new(),
+            PlaytimeLedger {
+                version: PLAYTIME_SCHEMA_VERSION,
+                ..PlaytimeLedger::default()
+            },
             Some(format!("playtime.json is unreadable: {e}")),
         ),
     }
 }
 
-/// Load the playtime map from `data_dir/playtime.json`. A corrupt file is
-/// logged and treated as empty for display; `add_minutes_and_save` backs it up
-/// before starting a new file so the old data is recoverable.
-pub fn load_playtime(data_dir: &Path) -> PlaytimeMap {
-    let (map, problem) = load_playtime_checked(data_dir);
+/// Load the ledger without migrating it. Used by tests; production callers
+/// that know the instance list use [`load_playtime_for_instances`].
+#[cfg(test)]
+pub fn load_playtime(data_dir: &Path) -> PlaytimeLedger {
+    let (ledger, problem) = load_playtime_checked(data_dir);
     if let Some(problem) = problem {
         tracing::warn!(target: "launcher", "{}", problem);
     }
-    map
+    ledger
 }
 
-/// Write the map atomically. Caller must hold [`PLAYTIME_UPDATE_LOCK`].
-fn save_playtime_locked(data_dir: &Path, map: &PlaytimeMap) -> std::io::Result<()> {
+/// Write the ledger atomically. Caller must hold [`PLAYTIME_UPDATE_LOCK`].
+fn save_playtime_locked(data_dir: &Path, ledger: &PlaytimeLedger) -> std::io::Result<()> {
     fs::create_dir_all(data_dir)?;
     let final_path = playtime_path(data_dir);
     let serial = PLAYTIME_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!(".playtime.{}.{}.tmp", std::process::id(), serial));
-    let json = serde_json::to_string_pretty(map)
+    let json = serde_json::to_string_pretty(ledger)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let result = (|| -> std::io::Result<()> {
@@ -86,13 +143,13 @@ fn save_playtime_locked(data_dir: &Path, map: &PlaytimeMap) -> std::io::Result<(
     result
 }
 
-/// Persist the playtime map atomically under the update lock.
+/// Persist the ledger atomically under the update lock.
 #[allow(dead_code)] // public helper kept for future callers; add_minutes uses the locked path
-pub fn save_playtime(data_dir: &Path, map: &PlaytimeMap) {
+pub fn save_playtime(data_dir: &Path, ledger: &PlaytimeLedger) {
     let _guard = PLAYTIME_UPDATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(e) = save_playtime_locked(data_dir, map) {
+    if let Err(e) = save_playtime_locked(data_dir, ledger) {
         tracing::warn!(
             target: "launcher",
             "Failed to save playtime to {}: {}",
@@ -100,6 +157,97 @@ pub fn save_playtime(data_dir: &Path, map: &PlaytimeMap) {
             e
         );
     }
+}
+
+/// Total minutes recorded for one stable instance id.
+pub fn minutes_for(ledger: &PlaytimeLedger, instance_id: &str) -> u64 {
+    ledger
+        .instances
+        .get(instance_id)
+        .map(|entry| entry.minutes)
+        .unwrap_or(0)
+}
+
+/// Whether a schema-1 entry may belong to this instance.
+///
+/// The name must match exactly (case-insensitively, like Windows instance
+/// directories), the instance must already have a stable id, and its
+/// `created_at` must not be newer than the last playtime write. The last
+/// check prevents the common "deleted the old build, created a new one with
+/// the same name, then upgraded" case from inheriting the old stats.
+fn legacy_entry_can_belong_to(
+    instance: &Instance,
+    modified: Option<std::time::SystemTime>,
+) -> bool {
+    if instance.id.trim().is_empty() {
+        return false;
+    }
+    let Some(modified) = modified else {
+        return false;
+    };
+    let Ok(created) = chrono::DateTime::parse_from_rfc3339(&instance.created_at) else {
+        return false;
+    };
+    let modified: chrono::DateTime<chrono::Utc> = modified.into();
+    created.with_timezone(&chrono::Utc) <= modified
+}
+
+/// Load the ledger and migrate schema-1 name keys to stable instance ids.
+///
+/// Migration is deliberately conservative:
+/// - only an exact (case-insensitive) name match with exactly one instance is
+///   eligible;
+/// - an entry created after the playtime file was last written is treated as
+///   a different, newer instance and is not matched;
+/// - unmatched or ambiguous records stay in `legacy` and are never assigned
+///   later, so a recycled name starts with zero time.
+///
+/// The migration and the schema bump are written in one atomic save, so a
+/// crash cannot half-apply it.
+pub fn load_playtime_for_instances(data_dir: &Path, instances: &[Instance]) -> PlaytimeLedger {
+    // Migration is a read-modify-write of the same file the launch timer
+    // updates; without this lock a timer flush could overwrite the migrated
+    // ledger (or the migration could overwrite freshly earned minutes).
+    let _guard = PLAYTIME_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mut ledger, problem) = load_playtime_checked(data_dir);
+    if let Some(problem) = problem {
+        tracing::warn!(target: "launcher", "{}", problem);
+        return ledger;
+    }
+    if ledger.version >= PLAYTIME_SCHEMA_VERSION {
+        return ledger;
+    }
+
+    let modified = fs::metadata(playtime_path(data_dir))
+        .and_then(|meta| meta.modified())
+        .ok();
+    let mut remaining = HashMap::new();
+    for (name, entry) in std::mem::take(&mut ledger.legacy) {
+        let mut matches = instances.iter().filter(|instance| {
+            instance.name.eq_ignore_ascii_case(&name)
+                && legacy_entry_can_belong_to(instance, modified)
+        });
+        let first = matches.next();
+        if let (Some(instance), None) = (first, matches.next()) {
+            let target = ledger.instances.entry(instance.id.clone()).or_default();
+            target.minutes = target.minutes.saturating_add(entry.minutes);
+        } else {
+            remaining.insert(name, entry);
+        }
+    }
+    ledger.legacy = remaining;
+    ledger.version = PLAYTIME_SCHEMA_VERSION;
+    if let Err(e) = save_playtime_locked(data_dir, &ledger) {
+        tracing::warn!(
+            target: "launcher",
+            "Failed to save migrated playtime to {}: {}",
+            data_dir.display(),
+            e
+        );
+    }
+    ledger
 }
 
 /// Output language for `format_playtime`. Passed from the frontend's
@@ -207,6 +355,8 @@ fn plural_minutes(n: u64, lang: PlaytimeLang) -> &'static str {
 /// poll it via `try_wait()`. `last_flush` tracks the last time we committed a
 /// minute to disk — we use it to compute the "unpaid remainder" on close/flush.
 pub struct ActiveSession {
+    /// Stable id captured at launch. Renames cannot re-key a running session.
+    pub instance_id: String,
     pub instance_name: String,
     pub pid: u32,
     pub started_at: Instant,
@@ -241,19 +391,19 @@ impl ActiveSession {
     }
 }
 
-/// Helper to update the playtime map and persist it (used by the timer + close handler).
-pub fn add_minutes_and_save(data_dir: &Path, instance_name: &str, delta_minutes: u64) {
-    if delta_minutes == 0 {
+/// Helper to update the ledger and persist it (used by the timer + close handler).
+pub fn add_minutes_and_save(data_dir: &Path, instance_id: &str, delta_minutes: u64) {
+    if delta_minutes == 0 || instance_id.trim().is_empty() {
         return;
     }
     let _guard = PLAYTIME_UPDATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let (mut map, problem) = load_playtime_checked(data_dir);
+    let (mut ledger, problem) = load_playtime_checked(data_dir);
     if let Some(problem) = problem {
         // Never silently destroy an existing playtime file. Keep a copy the
-        // user can recover, then start a fresh map with the new minutes.
+        // user can recover, then start a fresh ledger with the new minutes.
         let source = playtime_path(data_dir);
         let backup = data_dir.join(format!(
             "playtime.json.corrupt-{}",
@@ -275,40 +425,53 @@ pub fn add_minutes_and_save(data_dir: &Path, instance_name: &str, delta_minutes:
         }
     }
 
-    let entry = map.entry(instance_name.to_string()).or_default();
+    let entry = ledger.instances.entry(instance_id.to_string()).or_default();
     entry.minutes = entry.minutes.saturating_add(delta_minutes);
-    if let Err(e) = save_playtime_locked(data_dir, &map) {
+    ledger.version = PLAYTIME_SCHEMA_VERSION;
+    if let Err(e) = save_playtime_locked(data_dir, &ledger) {
         // The delta is lost for this flush, but the next timer tick will add
         // the following whole minutes. Surface the failure instead of
         // pretending the write succeeded.
         tracing::warn!(
             target: "launcher",
             "Failed to save playtime for '{}' (+{} min): {}",
-            instance_name,
+            instance_id,
             delta_minutes,
             e
         );
     }
 }
 
-/// Get total playtime in minutes for a single instance.
-pub fn get_playtime(data_dir: &Path, instance_name: &str) -> u64 {
-    let map = load_playtime(data_dir);
-    map.get(instance_name).map(|e| e.minutes).unwrap_or(0)
+/// Get total playtime in minutes for a single stable instance id.
+#[cfg(test)]
+pub fn get_playtime(data_dir: &Path, instance_id: &str) -> u64 {
+    let ledger = load_playtime(data_dir);
+    minutes_for(&ledger, instance_id)
 }
 
-/// Take the session for a single instance out of a multi-instance map
-/// (returns instance name + unpaid minutes delta). Returns None if that
-/// instance has no active session.
+/// Session data returned when a run finishes and its minutes are committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedSession {
+    pub instance_id: String,
+    pub instance_name: String,
+    pub minutes: u64,
+}
+
+/// Take the session for a single instance out of a multi-instance map.
+/// Returns None if that instance has no active session.
 pub fn take_keyed_session(
     sessions: &Mutex<HashMap<String, ActiveSession>>,
     instance_name: &str,
     now: Instant,
-) -> Option<(String, u64)> {
+) -> Option<FinishedSession> {
     let mut guard = sessions.lock().ok()?;
     let s = guard.remove(instance_name)?;
     let delta = s.unpaid_minutes(now);
-    Some((instance_name.to_string(), delta))
+    Some(FinishedSession {
+        instance_id: s.instance_id,
+        instance_name: s.instance_name,
+        minutes: delta,
+    })
 }
 
 /// Pid-guarded variant of `take_keyed_session`: takes the session only when
@@ -324,14 +487,18 @@ pub fn take_keyed_session_for_pid(
     instance_name: &str,
     expected_pid: u32,
     now: Instant,
-) -> Option<(String, u64)> {
+) -> Option<FinishedSession> {
     let mut guard = sessions.lock().ok()?;
     if guard.get(instance_name).map(|s| s.pid) != Some(expected_pid) {
         return None;
     }
     let s = guard.remove(instance_name)?;
     let delta = s.unpaid_minutes(now);
-    Some((instance_name.to_string(), delta))
+    Some(FinishedSession {
+        instance_id: s.instance_id,
+        instance_name: s.instance_name,
+        minutes: delta,
+    })
 }
 
 /// Take and commit all active sessions (used on application exit). Returns the
@@ -341,20 +508,20 @@ pub fn flush_all_sessions(
     data_dir: &Path,
     now: Instant,
 ) -> usize {
-    let mut guards = HashMap::new();
+    let mut guards = Vec::new();
     {
         if let Ok(mut map) = sessions.lock() {
-            for (name, s) in map.drain() {
+            for (_, s) in map.drain() {
                 let delta = s.unpaid_minutes(now);
                 if delta > 0 {
-                    guards.insert(name, delta);
+                    guards.push((s.instance_id, delta));
                 }
             }
         }
     }
     let count = guards.len();
-    for (name, delta) in guards {
-        add_minutes_and_save(data_dir, &name, delta);
+    for (instance_id, delta) in guards {
+        add_minutes_and_save(data_dir, &instance_id, delta);
     }
     count
 }
@@ -462,11 +629,34 @@ mod tests {
 
     fn fake_session(instance_name: &str, started: Instant) -> ActiveSession {
         ActiveSession {
+            instance_id: format!("id-{instance_name}"),
             instance_name: instance_name.to_string(),
             pid: 1234,
             started_at: started,
             last_flush: started,
             child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn test_instance(name: &str, id: &str, created_at: &str) -> Instance {
+        Instance {
+            id: id.to_string(),
+            name: name.to_string(),
+            mc_version: "1.20.1".to_string(),
+            loader: crate::instances::LoaderType::Vanilla,
+            loader_version: None,
+            loader_profile: None,
+            memory_mb: None,
+            jvm_args: None,
+            gc_preset: None,
+            java_path: None,
+            resolution: None,
+            icon: None,
+            banner: None,
+            created_at: created_at.to_string(),
+            last_played: None,
+            play_time_seconds: 0,
+            notes: String::new(),
         }
     }
 
@@ -479,8 +669,9 @@ mod tests {
         let sessions = Mutex::new(map);
 
         let taken = take_keyed_session(&sessions, "A", now).expect("A session present");
-        assert_eq!(taken.0, "A");
-        assert_eq!(taken.1, 0);
+        assert_eq!(taken.instance_id, "id-A");
+        assert_eq!(taken.instance_name, "A");
+        assert_eq!(taken.minutes, 0);
 
         // B remains untouched; A is gone.
         {
@@ -512,7 +703,7 @@ mod tests {
 
         // The owning run removes its own session normally.
         let taken = take_keyed_session_for_pid(&sessions, "A", 222, now).expect("own session");
-        assert_eq!(taken.1, 0);
+        assert_eq!(taken.minutes, 0);
         assert!(sessions.lock().unwrap().is_empty());
     }
 
@@ -560,8 +751,8 @@ mod tests {
         let now = Instant::now();
         let flushed = flush_all_sessions(&sessions, &dir, now);
         assert_eq!(flushed, 2);
-        assert_eq!(get_playtime(&dir, "X"), 1);
-        assert_eq!(get_playtime(&dir, "Y"), 1);
+        assert_eq!(get_playtime(&dir, "id-X"), 1);
+        assert_eq!(get_playtime(&dir, "id-Y"), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -586,13 +777,13 @@ mod tests {
 
         let now = Instant::now();
         assert_eq!(flush_all_sessions(&sessions, &dir, now), 1);
-        assert_eq!(get_playtime(&dir, "A"), 2);
+        assert_eq!(get_playtime(&dir, "id-A"), 2);
         assert!(sessions.lock().unwrap().is_empty());
 
         // The final exit event may be delivered again during shutdown; the
         // drained map makes the second flush a no-op, never a double credit.
         assert_eq!(flush_all_sessions(&sessions, &dir, now), 0);
-        assert_eq!(get_playtime(&dir, "A"), 2);
+        assert_eq!(get_playtime(&dir, "id-A"), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -653,5 +844,153 @@ mod tests {
         assert_eq!(backups.len(), 1, "corrupt data must remain recoverable");
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"{not-json");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_playtime_is_migrated_to_the_matching_existing_instance() {
+        let dir = unique_playtime_dir("legacy_match");
+        std::fs::write(
+            dir.join("playtime.json"),
+            br#"{"Build A":{"minutes":90},"Deleted":{"minutes":30}}"#,
+        )
+        .unwrap();
+        let known = [test_instance("Build A", "id-a", "2000-01-01T00:00:00Z")];
+
+        let ledger = load_playtime_for_instances(&dir, &known);
+        assert_eq!(minutes_for(&ledger, "id-a"), 90);
+        assert!(
+            ledger.legacy.contains_key("Deleted"),
+            "an unmatched record must be preserved, not dropped"
+        );
+
+        // The schema bump is persisted: a later load must not re-run the
+        // name matching and attach the orphan to a different build.
+        let reloaded = load_playtime(&dir);
+        assert_eq!(reloaded.version, PLAYTIME_SCHEMA_VERSION);
+        assert_eq!(minutes_for(&reloaded, "id-a"), 90);
+        assert!(reloaded.legacy.contains_key("Deleted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_build_with_a_recycled_name_starts_at_zero() {
+        let dir = unique_playtime_dir("legacy_recycled");
+        std::fs::write(dir.join("playtime.json"), br#"{"Build":{"minutes":60}}"#).unwrap();
+
+        let old = test_instance("Build", "old-id", "2000-01-01T00:00:00Z");
+        let first = load_playtime_for_instances(&dir, &[old]);
+        assert_eq!(minutes_for(&first, "old-id"), 60);
+
+        // The old build was deleted and a new one with the same name was
+        // created. Its id is different, so it must not inherit the minutes.
+        let replacement = test_instance("Build", "new-id", "2999-01-01T00:00:00Z");
+        let second = load_playtime_for_instances(&dir, &[replacement]);
+        assert_eq!(minutes_for(&second, "new-id"), 0);
+        assert_eq!(minutes_for(&second, "old-id"), 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_entry_created_after_the_stats_are_not_assigned_to_a_newer_instance() {
+        let dir = unique_playtime_dir("legacy_newer");
+        std::fs::write(dir.join("playtime.json"), br#"{"Build":{"minutes":45}}"#).unwrap();
+
+        // The current same-name instance was created after the playtime file
+        // was last written; it is a replacement, not the old build.
+        let current = test_instance("Build", "current-id", "2999-01-01T00:00:00Z");
+        let ledger = load_playtime_for_instances(&dir, &[current]);
+
+        assert_eq!(minutes_for(&ledger, "current-id"), 0);
+        assert_eq!(ledger.legacy.get("Build").map(|e| e.minutes), Some(45));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_instance_ids_never_share_playtime() {
+        let dir = unique_playtime_dir("distinct_ids");
+        add_minutes_and_save(&dir, "id-one", 10);
+        add_minutes_and_save(&dir, "id-two", 5);
+
+        assert_eq!(get_playtime(&dir, "id-one"), 10);
+        assert_eq!(get_playtime(&dir, "id-two"), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_and_recreating_a_build_does_not_inherit_playtime() {
+        let root = unique_playtime_dir("delete_recreate");
+        let data_dir = root.join("data");
+        let instances_dir = root.join("instances");
+        let first = Instance::new(
+            "Build",
+            "1.20.1",
+            crate::instances::LoaderType::Vanilla,
+            None,
+        );
+        crate::instances::save_instance(&instances_dir, &first, None).unwrap();
+        add_minutes_and_save(&data_dir, &first.id, 60);
+
+        crate::instances::delete_instance(&instances_dir, "Build").unwrap();
+        let replacement = Instance::new(
+            "Build",
+            "1.20.1",
+            crate::instances::LoaderType::Vanilla,
+            None,
+        );
+        crate::instances::save_instance(&instances_dir, &replacement, None).unwrap();
+
+        let ledger = load_playtime_for_instances(&data_dir, std::slice::from_ref(&replacement));
+        assert_eq!(minutes_for(&ledger, &replacement.id), 0);
+        assert_eq!(
+            minutes_for(&ledger, &first.id),
+            60,
+            "the old entry stays with the old id instead of moving to the new build"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renaming_a_build_keeps_its_playtime() {
+        let root = unique_playtime_dir("rename_playtime");
+        let data_dir = root.join("data");
+        let instances_dir = root.join("instances");
+        let instance = Instance::new(
+            "OldName",
+            "1.20.1",
+            crate::instances::LoaderType::Vanilla,
+            None,
+        );
+        crate::instances::save_instance(&instances_dir, &instance, None).unwrap();
+        add_minutes_and_save(&data_dir, &instance.id, 45);
+
+        let mut renamed = crate::instances::get_instance(&instances_dir, "OldName").unwrap();
+        renamed.name = "NewName".to_string();
+        crate::instances::save_instance(&instances_dir, &renamed, Some("OldName")).unwrap();
+
+        let ledger = load_playtime_for_instances(&data_dir, &[renamed.clone()]);
+        assert_eq!(minutes_for(&ledger, &renamed.id), 45);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playtime_survives_a_launcher_restart() {
+        let root = unique_playtime_dir("restart_playtime");
+        let data_dir = root.join("data");
+        let instances_dir = root.join("instances");
+        let instance = Instance::new(
+            "Build",
+            "1.20.1",
+            crate::instances::LoaderType::Vanilla,
+            None,
+        );
+        crate::instances::save_instance(&instances_dir, &instance, None).unwrap();
+        add_minutes_and_save(&data_dir, &instance.id, 30);
+
+        // A fresh read (the next launcher process) restores the same value.
+        let first = load_playtime_for_instances(&data_dir, std::slice::from_ref(&instance));
+        assert_eq!(minutes_for(&first, &instance.id), 30);
+        let second = load_playtime_for_instances(&data_dir, std::slice::from_ref(&instance));
+        assert_eq!(minutes_for(&second, &instance.id), 30);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

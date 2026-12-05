@@ -653,6 +653,8 @@ export const ru: Record<string, string> = {
   'content.versions_available':        '{n} доступно',
   'content.no_compatible_version':     'Совместимая версия не найдена',
   'content.search_error':              'Ошибка поиска: {error}',
+  'content.load_error':                'Не удалось загрузить каталог: {error}',
+  'content.load_more_error':           'Не удалось загрузить следующие результаты: {error}',
   'content.detail_error':              'Не удалось загрузить информацию: {error}',
   'content.install_error':             'Не удалось установить {name}: {error}',
   'content.install_result':            'Установлено {success}, ошибок: {failed}',
