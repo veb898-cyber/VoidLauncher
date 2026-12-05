@@ -125,7 +125,7 @@ describe('UpdateCompatibilityReview', () => {
       }),
     });
 
-    expect(html.match(/Several mods use the same internal identifier/g)).toHaveLength(1);
+    expect(html.match(/Internal identifier matches \(1\)/g)).toHaveLength(1);
     expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
     expect(html).not.toContain('shared_id');
     expect(html).toContain('data-status="potential"');

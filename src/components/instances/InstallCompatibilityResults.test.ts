@@ -81,9 +81,15 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_title_loader_potential',
       'content.install_compat_title_update',
       'content.install_compat_title_incompatibility',
+      'content.install_compat_title_incompatibility_multiple',
+      'content.install_compat_title_incompatibility_potential_multiple',
       'content.install_compat_title_incompatibility_target',
       'content.install_compat_title_incompatibility_potential_target',
       'content.install_compat_title_dependency_potential_target',
+      'content.install_compat_duplicate_aggregate_title',
+      'content.install_compat_duplicate_aggregate_short',
+      'content.install_compat_duplicate_group_title',
+      'content.install_compat_incompatibility_short_targets',
       'content.install_compat_title_potential',
       'content.install_compat_duplicate_short',
       'content.install_compat_duplicate_explanation',
@@ -206,7 +212,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('groups repeated duplicate-ID findings into one entry with unique participants', () => {
+  it('aggregates repeated duplicate-ID findings into one compact entry', () => {
     const veinminer = mod('VeinMiner');
     const plasmo = mod('Plasmo Voice', 'installed', ['2.0']);
     const async = mod('Async', 'installed', ['1.0']);
@@ -216,13 +222,12 @@ describe('InstallCompatibilityResults', () => {
       duplicate([veinminer, plasmo], ['shared_id']),
     ]);
 
-    expect(html.match(/data-kind="duplicate"/g)).toHaveLength(1);
-    expect(html.match(/Several mods use the same internal identifier/g)).toHaveLength(1);
-    expect(html).toContain('3 mods share one internal identifier. A launch conflict is possible, but not guaranteed.');
-    expect(html).toContain('The Minecraft loader uses this identifier to tell mods apart.');
-    expect(html.match(/VeinMiner/g)).toHaveLength(2); // summary name + role row
-    expect(html.match(/Plasmo Voice/g)).toHaveLength(2);
-    expect(html.match(/Async/g)).toHaveLength(2);
+    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
+    expect(html.match(/Internal identifier matches \(1\)/g)).toHaveLength(1);
+    expect(html).toContain('VeinMiner · Plasmo Voice · Async');
+    expect(html).toContain('Several mods use the same internal identifiers. Launch conflicts are possible.');
+    expect(html).toContain('Group 1 · 3 mods');
+    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
     expect(html).toContain('selected');
     expect(html).toContain('installed');
     expect(html).not.toContain('duplicate_mod_id');
@@ -231,19 +236,68 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('keeps different duplicate identifiers as separate compact entries', () => {
+  it('keeps different duplicate identifiers as separate groups inside one aggregate', () => {
     const html = renderResult([
       duplicate([mod('Mod A'), mod('Installed One', 'installed')], ['id_one']),
       duplicate([mod('Mod B'), mod('Installed Two', 'installed')], ['id_two']),
     ]);
 
-    expect(html.match(/data-kind="duplicate"/g)).toHaveLength(2);
-    expect(html.match(/Several mods use the same internal identifier/g)).toHaveLength(2);
+    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
+    expect(html.match(/data-kind="duplicate"/g)).toBeNull();
+    expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
     expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
+    expect(html).toContain('Group 1 · 2 mods');
+    expect(html).toContain('Group 2 · 2 mods');
     expect(html).toContain('Mod A');
     expect(html).toContain('Mod B');
     expect(html).not.toContain('id_one');
     expect(html).not.toContain('id_two');
+  });
+
+  it('renders ten duplicate groups as one summary with all groups in details', () => {
+    const groups = Array.from({ length: 10 }, (_, index) => duplicate([
+      mod(`Mod ${index}`),
+      mod(`Installed ${index}`, 'installed'),
+    ], [`internal_${index}`]));
+    const html = renderResult(groups);
+
+    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
+    expect(html.match(/Internal identifier matches \(10\)/g)).toHaveLength(1);
+    expect(html.match(/The Minecraft loader uses this identifier to tell mods apart\./g)).toHaveLength(1);
+    expect(html.match(/Group \d+ · 2 mods/g)).toHaveLength(10);
+    for (let index = 0; index < 10; index += 1) {
+      expect(html).toContain(`Mod ${index}`);
+      expect(html).toContain(`Installed ${index}`);
+      expect(html).not.toContain(`internal_${index}`);
+    }
+    expect(html).toContain('+17');
+  });
+
+  it('does not count repeated copies of the same duplicate group twice', () => {
+    const shared = [mod('Mod A'), mod('Mod B', 'installed')];
+    const html = renderResult([
+      duplicate(shared, ['same_id']),
+      duplicate([...shared].reverse(), ['same_id']),
+      duplicate(shared, ['same_id']),
+      duplicate([mod('Mod C'), mod('Mod D', 'installed')], ['other_id']),
+    ]);
+
+    expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
+    expect(html.match(/Group \d+ · 2 mods/g)).toHaveLength(2);
+    expect(html.match(/Mod A/g)).not.toBeNull();
+    expect(html).not.toContain('same_id');
+    expect(html).not.toContain('other_id');
+  });
+
+  it('lists every participant once in the aggregate summary', () => {
+    const html = renderResult([
+      duplicate([mod('Fabric API'), mod('Sodium')], ['id_one']),
+      duplicate([mod('Fabric API'), mod('Mod Menu')], ['id_two']),
+    ]);
+    const summary = html.match(/content-compatibility-review__duplicates-summary">([\s\S]*?)<\/summary>/)?.[1] ?? '';
+
+    expect(summary.match(/Fabric API/g)).toHaveLength(1);
+    expect(summary).toContain('Fabric API · Sodium · Mod Menu');
   });
 
   it('compacts a long participant list but keeps every name in details', () => {
@@ -254,6 +308,7 @@ describe('InstallCompatibilityResults', () => {
     ]);
 
     expect(html).toContain('Mod A · Mod B · Mod C +2');
+    expect(html).toContain('Group 1 · 5 mods');
     expect(html).toContain('Mod D (1.0) — selected');
     expect(html).toContain('Installed One (1.0) — installed');
   });
@@ -262,7 +317,7 @@ describe('InstallCompatibilityResults', () => {
     const html = renderResult([duplicate([mod('Mod A'), mod('Mod B', 'installed')], ['id'])]);
     expect(html).toContain('data-status="potential"');
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('Several mods use the same internal identifier');
+    expect(html).toContain('Internal identifier matches (1)');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
   });
@@ -277,9 +332,39 @@ describe('InstallCompatibilityResults', () => {
     })]);
 
     expect(html).toContain('Incompatible with Mod B');
-    expect(html).toContain('Mod A and Mod B are marked as incompatible.');
+    expect(html).toContain('Mod A is marked as incompatible with Mod B.');
     expect(html).toContain('Both Mod A and Mod B are selected for installation and are marked as incompatible.');
     expect(html).toContain('type="checkbox"');
+  });
+
+  it('shows every incompatibility target in the title and short text', () => {
+    const html = renderResult([pre({
+      kind: 'incompatibility',
+      reason: 'declared_incompatibility',
+      source: mod('More Culling', 'installed'),
+      related: [mod('Sodium', 'candidate'), mod('Voxy', 'installed')],
+      participants: [mod('More Culling', 'installed'), mod('Sodium', 'candidate'), mod('Voxy', 'installed')],
+      requirement: null,
+    })]);
+
+    expect(html).toContain('Incompatible with several mods');
+    expect(html).toContain('More Culling is marked as incompatible with Sodium, Voxy.');
+    expect(html).toContain('More Culling · Sodium · Voxy');
+    expect(html).not.toContain('Incompatible with Sodium');
+  });
+
+  it('does not add unrelated participants to an incompatibility row', () => {
+    const html = renderResult([pre({
+      kind: 'incompatibility',
+      reason: 'declared_incompatibility',
+      source: mod('More Culling', 'installed'),
+      related: [mod('Sodium', 'candidate')],
+      participants: [mod('More Culling', 'installed'), mod('Sodium', 'candidate'), mod('Voxy', 'installed')],
+      requirement: null,
+    })]);
+
+    expect(html).toContain('More Culling · Sodium');
+    expect(html).not.toContain('Voxy');
   });
 
   it('describes a potential incompatibility as unconfirmed', () => {
@@ -482,7 +567,7 @@ describe('InstallCompatibilityResults', () => {
     ], false);
 
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('Several mods use the same internal identifier');
+    expect(html).toContain('Internal identifier matches (1)');
     expect(html).not.toContain('content-compatibility-review__unknown');
     expect(html).not.toContain('Could not verify compatibility with other mods');
     expect(html.match(/Not Enough Animations/g)).toHaveLength(2); // summary + role row

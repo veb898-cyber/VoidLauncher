@@ -82,15 +82,21 @@ function issueTitle(group: PresentedCompatibilityFinding, t: ReturnType<typeof u
       return t('content.install_compat_title_duplicate');
     case 'missingDependency':
       return t('content.install_compat_title_missing_unknown');
-    case 'incompatibility':
-      if (target) {
-        return t(group.presentationStatus === 'potential'
-          ? 'content.install_compat_title_incompatibility_potential_target'
-          : 'content.install_compat_title_incompatibility_target', { target: target.name });
+    case 'incompatibility': {
+      const multiple = group.related.length > 1;
+      if (group.presentationStatus === 'potential') {
+        return multiple
+          ? t('content.install_compat_title_incompatibility_potential_multiple')
+          : target
+            ? t('content.install_compat_title_incompatibility_potential_target', { target: target.name })
+            : t('content.install_compat_title_potential');
       }
-      return t(group.presentationStatus === 'potential'
-        ? 'content.install_compat_title_potential'
-        : 'content.install_compat_title_incompatibility');
+      return multiple
+        ? t('content.install_compat_title_incompatibility_multiple')
+        : target
+          ? t('content.install_compat_title_incompatibility_target', { target: target.name })
+          : t('content.install_compat_title_incompatibility');
+    }
     case 'loader':
       return t(group.presentationStatus === 'potential'
         ? 'content.install_compat_title_loader_potential'
@@ -126,12 +132,13 @@ function issueShort(group: PresentedCompatibilityFinding, t: ReturnType<typeof u
         ? 'content.install_compat_missing_dependency_potential_short'
         : 'content.install_compat_missing_dependency_short', { source: group.source?.name ?? '' });
     case 'incompatibility':
-      if (!group.source || !target) return null;
-      return t(group.presentationStatus === 'potential'
-        ? 'content.install_compat_incompatibility_potential_short'
-        : 'content.install_compat_incompatibility_short', {
+      if (!group.source || group.related.length === 0) return null;
+      if (group.presentationStatus === 'potential') {
+        return t('content.install_compat_incompatibility_potential_short');
+      }
+      return t('content.install_compat_incompatibility_short_targets', {
         source: group.source.name,
-        target: target.name,
+        targets: group.related.map((mod) => mod.name).join(', '),
       });
     case 'loader':
       return t(group.presentationStatus === 'potential'
@@ -311,6 +318,38 @@ function UnknownSummary({ groups }: { groups: PresentedCompatibilityFinding[] })
   </details>;
 }
 
+function DuplicateAggregate({ groups }: { groups: PresentedCompatibilityFinding[] }) {
+  const t = useT();
+  const names = [...new Set(groups.flatMap((group) =>
+    group.participants.map((mod) => mod.name.trim()).filter(Boolean)))];
+  return <details className="content-compatibility-review__duplicates" data-kind="duplicate-aggregate">
+    <summary className="content-compatibility-review__issue-summary content-compatibility-review__duplicates-summary">
+      <span className="content-compatibility-review__issue-marker" aria-hidden="true" />
+      <span className="content-compatibility-review__issue-text">
+        <strong>{t('content.install_compat_duplicate_aggregate_title', { count: String(groups.length) })}</strong>
+        {names.length > 0 && <span className="content-compatibility-review__issue-mods">{compactNames(names)}</span>}
+        <span className="content-compatibility-review__issue-short">
+          {t('content.install_compat_duplicate_aggregate_short')}
+        </span>
+      </span>
+      <ChevronDown className="content-compatibility-review__issue-chevron" size={14} aria-hidden="true" />
+    </summary>
+    <div className="content-compatibility-review__duplicates-details">
+      <p>{t('content.install_compat_duplicate_explanation')}</p>
+      {groups.map((group, index) => {
+        const count = new Set(group.participants.map((mod) => mod.name.trim()).filter(Boolean)).size;
+        return <section key={group.id} className="content-compatibility-review__duplicate-group">
+          <h5>{t('content.install_compat_duplicate_group_title', {
+            index: String(index + 1),
+            count: String(count),
+          })}</h5>
+          <ParticipantList mods={group.participants} />
+        </section>;
+      })}
+    </div>
+  </details>;
+}
+
 export function InstallCompatibilityResults({
   preInstallComplete,
   preInstallFindings,
@@ -336,6 +375,8 @@ export function InstallCompatibilityResults({
   const dependencyInfo = visibleFindings.filter((finding) =>
     finding.presentationStatus === 'confirmed' && finding.kind === 'missingDependency');
   const potentialProblems = visibleFindings.filter((finding) => finding.presentationStatus === 'potential');
+  const duplicateProblems = potentialProblems.filter((finding) => finding.kind === 'duplicate');
+  const otherPotentialProblems = potentialProblems.filter((finding) => finding.kind !== 'duplicate');
   const unknownProblems = usefulUnknownFindings(visibleFindings);
 
   return <section className="content-compatibility-review" data-status={status} aria-label={statusText}>
@@ -359,10 +400,8 @@ export function InstallCompatibilityResults({
 
     {potentialProblems.length > 0 && <section className="content-compatibility-review__group" aria-label={t('content.install_compat_group_potential')}>
       <h4>{t('content.install_compat_group_potential')}</h4>
-      {potentialProblems.some((group) => group.kind === 'duplicate') && <p className="content-compatibility-review__section-note">
-        {t('content.install_compat_duplicate_explanation')}
-      </p>}
-      {potentialProblems.map((group) => <IssueGroup key={group.id} group={group} />)}
+      {duplicateProblems.length > 0 && <DuplicateAggregate groups={duplicateProblems} />}
+      {otherPotentialProblems.map((group) => <IssueGroup key={group.id} group={group} />)}
     </section>}
 
     {unknownProblems.length > 0 && <UnknownSummary groups={unknownProblems} />}
