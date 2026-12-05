@@ -86,6 +86,9 @@ export async function startProvider() {
     server.listen(0, '127.0.0.1', resolve);
   });
   const port = server.address().port;
+  // A fixture-setup failure before withApp() must not keep the Node test
+  // process alive forever; cleanup still closes the server normally.
+  server.unref();
   const origin = `http://127.0.0.1:${port}`;
   const baseUrl = `${origin}/v2`;
 

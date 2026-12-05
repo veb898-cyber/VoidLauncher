@@ -24,8 +24,10 @@ import {
   type ProviderId,
   type ProviderProject,
   type ProviderRequestToken,
+  type ProviderSearchPage,
   type ProviderVersion,
 } from '../../lib/contentProviders';
+import { usePagedCatalog, type CatalogPageRequest } from '../../hooks/usePagedCatalog';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { batchImportToastType } from '../../lib/localImport';
 import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
@@ -69,6 +71,8 @@ import { installCompletionAction, returnToInstalledContent } from '../../lib/con
 import { selectionSignatureOf } from '../../lib/installSelectionSignature';
 
 type Hit = ProviderProject;
+
+const catalogHitId = (hit: Hit): string => hit.project_id;
 
 /** Unique per install attempt, echoed by the backend on every progress event. */
 let installRequestSeq = 0;
@@ -186,9 +190,8 @@ const normalizeName = (s: string) => s.toLowerCase().replace(/[-_]+/g, ' ').repl
 export function ContentBrowser({ instanceName, contentType, mcVersion, loader, onClose, onInstalled, installedProjectIds }: Props) {
   const t = useT();
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<Hit[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [popular, setPopular] = useState<Hit[]>([]);
+  /** Debounced query that the search pager actually requests. */
+  const [activeQuery, setActiveQuery] = useState('');
   const [selected, setSelected] = useState<Hit | null>(null);
   const [modDetail, setModDetail] = useState<any>(null);
   const mdBodyRef = useRef<HTMLDivElement | null>(null);
@@ -254,15 +257,10 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   } | null>(null);
   const batchFileMapRef = useRef(new Map<string, { key: string; fileName: string; size?: number }>());
   const installBusyRef = useRef(false);
-  const [popularOffset, setPopularOffset] = useState(0);
-  const [resultsOffset, setResultsOffset] = useState(0);
-  const [hasMorePopular, setHasMorePopular] = useState(true);
-  const [hasMoreResults, setHasMoreResults] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [versionLimit, setVersionLimit] = useState(20);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const versionSentinelRef = useRef<HTMLDivElement | null>(null);
   const PAGE_SIZE = 50;
+  const [versionLimit, setVersionLimit] = useState(20);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const setPending = useBrowserGuardStore((s) => s.setPending);
   // Dependency-resolution output for the current selection: conflicts block
@@ -423,17 +421,19 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setProviderId(next);
   }, [contentType]);
 
+  // Sequence guards for async detail/selection responses. The catalog pager
+  // owns its own generation counters.
+  const detailReqRef = useRef(0);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Switching catalog: drop everything keyed by the old provider (ids,
-  // selections, resolved plan) and start a fresh popular list. The reload
-  // itself happens through loadPopular's own effect (providerId is a dep).
+  // selections, resolved plan) and reset both catalog generations. The pager
+  // reloads itself when providerId/contentType changes.
   useEffect(() => {
-    ++popularReqRef.current;
-    ++searchReqRef.current;
     ++resolveReqRef.current;
     ++detailReqRef.current;
     setQuery('');
-    setResults([]);
-    setPopular([]);
+    setActiveQuery('');
     setSelected(null);
     setVersions([]);
     setModDetail(null);
@@ -442,13 +442,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setConflicts([]);
     setUnresolved([]);
     setResolving(false);
-    setResultsOffset(0);
-    setPopularOffset(0);
-    setHasMoreResults(true);
-    setHasMorePopular(true);
     setSubView('search');
-    setLoading(false);
-    setLoadingMore(false);
     downloadCardsRef.current = {};
     setDownloadCards({});
     setDownloadSummary(null);
@@ -458,22 +452,11 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setAutoFix(null);
     setAutoFixError(null);
     versionCacheRef.current = {};
-    hadSearchRef.current = false;
   }, [contentType, providerId, commitSelectedItems]);
-
-  // Sequence guards: a slow response from an outdated request (fast sort /
-  // filter switching) must never overwrite fresher results.
-  const popularReqRef = useRef(0);
-  const searchReqRef = useRef(0);
-  const detailReqRef = useRef(0);
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hadSearchRef = useRef(false);
 
   // A filter change rebuilds the results list, so the open description must
   // close with it: the project may not be part of the new results, and a late
-  // detail response must not re-open the pane on top of a fresh list. The
-  // provider switch has its own reset above; search resets it in
-  // `runSearch`/`resetToPopular`.
+  // detail response must not re-open the pane on top of a fresh list.
   useEffect(() => {
     ++detailReqRef.current;
     setSelected(null);
@@ -481,156 +464,83 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setVersions([]);
     setLoadingDetail(false);
     setVersionLimit(20);
-  }, [sortMode, contentType, mcVersion, loader]);
+  }, [sortMode, contentType, mcVersion, loader, activeQuery]);
 
-  const loadPopular = useCallback(async () => {
-    const reqId = ++popularReqRef.current;
-    setLoading(true);
-    setPopular([]);
-    setPopularOffset(0);
-    setHasMorePopular(true);
-    try {
-      const base = { projectType: contentType, mcVersion: mcVersion ?? null, loader: versionLoader, offset: 0, limit: PAGE_SIZE, index: sortIndex };
-      let res = await provider.popular(base);
-      if (reqId !== popularReqRef.current) return;
-      if (emulateOldest) {
-        const total = Math.max(res.total_hits ?? 0, 0);
-        const lastOffset = Math.max(0, total - PAGE_SIZE);
-        const page = lastOffset > 0
-          ? await provider.popular({ ...base, offset: lastOffset })
-          : res;
-        if (reqId !== popularReqRef.current) return;
-        const hits: Hit[] = [...((page.hits as Hit[]) || [])].reverse();
-        setPopular(hits);
-        setPopularOffset(Math.max(0, lastOffset - PAGE_SIZE));
-        setHasMorePopular(lastOffset > 0);
-      } else {
-        const hits: Hit[] = res.hits || [];
-        setPopular(hits);
-        setPopularOffset(hits.length);
-        setHasMorePopular(hits.length >= PAGE_SIZE);
-      }
-    } catch { }
-    if (reqId === popularReqRef.current) setLoading(false);
-  }, [contentType, mcVersion, versionLoader, sortIndex, emulateOldest, providerId]);
+  const fetchCatalogPage = useCallback(
+    (
+      request: CatalogPageRequest,
+      offset: number,
+      limit: number,
+    ): Promise<ProviderSearchPage> => {
+      const params = {
+        projectType: request.projectType,
+        mcVersion: request.mcVersion,
+        loader: request.loader,
+        index: request.index,
+        offset,
+        limit,
+      };
+      return request.mode === 'search'
+        ? provider.search(request.query, params)
+        : provider.popular(params);
+    },
+    [provider],
+  );
 
-  const popularOffsetRef = useRef(0);
-  popularOffsetRef.current = popularOffset;
-
-  const loadMorePopular = useCallback(async () => {
-    if (!hasMorePopular || loadingMore) return;
-    const reqId = popularReqRef.current;
-    setLoadingMore(true);
-    const offset = popularOffsetRef.current;
-    try {
-      const res = await provider.popular({ projectType: contentType, mcVersion: mcVersion ?? null, loader: versionLoader, offset, limit: PAGE_SIZE, index: sortIndex });
-      if (reqId !== popularReqRef.current) { setLoadingMore(false); return; }
-      const raw: Hit[] = res.hits || [];
-      const hits: Hit[] = emulateOldest ? [...raw].reverse() : raw;
-      setPopular((prev) => {
-        const seen = new Set(prev.map((h) => h.project_id));
-        const fresh = hits.filter((h) => !seen.has(h.project_id));
-        return [...prev, ...fresh];
-      });
-      if (emulateOldest) {
-        const next = offset - PAGE_SIZE;
-        setPopularOffset(Math.max(0, next));
-        setHasMorePopular(offset > 0);
-      } else {
-        setPopularOffset(offset + hits.length);
-        setHasMorePopular(hits.length >= PAGE_SIZE);
-      }
-    } catch { }
-    setLoadingMore(false);
-  }, [contentType, mcVersion, versionLoader, hasMorePopular, loadingMore, sortIndex, emulateOldest, providerId]);
-
-  useEffect(() => { loadPopular(); }, [loadPopular]);
-
-  const resetToPopular = useCallback(() => {
-    // Clearing the search must return to the default "popular" list;
-    // otherwise stale results would keep being displayed.
-    hadSearchRef.current = false;
-    ++searchReqRef.current;
-    setResults([]);
-    setResultsOffset(0);
-    setHasMoreResults(true);
-    setSelected(null);
-    loadPopular();
-  }, [loadPopular]);
-
-  const runSearch = useCallback(async (rawQuery: string) => {
-    const q = rawQuery.trim();
-    if (!q) {
-      resetToPopular();
-      return;
-    }
-    hadSearchRef.current = true;
-    const reqId = ++searchReqRef.current;
-    setLoading(true);
-    setResults([]);
-    setResultsOffset(0);
-    setHasMoreResults(true);
-    setSelected(null);
-    try {
-      const base = { query: q, projectType: contentType, mcVersion: mcVersion ?? null, loader: versionLoader, offset: 0, limit: PAGE_SIZE, index: sortIndex };
-      let res = await provider.search(q, base);
-      if (reqId !== searchReqRef.current) return;
-      if (emulateOldest) {
-        const total = Math.max(res.total_hits ?? 0, 0);
-        const lastOffset = Math.max(0, total - PAGE_SIZE);
-        const page = lastOffset > 0
-          ? await provider.search(q, { ...base, offset: lastOffset })
-          : res;
-        if (reqId !== searchReqRef.current) return;
-        const hits: Hit[] = [...((page.hits as Hit[]) || [])].reverse();
-        setResults(hits);
-        setResultsOffset(Math.max(0, lastOffset - PAGE_SIZE));
-        setHasMoreResults(lastOffset > 0);
-      } else {
-        const hits: Hit[] = res.hits || [];
-        setResults(hits);
-        setResultsOffset(hits.length);
-        setHasMoreResults(hits.length >= PAGE_SIZE);
-      }
-    } catch (e: any) { addToast(t('content.search_error', { error: e.toString() }), 'error'); }
-    if (reqId === searchReqRef.current) setLoading(false);
-  }, [contentType, mcVersion, versionLoader, sortIndex, emulateOldest, provider, resetToPopular, t]);
+  const catalogBase = {
+    projectType: contentType,
+    mcVersion: mcVersion ?? null,
+    loader: versionLoader,
+    index: sortIndex,
+    providerId,
+    reverse: emulateOldest,
+  };
+  const popularCatalog = usePagedCatalog<Hit>({
+    request: { ...catalogBase, mode: 'popular', query: '' },
+    enabled: activeQuery.length === 0,
+    pageSize: PAGE_SIZE,
+    fetchPage: fetchCatalogPage,
+    itemId: catalogHitId,
+  });
+  const searchCatalog = usePagedCatalog<Hit>({
+    request: { ...catalogBase, mode: 'search', query: activeQuery },
+    enabled: activeQuery.length > 0,
+    pageSize: PAGE_SIZE,
+    fetchPage: fetchCatalogPage,
+    itemId: catalogHitId,
+  });
+  // A non-empty active query must never fall back to the popular list: zero
+  // matches has to say "nothing found" instead of showing popular mods.
+  const activeCatalog = activeQuery.length > 0 ? searchCatalog : popularCatalog;
+  const displayHits = activeCatalog.items;
+  const loading = activeCatalog.loading;
+  const loadingMore = activeCatalog.loadingMore;
 
   const handleSearch = () => {
     if (searchTimerRef.current !== null) {
       clearTimeout(searchTimerRef.current);
       searchTimerRef.current = null;
     }
-    if (!query.trim()) {
-      resetToPopular();
-    } else {
-      void runSearch(query);
-    }
+    setActiveQuery(query.trim());
   };
 
-  // Keep the debounce effect keyed to the text alone: sort/provider changes
-  // already trigger their own immediate reload and must not reschedule it.
-  const runSearchRef = useRef(runSearch);
-  runSearchRef.current = runSearch;
-  const resetToPopularRef = useRef(resetToPopular);
-  resetToPopularRef.current = resetToPopular;
-
   // Search-as-you-type: one request after a short pause, not one per key.
-  // Every query change invalidates an in-flight request immediately, so a
-  // slow reply for the previous text cannot flash over the current field.
+  // The pager's request generation is bumped immediately when activeQuery
+  // changes, so a slow reply for the previous text can never overwrite the
+  // new list.
   useEffect(() => {
     if (searchTimerRef.current !== null) {
       clearTimeout(searchTimerRef.current);
       searchTimerRef.current = null;
     }
-    if (!query.trim()) {
-      if (hadSearchRef.current) resetToPopularRef.current();
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setActiveQuery('');
       return;
     }
-    ++searchReqRef.current;
     searchTimerRef.current = setTimeout(() => {
       searchTimerRef.current = null;
-      void runSearchRef.current(query);
+      setActiveQuery(trimmed);
     }, 450);
     return () => {
       if (searchTimerRef.current !== null) {
@@ -640,59 +550,33 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     };
   }, [query]);
 
-  const resultsOffsetRef = useRef(0);
-  resultsOffsetRef.current = resultsOffset;
-
-  const loadMoreResults = useCallback(async () => {
-    if (!hasMoreResults || loadingMore || !query.trim()) return;
-    const reqId = searchReqRef.current;
-    setLoadingMore(true);
-    const offset = resultsOffsetRef.current;
-    try {
-      const res = await provider.search(query, { projectType: contentType, mcVersion: mcVersion ?? null, loader: versionLoader, offset, limit: PAGE_SIZE, index: sortIndex });
-      if (reqId !== searchReqRef.current) { setLoadingMore(false); return; }
-      const raw: Hit[] = res.hits || [];
-      const hits: Hit[] = emulateOldest ? [...raw].reverse() : raw;
-      setResults((prev) => {
-        const seen = new Set(prev.map((h) => h.project_id));
-        const fresh = hits.filter((h) => !seen.has(h.project_id));
-        return [...prev, ...fresh];
-      });
-      if (emulateOldest) {
-        const next = offset - PAGE_SIZE;
-        setResultsOffset(Math.max(0, next));
-        setHasMoreResults(offset > 0);
-      } else {
-        setResultsOffset(offset + hits.length);
-        setHasMoreResults(hits.length >= PAGE_SIZE);
-      }
-    } catch { }
-    setLoadingMore(false);
-  }, [contentType, mcVersion, versionLoader, query, hasMoreResults, loadingMore, sortIndex, emulateOldest, providerId]);
-
-  const prevSortModeRef = useRef(sortMode);
-  useEffect(() => {
-    if (prevSortModeRef.current === sortMode) return;
-    prevSortModeRef.current = sortMode;
-    if (query.trim()) handleSearch(); else loadPopular();
-  }, [sortMode]);
-
+  // Re-observe after every page: a fast response may resolve before the
+  // loadingMore render commits, and IntersectionObserver only fires on a
+  // threshold change. Recreating it re-checks the sentinel, so a still-visible
+  // sentinel cannot strand the list after the first page.
+  const activeLoadMore = activeCatalog.loadMore;
   useEffect(() => {
     const el = sentinelRef.current;
     if (!el) return;
-    const obs = new IntersectionObserver((entries) => {
-      const entry = entries[0];
-      if (!entry.isIntersecting) return;
-      if (loading || loadingMore) return;
-      if (query.trim().length > 0) {
-        loadMoreResults();
-      } else {
-        loadMorePopular();
-      }
-    }, { rootMargin: '200px' });
+    const root = el.closest('.content-catalog');
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) activeLoadMore();
+      },
+      { root, rootMargin: '200px' },
+    );
     obs.observe(el);
     return () => obs.disconnect();
-  }, [loading, loadingMore, query, loadMoreResults, loadMorePopular]);
+  }, [
+    activeLoadMore,
+    activeCatalog.loadedPages,
+    activeCatalog.hasMore,
+    activeCatalog.loading,
+    activeCatalog.loadingMore,
+    activeCatalog.error,
+    activeQuery,
+    subView,
+  ]);
 
   // Version infinite scroll: load 20 more when reaching the bottom of the version list
   useEffect(() => {
@@ -1290,11 +1174,6 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     }
     return items;
   };
-
-  // A non-empty query must never fall back to the popular list: zero matches
-  // has to say "nothing found" instead of silently showing popular mods as if
-  // they were the search results.
-  const displayHits = query.trim().length > 0 ? results : popular;
 
   const renderMarkdown = (text: string): string => renderMarkdownToHtml(text, providerId);
 
@@ -1907,7 +1786,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         {/* Results list */}
         <div className="content-catalog" style={{ flex: selected ? '0 0 38%' : '1', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
           {loading && <ResultListSkeleton variant="row" rows={5} />}
-          {!loading && sortHits(displayHits).length === 0 && (
+          {!loading && !activeCatalog.error && sortHits(displayHits).length === 0 && (
             <EmptyState compact icon={<Package size={24} />} title={t('content.empty_results', { label: label.toLowerCase() })} />
           )}
           {sortHits(displayHits).map((hit) => {
@@ -1943,6 +1822,32 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               </div>
             );
           })}
+          {activeCatalog.error && (
+            <div
+              role="alert"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 'var(--space-sm)',
+                padding: '10px 12px',
+                border: '1px solid var(--warning)',
+                background: 'hsla(35, 90%, 55%, 0.08)',
+                borderRadius: 'var(--radius-md)',
+                color: 'var(--warning)',
+                fontSize: 'var(--font-size-sm)',
+              }}
+            >
+              <AlertTriangle size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ flex: 1, minWidth: 0 }}>
+                {t(displayHits.length === 0 ? 'content.load_error' : 'content.load_more_error', {
+                  error: activeCatalog.error,
+                })}
+              </span>
+              <Button size="sm" variant="secondary" onClick={activeCatalog.retry} style={{ flexShrink: 0 }}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          )}
           <div ref={sentinelRef} style={{ height: 1 }} />
           {loadingMore && (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, color: 'var(--text-tertiary)' }}>

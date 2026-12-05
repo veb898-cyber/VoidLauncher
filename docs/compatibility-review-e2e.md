@@ -46,8 +46,10 @@ runner): WebView2 150+ ignores `WEBVIEW2_*` argument overrides there, so the
 environment-variable route alone would expose no CDP endpoint. WebView2 writes
 the chosen port to `EBWebView/DevToolsActivePort`, which the harness reads.
 
-E2E builds also skip loading the user's Windows Credential Manager account. No
-real account, game installation, instance or provider API is used.
+E2E builds use a no-op credential store, so the Windows Credential Manager is
+never read or written. The automatic GitHub updater check and the
+installer-language registry lookup are also short-circuited in E2E. No real
+account, game installation, instance or provider API is used.
 
 Each scenario gets:
 
@@ -124,7 +126,8 @@ separate data directory, WebView2 profile and single-instance mutex.
 ## CI
 
 `.github/workflows/e2e.yml` runs on Windows for pull requests to `main` that
-touch `src/`, `src-tauri/`, `e2e/`, package files or the workflow. It:
+touch the frontend, `src-tauri/`, `e2e/`, build config, package files, docs or
+the workflow. It:
 
 1. installs Node/Rust and caches Cargo;
 2. verifies the WebView2 runtime is present;
@@ -142,9 +145,10 @@ On failure the harness writes to `e2e-artifacts/<scenario>/` where applicable:
 - `failure.png` — WebView2 screenshot when the app reached the UI;
 - `launcher.log` — application log from the isolated data directory;
 - `process.log` — child stdout/stderr when the app was launched;
-- `launch.log` — launch diagnostics when CDP never became reachable;
-- `processes.txt` — WebView2/launcher process list captured after a launch
-  failure;
+- `launch.log` — launch/stop diagnostics when CDP never became reachable or the
+  app process did not exit;
+- `processes.txt` — WebView2/launcher process list captured after a launch or
+  stop failure;
 - `provider.log` — provider requests made by the application.
 
 Success runs for scenario E also write `E1-collapsed.png`,

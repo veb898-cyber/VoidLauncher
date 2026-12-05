@@ -7,10 +7,8 @@ import { connectCdp } from './cdp.mjs';
 
 const E2E_FEATURE_MARKER = Buffer.from('VOIDLAUNCHER_E2E_DATA_DIR');
 const E2E_DEBUG_MARKER = Buffer.from('--remote-debugging-port=0');
-let verifiedExecutable = null;
 
 function assertE2eBuild(exe) {
-  if (verifiedExecutable === exe) return;
   const bytes = readFileSync(exe);
   if (!bytes.includes(E2E_FEATURE_MARKER) || !bytes.includes(E2E_DEBUG_MARKER)) {
     throw new Error(
@@ -18,7 +16,6 @@ function assertE2eBuild(exe) {
       + 'Run npm run test:e2e:build (another cargo build may have overwritten it).',
     );
   }
-  verifiedExecutable = exe;
 }
 
 export function appExecutable() {
@@ -164,7 +161,22 @@ export async function launchApp({ dataDir, modrinthApi, rootDir, artifactDir }) 
             await new Promise((resolveWait) => setTimeout(resolveWait, 100));
           }
           if (!exited) {
-            console.warn(`[e2e] launcher process ${child.pid} did not exit after taskkill`);
+            const message = `launcher process ${child.pid} did not exit after taskkill`;
+            try {
+              writeLaunchDiagnostics({
+                artifactDir,
+                rootDir,
+                dataDir,
+                webviewData,
+                stdout,
+                stderr,
+                exitCode,
+                spawnError: spawnError?.message,
+              });
+            } catch {
+              // Keep the original stop error.
+            }
+            throw new Error(message);
           }
         }
       },
@@ -203,12 +215,24 @@ export async function launchApp({ dataDir, modrinthApi, rootDir, artifactDir }) 
 }
 
 function killTree(child) {
-  if (!child.pid) return;
+  if (!child.pid) return false;
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
-    return;
+    const result = spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+    if (result.error || result.status !== 0) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // The wait/stop path will report a process that survives.
+      }
+      return false;
+    }
+    return true;
   }
-  child.kill('SIGKILL');
+  try {
+    return child.kill('SIGKILL');
+  } catch {
+    return false;
+  }
 }
 
 export function collectArtifacts({ dataDir, artifactDir, app }) {

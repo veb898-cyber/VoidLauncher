@@ -1588,6 +1588,9 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     subfolder === 'resourcepacks' && selectedItems.length === 1 && selectedItems[0].enabled
       ? activeResourcePacks.findIndex((it) => it.filename === selectedItems[0].filename)
       : -1;
+  const resourcePackMoveUpDisabled = reordering || selectedResourcePackPos <= 0;
+  const resourcePackMoveDownDisabled =
+    reordering || selectedResourcePackPos < 0 || selectedResourcePackPos >= activeResourcePacks.length - 1;
   const compatTarget = useMemo(
     () => [mcVersion ? `MC ${mcVersion}` : '', loader && loader !== 'Vanilla' ? loader : ''].filter(Boolean).join(' / '),
     [mcVersion, loader]
@@ -1793,26 +1796,56 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
           <>
             <div style={{ height: 1, background: 'var(--surface-border)', margin: '4px 0' }} />
             <div style={{ display: 'flex', gap: 4 }}>
-              <Button
-                size="sm"
-                variant="ghost"
-                style={{ flex: 1, minWidth: 0, whiteSpace: 'normal' }}
-                disabled={reordering || selectedResourcePackPos <= 0}
-                onClick={() => moveResourcePack(selectedItems[0], 'up')}
-                title={t('manager.move_up')}
-              >
-                <ChevronUp size={14} style={{ flexShrink: 0 }} /> {t('manager.move_up')}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                style={{ flex: 1, minWidth: 0, whiteSpace: 'normal' }}
-                disabled={reordering || selectedResourcePackPos >= activeResourcePacks.length - 1}
-                onClick={() => moveResourcePack(selectedItems[0], 'down')}
-                title={t('manager.move_down')}
-              >
-                <ChevronDown size={14} style={{ flexShrink: 0 }} /> {t('manager.move_down')}
-              </Button>
+              <Tooltip content={t('manager.move_up_priority')}>
+                <span
+                  style={{
+                    display: 'flex',
+                    flex: 1,
+                    minWidth: 0,
+                    cursor: resourcePackMoveUpDisabled ? 'not-allowed' : undefined,
+                  }}
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      whiteSpace: 'normal',
+                      pointerEvents: resourcePackMoveUpDisabled ? 'none' : undefined,
+                    }}
+                    disabled={resourcePackMoveUpDisabled}
+                    onClick={() => moveResourcePack(selectedItems[0], 'up')}
+                  >
+                    <ChevronUp size={14} style={{ flexShrink: 0 }} /> {t('manager.move_up')}
+                  </Button>
+                </span>
+              </Tooltip>
+              <Tooltip content={t('manager.move_down_priority')}>
+                <span
+                  style={{
+                    display: 'flex',
+                    flex: 1,
+                    minWidth: 0,
+                    cursor: resourcePackMoveDownDisabled ? 'not-allowed' : undefined,
+                  }}
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      whiteSpace: 'normal',
+                      pointerEvents: resourcePackMoveDownDisabled ? 'none' : undefined,
+                    }}
+                    disabled={resourcePackMoveDownDisabled}
+                    onClick={() => moveResourcePack(selectedItems[0], 'down')}
+                  >
+                    <ChevronDown size={14} style={{ flexShrink: 0 }} /> {t('manager.move_down')}
+                  </Button>
+                </span>
+              </Tooltip>
             </div>
           </>
         )}

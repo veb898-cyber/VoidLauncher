@@ -24,6 +24,14 @@ describe('moveActiveContent', () => {
     ]);
   });
 
+  it('moving a pack up raises its priority in the on-disk order', () => {
+    const items = [pack('High.zip'), pack('Low.zip')];
+    const moved = moveActiveContent(items, 'Low.zip', 'up');
+    expect(moved?.map((item) => item.filename)).toEqual(['Low.zip', 'High.zip']);
+    // options.txt is low -> high priority, so the moved pack must now be last.
+    expect(resourcePacksOptionsOrder(moved ?? [])).toEqual(['High.zip', 'Low.zip']);
+  });
+
   it('returns null at the edges, for disabled items, and for unknown names', () => {
     const items = [pack('A.zip'), pack('B.zip'), pack('C.zip', false)];
 
