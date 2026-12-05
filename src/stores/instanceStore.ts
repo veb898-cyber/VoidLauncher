@@ -72,6 +72,8 @@ export interface InstanceSetupState {
 }
 
 export interface Instance {
+  /** Stable backend identity; survives renames and is never reused. */
+  id: string;
   name: string;
   mc_version: string;
   loader: 'Vanilla' | 'Fabric' | 'Forge' | 'NeoForge';

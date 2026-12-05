@@ -126,11 +126,14 @@ pub async fn cmd_list_instances(
     tauri::async_runtime::spawn_blocking(move || {
         let mut insts =
             instances::list_instance_summaries(&instances_dir).map_err(|e| e.to_string())?;
-        let playtime_map = playtime::load_playtime(&data_dir);
+        let known: Vec<instances::Instance> = insts
+            .iter()
+            .map(|summary| summary.instance.clone())
+            .collect();
+        let ledger = playtime::load_playtime_for_instances(&data_dir, &known);
         for inst in &mut insts {
-            if let Some(entry) = playtime_map.get(&inst.instance.name) {
-                inst.instance.play_time_seconds = entry.minutes * 60;
-            }
+            inst.instance.play_time_seconds =
+                playtime::minutes_for(&ledger, &inst.instance.id) * 60;
         }
         Ok(insts)
     })
@@ -204,10 +207,13 @@ pub async fn cmd_get_instance(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let mut inst = instances::get_instance(&instances_dir, &name).map_err(|e| e.to_string())?;
-        let playtime_map = playtime::load_playtime(&data_dir);
-        if let Some(entry) = playtime_map.get(&inst.name) {
-            inst.play_time_seconds = entry.minutes * 60;
-        }
+        // Migrate every known instance, not only this one: if the first load
+        // after an upgrade sees one instance, the remaining legacy records
+        // would be frozen as unmatched forever.
+        let known =
+            instances::list_instances(&instances_dir).unwrap_or_else(|_| vec![inst.clone()]);
+        let ledger = playtime::load_playtime_for_instances(&data_dir, &known);
+        inst.play_time_seconds = playtime::minutes_for(&ledger, &inst.id) * 60;
         Ok(inst)
     })
     .await

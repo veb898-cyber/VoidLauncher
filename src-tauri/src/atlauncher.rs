@@ -595,6 +595,7 @@ pub async fn install_atlauncher_pack(
     std::fs::create_dir_all(&mc_dir)?;
 
     let mut instance = Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name: instance_name.to_string(),
         mc_version: detail.minecraft.clone(),
         loader: loader_enum.clone().unwrap_or(LoaderType::Vanilla),

@@ -267,6 +267,12 @@ where
 /// Instance configuration
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Instance {
+    /// Stable identity of this instance. Unlike `name` and the directory it
+    /// is never reused: deleting an instance and creating another one with
+    /// the same display name yields a different id, so per-instance data
+    /// (playtime) cannot leak to the replacement.
+    #[serde(default)]
+    pub id: String,
     /// Unique instance name
     pub name: String,
     /// Minecraft version ID (e.g., "26.1.2")
@@ -319,6 +325,17 @@ pub struct Resolution {
 }
 
 impl Instance {
+    /// Give an instance loaded from pre-id metadata a stable identity.
+    /// Returns `true` when a new id was generated.
+    pub fn ensure_id(&mut self) -> bool {
+        if self.id.trim().is_empty() {
+            self.id = uuid::Uuid::new_v4().to_string();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Create a new instance that inherits the launcher's global memory/GC
     /// defaults. Explicit per-instance overrides are written only when the
     /// user changes them in the editor.
@@ -329,6 +346,7 @@ impl Instance {
         loader_version: Option<String>,
     ) -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             name: name.to_string(),
             mc_version: mc_version.to_string(),
             loader,
@@ -446,6 +464,39 @@ impl Instance {
     }
 }
 
+/// Persist a generated id back to the metadata file an instance was read
+/// from. A write failure is logged but must not hide the instance: the id
+/// stays valid for this run, and the next read will retry the migration.
+///
+/// `expected_contents` is the exact snapshot the caller parsed. If another
+/// operation saved the instance in the meantime, the file no longer matches
+/// and the id write is skipped instead of overwriting that newer save.
+fn ensure_instance_id_at(
+    json_path: &Path,
+    instance: &mut Instance,
+    expected_contents: Option<&str>,
+) {
+    if !instance.ensure_id() {
+        return;
+    }
+    if let Some(expected) = expected_contents {
+        match std::fs::read_to_string(json_path) {
+            Ok(current) if current == expected => {}
+            _ => return,
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(instance) {
+        if let Err(e) = write_file_atomic(json_path, json.as_bytes()) {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to persist a stable id for instance '{}': {}",
+                instance.name,
+                e
+            );
+        }
+    }
+}
+
 /// List all instances (supports both instance.json and instance.cfg)
 pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
     let mut instances = Vec::new();
@@ -472,7 +523,10 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
         if json_path.exists() {
             match std::fs::read_to_string(&json_path) {
                 Ok(contents) => match serde_json::from_str::<Instance>(&contents) {
-                    Ok(instance) => instances.push(instance),
+                    Ok(mut instance) => {
+                        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
+                        instances.push(instance);
+                    }
                     Err(e) => {
                         tracing::warn!(target: "launcher", "Failed to parse instance at {:?}: {}", json_path, e)
                     }
@@ -598,6 +652,20 @@ pub(crate) fn save_instance_reserved(
         validate_instance_dir_name(prev, "Instance name")?;
     }
 
+    // The id is backend-owned. A save carries the whole metadata object from
+    // the UI, so an older/forged payload must not be able to re-key an
+    // existing instance (that would detach its playtime). Renames keep the
+    // source id; genuinely new instances get one below.
+    let mut instance = instance.clone();
+    if let Some(prev) = old_name {
+        if let Ok(previous) = get_instance(instances_dir, prev) {
+            if !previous.id.trim().is_empty() {
+                instance.id = previous.id;
+            }
+        }
+    }
+    instance.ensure_id();
+
     // Rename directory if name changed
     if let Some(prev) = old_name {
         if prev != instance.name {
@@ -637,10 +705,10 @@ pub(crate) fn save_instance_reserved(
     write_file_atomic(&config_path, json.as_bytes())?;
 
     // Write Prism-compatible instance.cfg
-    write_prism_cfg(instance, instances_dir)?;
+    write_prism_cfg(&instance, instances_dir)?;
 
     // Write Prism-compatible mmc-pack.json
-    write_mmc_pack_json(instance, instances_dir)?;
+    write_mmc_pack_json(&instance, instances_dir)?;
 
     // Write pack.png if instance has an icon
     if let Some(ref icon) = instance.icon {
@@ -800,7 +868,8 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
 
     if json_path.exists() {
         let contents = std::fs::read_to_string(&json_path)?;
-        let instance = serde_json::from_str(&contents)?;
+        let mut instance = serde_json::from_str(&contents)?;
+        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
         return Ok(instance);
     }
 
@@ -878,6 +947,9 @@ pub fn duplicate_instance(
         }
     };
     instance.name = new_name.to_string();
+    // A duplicate is a new lifecycle: it must not inherit the source id or
+    // its playtime, even though it was copied from the same directory tree.
+    instance.id = uuid::Uuid::new_v4().to_string();
     instance.last_played = None;
     instance.play_time_seconds = 0;
     instance.created_at = Utc::now().to_rfc3339();
@@ -3069,6 +3141,7 @@ pub fn parse_prism_cfg(cfg_path: &std::path::Path) -> Option<Instance> {
     let icon_data = read_image_as_base64(&dir.join("pack.png"));
     let now = chrono::Utc::now().to_rfc3339();
     Some(Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name: fields.name.unwrap_or(dir_name),
         mc_version,
         loader,
@@ -3451,6 +3524,7 @@ fn import_prism_pack_into(
     // Parse metadata and save as instance.json (+ Prism-compatible instance.cfg)
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
+        id: uuid::Uuid::new_v4().to_string(),
         name,
         mc_version,
         loader,
@@ -4445,7 +4519,17 @@ fn write_instance_metadata_in_dir(dir: &Path, instance: &Instance) -> Result<()>
 /// This runs on the extracted staging directory, BEFORE the swap, so a
 /// metadata error can no longer destroy the live instance (the old code
 /// swapped first and then tried to roll back, which itself could fail).
-fn sync_restored_instance_name(dir: &Path, target_name: &str) -> Result<()> {
+///
+/// `existing_id` is the id of the live instance being replaced (when it is
+/// still readable). A "replace" restore keeps that identity so playtime is
+/// not detached, even when the backup predates stable ids. An "as new"
+/// restore is a separate build and always gets a fresh id and zero playtime.
+fn sync_restored_instance_name(
+    dir: &Path,
+    target_name: &str,
+    existing_id: Option<&str>,
+    assign_new_id: bool,
+) -> Result<()> {
     let json_path = dir.join("instance.json");
     let cfg_path = dir.join("instance.cfg");
 
@@ -4472,7 +4556,30 @@ fn sync_restored_instance_name(dir: &Path, target_name: &str) -> Result<()> {
     };
 
     instance.name = target_name.to_string();
+    if assign_new_id {
+        instance.id = uuid::Uuid::new_v4().to_string();
+        instance.play_time_seconds = 0;
+        instance.created_at = Utc::now().to_rfc3339();
+    } else if let Some(id) = existing_id.filter(|id| !id.trim().is_empty()) {
+        instance.id = id.to_string();
+    } else {
+        instance.ensure_id();
+    }
     write_instance_metadata_in_dir(dir, &instance)
+}
+
+/// Best-effort identity of the live instance being replaced. Restore still
+/// works when its metadata is damaged, but a readable id must survive the
+/// swap or its playtime would be orphaned.
+fn read_instance_id_best_effort(dir: &Path) -> Option<String> {
+    let json_path = dir.join("instance.json");
+    let contents = std::fs::read_to_string(&json_path).ok()?;
+    let instance = serde_json::from_str::<Instance>(&contents).ok()?;
+    if instance.id.trim().is_empty() {
+        None
+    } else {
+        Some(instance.id)
+    }
 }
 
 /// Indirection over `std::fs::rename` so the restore swap can be tested with
@@ -4671,6 +4778,7 @@ fn restore_instance_with(
     // Reserve the source and target before checking the target. This closes
     // the gap between "does not exist" and the directory swap.
     let _reservation = InstanceNameReservation::acquire(instances_dir, &[name, &target_name])?;
+    let existing_id = read_instance_id_best_effort(&inst_dir);
     let target_dir = instances_dir.join(&target_name);
     if mode == "as_new" && target_dir.exists() {
         return Err(LauncherError::Instance(format!(
@@ -4707,7 +4815,9 @@ fn restore_instance_with(
     //    archive may predate a rename, and `Instance.dir()` derives the folder
     //    from this field. Doing it before the swap means a metadata failure
     //    simply discards the staging copy and leaves the live instance intact.
-    if let Err(e) = sync_restored_instance_name(tmp, &target_name) {
+    if let Err(e) =
+        sync_restored_instance_name(tmp, &target_name, existing_id.as_deref(), mode == "as_new")
+    {
         let _ = remove_dir_all_force(tmp);
         return Err(e);
     }
@@ -5164,6 +5274,7 @@ version = '1.2.3'
 
     fn vanilla_instance(name: &str) -> Instance {
         Instance {
+            id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,
@@ -5188,6 +5299,7 @@ version = '1.2.3'
         let dir = temp_dir("shots");
         let instances_dir = dir.join("instances");
         let instance = Instance {
+            id: uuid::Uuid::new_v4().to_string(),
             name: "Test".into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,
@@ -5584,6 +5696,7 @@ version = 'hIibTfxn'
 
     fn test_instance(name: &str, mc: &str, loader: LoaderType, lv: Option<&str>) -> Instance {
         Instance {
+            id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
             mc_version: mc.into(),
             loader,
@@ -5907,6 +6020,7 @@ version = 'hIibTfxn'
         let instances_dir = dir.join("instances");
         let now = chrono::Utc::now().to_rfc3339();
         let instance = Instance {
+            id: uuid::Uuid::new_v4().to_string(),
             name: "P".to_string(),
             mc_version: "1.20.1".to_string(),
             loader: LoaderType::Vanilla,
@@ -6843,6 +6957,11 @@ version = 'hIibTfxn'
             !inst.join(".minecraft").join("logs").exists(),
             "junk stays excluded"
         );
+        assert_eq!(
+            get_instance(&instances_dir, "Victim").unwrap().id,
+            instance.id,
+            "a replace restore keeps the instance identity"
+        );
         // The swap must not lose the backup history that lives in `.backups`.
         let list = list_instance_backups(&instances_dir, "Victim").unwrap();
         assert_eq!(list.len(), 1, "backup history preserved across restore");
@@ -6880,10 +6999,14 @@ version = 'hIibTfxn'
             std::fs::read(restored.join(".minecraft").join("mods").join("sodium.jar")).unwrap(),
             b"jar-bytes"
         );
-        assert_eq!(
-            get_instance(&instances_dir, "Restored Copy").unwrap().name,
-            "Restored Copy"
+        let restored_instance = get_instance(&instances_dir, "Restored Copy").unwrap();
+        assert_eq!(restored_instance.name, "Restored Copy");
+        assert_ne!(
+            restored_instance.id,
+            get_instance(&instances_dir, "Original").unwrap().id,
+            "restore-as-new is a new build and must not inherit the source id"
         );
+        assert_eq!(restored_instance.play_time_seconds, 0);
 
         // Original untouched, its backups stay with it; the copy has none.
         assert!(instances_dir
@@ -7436,6 +7559,87 @@ version = 'hIibTfxn'
     }
 
     // ── Duplicate ────────────────────────────────────────────────
+
+    #[test]
+    fn rename_keeps_the_stable_instance_id() {
+        let dir = temp_dir("rename_keeps_id");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("OldName", "1.20.1", LoaderType::Vanilla, None);
+        let original_id = instance.id.clone();
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        let mut renamed = get_instance(&instances_dir, "OldName").unwrap();
+        renamed.name = "NewName".to_string();
+        save_instance(&instances_dir, &renamed, Some("OldName")).unwrap();
+
+        let loaded = get_instance(&instances_dir, "NewName").unwrap();
+        assert_eq!(loaded.id, original_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_and_recreating_a_name_produces_a_new_instance_id() {
+        let dir = temp_dir("recreate_new_id");
+        let instances_dir = dir.join("instances");
+        let first = Instance::new("Build", "1.20.1", LoaderType::Vanilla, None);
+        let first_id = first.id.clone();
+        save_instance(&instances_dir, &first, None).unwrap();
+        delete_instance(&instances_dir, "Build").unwrap();
+
+        let replacement = Instance::new("Build", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &replacement, None).unwrap();
+
+        let loaded = get_instance(&instances_dir, "Build").unwrap();
+        assert_ne!(loaded.id, first_id);
+        assert_eq!(loaded.id, replacement.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_instance_gets_its_own_stable_id() {
+        let dir = temp_dir("dup_new_id");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Source", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        let copy = duplicate_instance(
+            &instances_dir,
+            "Source",
+            "Copy",
+            DuplicateExclusions::default(),
+            &crate::launch_state::LaunchRegistry::default(),
+        )
+        .unwrap();
+
+        assert_ne!(copy.id, instance.id);
+        assert_eq!(
+            get_instance(&instances_dir, "Source").unwrap().id,
+            instance.id
+        );
+        assert_eq!(get_instance(&instances_dir, "Copy").unwrap().id, copy.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_instance_metadata_without_an_id_is_migrated_on_read() {
+        let dir = temp_dir("legacy_id");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        // Simulate metadata written by an older launcher, which had no id.
+        let json_path = instances_dir.join("Legacy").join("instance.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("id");
+        std::fs::write(&json_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let first = get_instance(&instances_dir, "Legacy").unwrap();
+        assert!(!first.id.trim().is_empty());
+        let second = get_instance(&instances_dir, "Legacy").unwrap();
+        assert_eq!(first.id, second.id, "the migrated id must be persisted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn duplicate_instance_copies_everything_except_backup_history() {
@@ -8087,6 +8291,7 @@ version = 'hIibTfxn'
         let instance_name = "PackTest";
 
         let inst = Instance {
+            id: uuid::Uuid::new_v4().to_string(),
             name: instance_name.into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,

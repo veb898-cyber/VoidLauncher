@@ -1289,6 +1289,18 @@ pub async fn cmd_launch_game(
             return Err(e.to_string().into());
         }
     };
+    // Capture the stable identity now. A later rename cannot re-key an
+    // already running session, and a new build with the same name gets a
+    // different id, so their playtime can never merge.
+    let instance_id = instance.id.clone();
+
+    // Complete the schema-1 -> stable-id migration before the timer can write
+    // a v2 ledger. This is a no-op for an already migrated file and keeps the
+    // old name-keyed records matchable if the user launches before opening
+    // the instance list.
+    let known_instances = instances::list_instances(&config.instances_dir())
+        .unwrap_or_else(|_| vec![instance.clone()]);
+    let _ = playtime::load_playtime_for_instances(&data_dir, &known_instances);
 
     // Version strings become directory/file names at every stage below.
     // A tampered instance.json must fail with a clear reason, not be joined
@@ -1844,6 +1856,7 @@ pub async fn cmd_launch_game(
         sessions.insert(
             instance_name.clone(),
             playtime::ActiveSession {
+                instance_id: instance_id.clone(),
                 instance_name: instance_name.clone(),
                 pid,
                 started_at: now,
@@ -1890,6 +1903,7 @@ pub async fn cmd_launch_game(
     let app_for_timer = app.clone();
     let data_dir_for_timer = data_dir.clone();
     let instance_for_timer = instance_name.clone();
+    let instance_id_for_timer = instance_id.clone();
     let child_for_timer = child_handle.clone();
     let pid_for_timer = pid;
     tokio::spawn(async move {
@@ -1922,7 +1936,7 @@ pub async fn cmd_launch_game(
                 now,
             );
             if delta > 0 {
-                playtime::add_minutes_and_save(&data_dir_for_timer, &instance_for_timer, delta);
+                playtime::add_minutes_and_save(&data_dir_for_timer, &instance_id_for_timer, delta);
             }
         }
     });
@@ -1969,20 +1983,24 @@ pub async fn cmd_launch_game(
         {
             let now = Instant::now();
             let app_state = app_clone.state::<AppState>();
-            if let Some((name, delta)) = playtime::take_keyed_session_for_pid(
+            if let Some(session) = playtime::take_keyed_session_for_pid(
                 &app_state.active_sessions,
                 &instance_clone,
                 pid_for_exit,
                 now,
             ) {
-                if delta > 0 {
-                    playtime::add_minutes_and_save(&data_dir_for_exit, &name, delta);
+                if session.minutes > 0 {
+                    playtime::add_minutes_and_save(
+                        &data_dir_for_exit,
+                        &session.instance_id,
+                        session.minutes,
+                    );
                 }
                 events::emit_log(
                     &app_clone,
                     "info",
                     "launch",
-                    &format!("Playtime session ended for: {}", name),
+                    &format!("Playtime session ended for: {}", session.instance_name),
                 );
             }
         }
@@ -2633,9 +2651,17 @@ pub fn cmd_open_game_logs_root(
 
 #[tauri::command]
 pub fn cmd_get_playtime(state: State<'_, AppState>, instance_name: String) -> Result<u64, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
+    let (data_dir, instances_dir) = {
+        let config = state.config.lock().map_err(|e| e.to_string())?;
+        (config.data_dir.clone(), config.instances_dir())
+    };
+    let instance =
+        instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
+    let known =
+        instances::list_instances(&instances_dir).unwrap_or_else(|_| vec![instance.clone()]);
+    let ledger = playtime::load_playtime_for_instances(&data_dir, &known);
     // Return seconds for consistency with play_time_seconds
-    Ok(playtime::get_playtime(&config.data_dir, &instance_name) * 60)
+    Ok(playtime::minutes_for(&ledger, &instance.id) * 60)
 }
 
 #[tauri::command]
@@ -2657,11 +2683,10 @@ pub fn cmd_format_playtime(minutes: u64, language: Option<String>) -> String {
 pub fn cmd_flush_playtime(state: State<'_, AppState>, instance_name: String) -> Result<(), String> {
     let config = state.config.lock().map_err(|e| e.to_string())?;
     let now = Instant::now();
-    if let Some((name, delta)) =
-        playtime::take_keyed_session(&state.active_sessions, &instance_name, now)
+    if let Some(session) = playtime::take_keyed_session(&state.active_sessions, &instance_name, now)
     {
-        if delta > 0 {
-            playtime::add_minutes_and_save(&config.data_dir, &name, delta);
+        if session.minutes > 0 {
+            playtime::add_minutes_and_save(&config.data_dir, &session.instance_id, session.minutes);
         }
     }
     Ok(())
