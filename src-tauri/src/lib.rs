@@ -165,7 +165,16 @@ pub fn run() {
     logger::init(&data_dir);
 
     let config = AppConfig::load(&data_dir);
-    // E2E runs never read or write the user's OS credential vault.
+    // A malformed isolated config must never make the E2E app fall back to the
+    // real user's data directory from AppConfig::default().
+    #[cfg(feature = "e2e")]
+    let mut config = config;
+    #[cfg(feature = "e2e")]
+    {
+        config.data_dir = data_dir.clone();
+    }
+    // E2E runs start signed out and never load the cached Microsoft session
+    // from the user's OS credential vault.
     #[cfg(feature = "e2e")]
     let mut auth_state = auth::AuthState::default();
     #[cfg(not(feature = "e2e"))]
@@ -376,6 +385,7 @@ pub fn run() {
                 const E2E_BROWSER_ARGS: &str = concat!(
                     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
                     " --remote-debugging-port=0",
+                    " --remote-debugging-address=127.0.0.1",
                     " --disable-backgrounding-occluded-windows",
                     " --disable-renderer-backgrounding",
                     " --disable-background-timer-throttling"

@@ -1,27 +1,56 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export async function connectCdp(port, timeoutMs = 30000) {
+export async function connectCdp(port, timeoutMs = 30000, exitReason = null) {
   const started = Date.now();
   let page;
+  let lastTargetError = null;
   while (Date.now() - started < timeoutMs) {
+    const reason = exitReason?.();
+    if (reason) {
+      throw new Error(`Application exited before CDP became ready${reason}`);
+    }
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const response = await fetch(
+        `http://127.0.0.1:${port}/json/list`,
+        { signal: AbortSignal.timeout(2000) },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const targets = await response.json();
+      if (!Array.isArray(targets)) throw new Error('unexpected /json/list payload');
       page = targets.find((target) => target.type === 'page');
       if (page) break;
-    } catch {
-      // WebView2 is still starting.
+      lastTargetError = new Error('no page target in /json/list');
+    } catch (error) {
+      lastTargetError = error;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  if (!page) throw new Error(`WebView2 CDP target not available on port ${port}`);
+  if (!page) {
+    throw new Error(
+      `WebView2 CDP target not available on port ${port}`
+      + ` (${lastTargetError?.message ?? 'no response'})`,
+    );
+  }
 
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   let nextId = 1;
+  let closedError = null;
   const pending = new Map();
+  const failPending = (error) => {
+    closedError = closedError ?? error;
+    for (const [id, entry] of pending) {
+      pending.delete(id);
+      entry.reject(closedError);
+    }
+  };
   ws.onmessage = (event) => {
-    const message = JSON.parse(event.data);
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
     if (!message.id || !pending.has(message.id)) return;
     const { resolve, reject } = pending.get(message.id);
     pending.delete(message.id);
@@ -29,15 +58,40 @@ export async function connectCdp(port, timeoutMs = 30000) {
     else resolve(message.result);
   };
   await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = reject;
+    let opened = false;
+    const timer = setTimeout(() => {
+      reject(new Error('CDP WebSocket did not open within 10000ms'));
+      try { ws.close(); } catch { /* ignore */ }
+    }, 10000);
+    ws.onopen = () => {
+      opened = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.onclose = () => {
+      clearTimeout(timer);
+      if (!opened) reject(new Error('CDP WebSocket closed before opening'));
+      failPending(new Error('CDP WebSocket closed'));
+    };
+    ws.onerror = (event) => {
+      clearTimeout(timer);
+      const error = new Error(`CDP WebSocket error${event?.message ? `: ${event.message}` : ''}`);
+      if (!opened) reject(error);
+      failPending(error);
+    };
   });
 
   function send(method, params = {}) {
+    if (closedError) return Promise.reject(closedError);
     const id = nextId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params }));
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -58,10 +112,12 @@ export async function connectCdp(port, timeoutMs = 30000) {
     const started = Date.now();
     let last;
     while (Date.now() - started < timeoutMs) {
+      if (closedError) throw closedError;
       try {
         last = await evaluate(expression);
         if (last) return last;
       } catch (error) {
+        if (closedError) throw closedError;
         last = String(error);
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -170,6 +226,13 @@ export async function connectCdp(port, timeoutMs = 30000) {
     visible,
     text,
     screenshot,
-    close: () => ws.close(),
+    close: () => {
+      failPending(new Error('CDP connection closed by test'));
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    },
   };
 }

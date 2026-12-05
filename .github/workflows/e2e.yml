@@ -67,8 +67,10 @@ jobs:
 
       - name: Run Compatibility Review E2E
         shell: pwsh
+        env:
+          E2E_SCENARIO: ${{ inputs.scenario }}
         run: |
-          $scenario = "${{ inputs.scenario }}"
+          $scenario = $env:E2E_SCENARIO
           if ($scenario) {
             node --test "--test-name-pattern=$scenario" e2e/compatibility-review.test.mjs
           } else {

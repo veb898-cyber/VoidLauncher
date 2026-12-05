@@ -146,7 +146,12 @@ export async function startProvider() {
       updates.set(oldHash.toLowerCase(), version);
     },
     close() {
-      return new Promise((resolve) => server.close(resolve));
+      return new Promise((resolve) => {
+        server.close(resolve);
+        // Active keep-alive/download sockets must not delay cleanup after a
+        // failed scenario.
+        server.closeAllConnections();
+      });
     },
   };
 

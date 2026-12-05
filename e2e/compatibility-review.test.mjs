@@ -36,12 +36,23 @@ async function withApp(scenario, run) {
     if (app) {
       await app.cdp.screenshot(join(scenario.artifactDir, 'failure.png')).catch(() => {});
     }
-    collectArtifacts({ dataDir: scenario.dataDir, artifactDir: scenario.artifactDir, app });
-    writeFileSync(join(scenario.artifactDir, 'provider.log'), scenario.provider.requests.join('\n'));
+    try {
+      collectArtifacts({ dataDir: scenario.dataDir, artifactDir: scenario.artifactDir, app });
+    } catch (artifactsError) {
+      console.warn(`[e2e] could not collect failure artifacts: ${artifactsError?.message ?? artifactsError}`);
+    }
+    try {
+      writeFileSync(join(scenario.artifactDir, 'provider.log'), scenario.provider.requests.join('\n'));
+    } catch (providerLogError) {
+      console.warn(`[e2e] could not write provider log: ${providerLogError?.message ?? providerLogError}`);
+    }
     throw error;
   } finally {
-    await app?.stop();
-    await scenario.cleanup();
+    try {
+      await app?.stop();
+    } finally {
+      await scenario.cleanup();
+    }
   }
 }
 
@@ -348,6 +359,11 @@ test('D: stale snapshot stops the batch and preserves the old mod', { timeout: 1
     assert.ok(existsSync(join(instance.modsDir, 'e2e-d-1.0.0.jar')), 'old mod remains');
     assert.ok(existsSync(join(instance.modsDir, 'external-change.jar')), 'external file remains');
     assert.ok(!existsSync(join(instance.modsDir, 'e2e-d-2.0.0.jar')), 'new mod was not published');
+    assert.equal(readSidecar(instance.indexDir, 'e2e-d-1.0.0').version_id, 'e2e_d_1');
+    assert.ok(
+      !existsSync(join(instance.indexDir, 'e2e-d-2.0.0.voidlauncher.json')),
+      'new sidecar was not published',
+    );
     assertNoStaging(instance.modsDir);
   });
 });
@@ -391,6 +407,11 @@ test('E: six duplicate-ID groups aggregate into one disclosure', { timeout: 1200
     await cdp.waitForTestId('update-row-e2e-dup-root-1.0.0.jar', 30000);
     await cdp.clickTestId('update-apply-e2e-dup-root-1.0.0.jar');
     await cdp.waitForTestId('duplicates', 60000);
+    assert.equal(
+      await cdp.evaluate(`document.querySelectorAll('[data-testid="duplicates"]').length`),
+      1,
+      'one duplicate-ID aggregate',
+    );
     await cdp.waitFor(
       `document.querySelector('[data-testid="duplicates"]')?.open === false`,
       5000,

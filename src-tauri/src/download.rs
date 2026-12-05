@@ -4812,9 +4812,9 @@ pub(crate) mod tests {
     //
     // A controlled loopback HTTP origin exercises the real
     // `download_to_part_observed` code path (URL policy is bypassed only under
-    // `cfg(test)` for `http://127.0.0.1`; release builds still validate the
-    // HTTPS allowlist). Every test seeds a destination and checks that a
-    // failed download never touches it.
+    // `cfg(test)`/`feature = "e2e"` for `http://127.0.0.1`; release builds still
+    // validate the HTTPS allowlist). Every test seeds a destination and checks
+    // that a failed download never touches it.
 
     #[derive(Clone)]
     pub(crate) struct MockSpec {

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { connectCdp } from './cdp.mjs';
@@ -26,7 +27,7 @@ export function appExecutable() {
     : resolve('src-tauri/target/debug/voidlauncher.exe');
 }
 
-async function waitForDebugPort(webviewData, exited, timeoutMs = 60000) {
+async function waitForDebugPort(webviewData, exitReason, timeoutMs = 60000) {
   const candidates = [
     join(webviewData, 'EBWebView', 'DevToolsActivePort'),
     join(webviewData, 'DevToolsActivePort'),
@@ -34,8 +35,9 @@ async function waitForDebugPort(webviewData, exited, timeoutMs = 60000) {
   const started = Date.now();
   let last = 'port file has not been created yet';
   while (Date.now() - started < timeoutMs) {
-    if (exited()) {
-      throw new Error('Application exited before opening the WebView2 debugging port');
+    const reason = exitReason();
+    if (reason) {
+      throw new Error(`Application exited before opening the WebView2 debugging port${reason}`);
     }
     for (const file of candidates) {
       try {
@@ -54,7 +56,7 @@ async function waitForDebugPort(webviewData, exited, timeoutMs = 60000) {
 }
 
 function writeLaunchDiagnostics({
-  artifactDir, rootDir, dataDir, webviewData, stdout, stderr, exitCode,
+  artifactDir, rootDir, dataDir, webviewData, stdout, stderr, exitCode, spawnError,
 }) {
   if (!artifactDir) return;
   mkdirSync(artifactDir, { recursive: true });
@@ -68,6 +70,7 @@ function writeLaunchDiagnostics({
     `dataDir=${dataDir}`,
     `webviewData=${webviewData}`,
     `exitCode=${exitCode ?? 'still running'}`,
+    `spawnError=${spawnError ?? 'none'}`,
     ...portFiles,
     '',
     'stdout:',
@@ -102,13 +105,18 @@ export async function launchApp({ dataDir, modrinthApi, rootDir, artifactDir }) 
   assertE2eBuild(exe);
   const webviewData = join(rootDir, 'webview2');
   mkdirSync(webviewData, { recursive: true });
+  const childEnv = { ...process.env };
+  // The per-scenario WebView2 profile and CDP port are API-level options. Do
+  // not let a developer/runner environment override them.
+  delete childEnv.WEBVIEW2_USER_DATA_FOLDER;
+  delete childEnv.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
   const child = spawn(exe, [], {
     env: {
-      ...process.env,
+      ...childEnv,
       VOIDLAUNCHER_E2E_DATA_DIR: dataDir,
       VOIDLAUNCHER_E2E_WEBVIEW_DIR: webviewData,
       VOIDLAUNCHER_E2E_MODRINTH_API: modrinthApi,
-      VOIDLAUNCHER_E2E_MUTEX: `Local\\VoidLauncher.E2E.${process.pid}.${Date.now()}`,
+      VOIDLAUNCHER_E2E_MUTEX: `Local\\VoidLauncher.E2E.${process.pid}.${randomUUID()}`,
       RUST_BACKTRACE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -120,14 +128,24 @@ export async function launchApp({ dataDir, modrinthApi, rootDir, artifactDir }) 
   child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
   let exited = false;
   let exitCode = null;
+  let spawnError = null;
+  child.once('error', (error) => {
+    spawnError = error;
+    exited = true;
+  });
   child.once('exit', (code) => {
     exited = true;
     exitCode = code;
   });
+  const exitReason = () => {
+    if (spawnError) return `: ${spawnError.message}`;
+    if (!exited) return null;
+    return ` (exit code ${exitCode ?? 'unknown'})`;
+  };
 
   try {
-    const port = await waitForDebugPort(webviewData, () => exited);
-    const cdp = await connectCdp(port, 45000);
+    const port = await waitForDebugPort(webviewData, exitReason);
+    const cdp = await connectCdp(port, 45000, exitReason);
     return {
       child,
       cdp,
@@ -145,22 +163,47 @@ export async function launchApp({ dataDir, modrinthApi, rootDir, artifactDir }) 
           while (!exited && Date.now() < deadline) {
             await new Promise((resolveWait) => setTimeout(resolveWait, 100));
           }
+          if (!exited) {
+            console.warn(`[e2e] launcher process ${child.pid} did not exit after taskkill`);
+          }
         }
       },
     };
   } catch (error) {
-    collectArtifacts({ dataDir, artifactDir });
-    writeLaunchDiagnostics({
-      artifactDir, rootDir, dataDir, webviewData, stdout, stderr, exitCode,
-    });
-    killTree(child);
+    let diagnosticError = null;
+    try {
+      try {
+        collectArtifacts({ dataDir, artifactDir });
+      } catch (artifactsFailure) {
+        diagnosticError = artifactsFailure;
+      }
+      try {
+        writeLaunchDiagnostics({
+          artifactDir,
+          rootDir,
+          dataDir,
+          webviewData,
+          stdout,
+          stderr,
+          exitCode,
+          spawnError: spawnError?.message,
+        });
+      } catch (diagnosticsFailure) {
+        diagnosticError = diagnosticError ?? diagnosticsFailure;
+      }
+    } finally {
+      killTree(child);
+    }
     throw new Error(
-      `${error.message}\nstdout:\n${stdout}\nstderr:\n${stderr}\nexitCode=${exitCode}`,
+      `${error.message}\nstdout:\n${stdout}\nstderr:\n${stderr}`
+      + `\nexitCode=${exitCode}`
+      + (diagnosticError ? `\ndiagnosticsError=${diagnosticError.message}` : ''),
     );
   }
 }
 
 function killTree(child) {
+  if (!child.pid) return;
   if (process.platform === 'win32') {
     spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
     return;

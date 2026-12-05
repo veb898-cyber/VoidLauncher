@@ -53,7 +53,7 @@ Each scenario gets:
 
 - a fresh temporary data directory;
 - a fresh WebView2 user-data directory;
-- its own fixture provider HTTP server and free CDP port;
+- its own fixture provider HTTP server and OS-assigned WebView2 debugging port;
 - generated test JARs and sidecar metadata;
 - cleanup in `finally`, with `taskkill /T` for the app process tree.
 
@@ -137,11 +137,11 @@ frontend component tests.
 
 ## Diagnostics
 
-On failure the harness writes to `e2e-artifacts/<scenario>/`:
+On failure the harness writes to `e2e-artifacts/<scenario>/` where applicable:
 
-- `failure.png` — WebView2 screenshot at the failure point;
+- `failure.png` — WebView2 screenshot when the app reached the UI;
 - `launcher.log` — application log from the isolated data directory;
-- `process.log` — child stdout/stderr;
+- `process.log` — child stdout/stderr when the app was launched;
 - `launch.log` — launch diagnostics when CDP never became reachable;
 - `processes.txt` — WebView2/launcher process list captured after a launch
   failure;
@@ -157,8 +157,10 @@ Success runs for scenario E also write `E1-collapsed.png`,
   resolver, gate or transactional install.
 - Checksum failures retry through the production downloader, but the E2E build
   shortens the retry backoff so a failure scenario does not add minutes to CI.
-- Staging publication failure and blocked stash restore are covered by Rust
-  integration tests; reproducing arbitrary filesystem failures through the real
-  UI would require invasive fault injection and is intentionally not added.
+- The UI suite covers sidecar-publication rollback (G2). Backend-only failure
+  modes such as a blocked content restore or import-staging rollback are covered
+  by Rust integration tests; reproducing arbitrary filesystem failures through
+  the real UI would require invasive fault injection and is intentionally not
+  added.
 - The suite asserts observable UI/DOM state and real files on disk. It is not a
   pixel-diff visual regression suite.
