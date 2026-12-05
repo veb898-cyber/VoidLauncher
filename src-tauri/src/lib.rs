@@ -357,6 +357,43 @@ pub fn run() {
                     commands::rooms::resume_host_after_startup(handle.clone(), state).await;
                 });
             }
+            // E2E builds intentionally ship an empty window list. Creating the
+            // window here passes the debugging port and the isolated WebView2
+            // data directory through the WebView2 API, which still works when
+            // the host process is elevated (WEBVIEW2_* overrides are ignored
+            // by WebView2 150+ in that case).
+            #[cfg(feature = "e2e")]
+            {
+                if app.get_webview_window("main").is_some() {
+                    return Err(
+                        "E2E build has a configured window; build it with `node e2e/build.mjs`"
+                            .into(),
+                    );
+                }
+                let webview_dir = std::env::var_os("VOIDLAUNCHER_E2E_WEBVIEW_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| app_data_dir().join("webview2"));
+                const E2E_BROWSER_ARGS: &str = concat!(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+                    " --remote-debugging-port=0",
+                    " --disable-backgrounding-occluded-windows",
+                    " --disable-renderer-backgrounding",
+                    " --disable-background-timer-throttling"
+                );
+                tauri::WebviewWindowBuilder::new(
+                    app.handle(),
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("VoidLauncher")
+                .inner_size(1200.0, 800.0)
+                .min_inner_size(900.0, 600.0)
+                .decorations(false)
+                .center()
+                .data_directory(webview_dir)
+                .additional_browser_args(E2E_BROWSER_ARGS)
+                .build()?;
+            }
             Ok(())
         })
         .plugin(tauri_plugin_opener::init())

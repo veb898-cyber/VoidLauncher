@@ -34,8 +34,17 @@ production builds** and only provides:
 - `VOIDLAUNCHER_E2E_MUTEX` as a unique single-instance mutex, so tests do not
   collide with the user's launcher or with each other;
 - `VOIDLAUNCHER_E2E_MODRINTH_API` as the provider base URL;
+- `VOIDLAUNCHER_E2E_WEBVIEW_DIR` as the per-scenario WebView2 user-data folder;
 - a loopback `http://127.0.0.1` download origin and shortened retry backoff for
   controlled fault scenarios.
+
+The E2E build compiles with an empty Tauri window list. `lib.rs` then creates
+the main window through the Tauri/WebView2 API and passes
+`--remote-debugging-port=0` plus the isolated data directory directly to
+WebView2. This matters on elevated Windows processes (the GitHub Actions
+runner): WebView2 150+ ignores `WEBVIEW2_*` argument overrides there, so the
+environment-variable route alone would expose no CDP endpoint. WebView2 writes
+the chosen port to `EBWebView/DevToolsActivePort`, which the harness reads.
 
 E2E builds also skip loading the user's Windows Credential Manager account. No
 real account, game installation, instance or provider API is used.
@@ -94,8 +103,9 @@ npm install
 npm run test:e2e
 ```
 
-This builds `dist/`, builds the debug Tauri binary with the `e2e` and
-`custom-protocol` features, and runs the Node test file.
+This builds `dist/`, builds the debug Tauri binary through `e2e/build.mjs`
+(with the `e2e` and `custom-protocol` features plus the empty-window config),
+and runs the Node test file.
 
 To rerun after the binary is already built:
 
@@ -103,10 +113,10 @@ To rerun after the binary is already built:
 npm run test:e2e:only
 ```
 
-The harness verifies that the executable actually contains the `e2e` feature and
-fails with a clear message if another `cargo build`/`cargo test` overwrote it
-with a production-feature binary. Run `npm run test:e2e:build` again in that
-case.
+The harness verifies that the executable was produced by `e2e/build.mjs` (it
+contains the `e2e` feature and the API debugging configuration) and fails with
+a clear message if another `cargo build`/`cargo test` overwrote it. Run
+`npm run test:e2e:build` again in that case.
 
 Node 24 or newer is required. The real launcher may stay open: E2E uses a
 separate data directory, WebView2 profile and single-instance mutex.
@@ -132,6 +142,9 @@ On failure the harness writes to `e2e-artifacts/<scenario>/`:
 - `failure.png` — WebView2 screenshot at the failure point;
 - `launcher.log` — application log from the isolated data directory;
 - `process.log` — child stdout/stderr;
+- `launch.log` — launch diagnostics when CDP never became reachable;
+- `processes.txt` — WebView2/launcher process list captured after a launch
+  failure;
 - `provider.log` — provider requests made by the application.
 
 Success runs for scenario E also write `E1-collapsed.png`,

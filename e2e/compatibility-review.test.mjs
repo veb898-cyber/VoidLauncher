@@ -24,6 +24,7 @@ async function withApp(scenario, run) {
       dataDir: scenario.dataDir,
       modrinthApi: scenario.provider.baseUrl,
       rootDir: scenario.root,
+      artifactDir: scenario.artifactDir,
     });
     await app.cdp.waitFor(
       `document.body.innerText.includes(${JSON.stringify(scenario.instanceName)})`,
@@ -34,8 +35,8 @@ async function withApp(scenario, run) {
   } catch (error) {
     if (app) {
       await app.cdp.screenshot(join(scenario.artifactDir, 'failure.png')).catch(() => {});
-      collectArtifacts({ dataDir: scenario.dataDir, artifactDir: scenario.artifactDir, app });
     }
+    collectArtifacts({ dataDir: scenario.dataDir, artifactDir: scenario.artifactDir, app });
     writeFileSync(join(scenario.artifactDir, 'provider.log'), scenario.provider.requests.join('\n'));
     throw error;
   } finally {
