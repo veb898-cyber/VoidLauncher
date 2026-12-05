@@ -650,6 +650,8 @@ export const en = {
   'content.versions_available':        '{n} available',
   'content.no_compatible_version':     'No compatible version found',
   'content.search_error':              'Search failed: {error}',
+  'content.load_error':                'Could not load the catalog: {error}',
+  'content.load_more_error':           'Could not load more results: {error}',
   'content.detail_error':              'Failed to load details: {error}',
   'content.install_error':             'Failed to install {name}: {error}',
   'content.install_result':            'Installed {success} item(s) ({failed} failed)',
