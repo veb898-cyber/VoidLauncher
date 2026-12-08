@@ -167,30 +167,13 @@ pub fn cmd_get_offline_credentials(
     Ok(auth::get_offline_credentials(&config.auth_file()))
 }
 
-/// Hand the active Microsoft session to another signed-in account (prefer
-/// the one marked as default). When none remains, clear both the in-memory
-/// session and the global auth-state blob so a startup migration cannot
-/// resurrect an account the user just removed.
-fn handover_active_microsoft_session(config: &AppConfig, state: &AppState) -> Result<(), String> {
-    let next_session = accounts::list_accounts(&config.data_dir)
-        .into_iter()
-        .filter(|a| a.account_type == accounts::AccountType::Microsoft)
-        .filter_map(|a| accounts::load_ms_session(&a.id).map(|s| (a.default, s)))
-        .max_by_key(|(is_default, _)| *is_default);
-
+/// Clear the visible Microsoft session after the active account is removed or
+/// signed out. Another stored account is never activated implicitly: its
+/// tokens stay in the vault until the user chooses **Make active**.
+fn clear_active_microsoft_session(config: &AppConfig, state: &AppState) -> Result<(), String> {
     let mut auth_state = state.auth_state.lock().map_err(|e| e.to_string())?;
-    match next_session {
-        Some((_, session)) => {
-            tracing::info!(target: "launcher", "Active Microsoft session handed to another signed-in account");
-            auth::save_auth_state(&config.auth_file(), &session)
-                .map_err(|e| format!("Failed to persist the handover Microsoft session: {e}"))?;
-            *auth_state = session;
-        }
-        None => {
-            *auth_state = auth::AuthState::default();
-            auth::clear_auth_state(&config.auth_file());
-        }
-    }
+    *auth_state = auth::AuthState::default();
+    auth::clear_auth_state(&config.auth_file());
     Ok(())
 }
 
@@ -219,7 +202,7 @@ pub fn cmd_logout(state: State<'_, AppState>) -> Result<(), String> {
             .map_err(|e| format!("Failed to remove the signed-in account: {e}"))?;
     }
 
-    handover_active_microsoft_session(&config, state.inner())
+    clear_active_microsoft_session(&config, state.inner())
 }
 
 // ==================== Per-account Microsoft sessions ====================
@@ -446,20 +429,9 @@ pub fn cmd_remove_account(
     let account = accounts::list_accounts(&config.data_dir)
         .into_iter()
         .find(|a| a.id == id);
-    let active_uuid = state
-        .auth_state
-        .lock()
-        .map_err(|e| e.to_string())?
-        .profile
+    let was_active = account
         .as_ref()
-        .map(|p| p.id.clone());
-    let was_active = match (&account, active_uuid.as_deref()) {
-        (Some(acc), Some(uuid)) => {
-            acc.account_type == accounts::AccountType::Microsoft
-                && acc.uuid.as_deref() == Some(uuid)
-        }
-        _ => false,
-    };
+        .is_some_and(|acc| acc.default && acc.account_type == accounts::AccountType::Microsoft);
 
     // Persist the removal first. If the list write fails, the account is
     // still there and the active session must stay untouched.
@@ -473,10 +445,9 @@ pub fn cmd_remove_account(
 
     // Removing the active account must also clear its global cached session;
     // otherwise the startup migration would add the account back on the next
-    // launch. Remove from the list first so the handover cannot select the
-    // account that was just deleted.
+    // launch. No other account is activated implicitly.
     if was_active {
-        handover_active_microsoft_session(&config, state.inner())?;
+        clear_active_microsoft_session(&config, state.inner())?;
     }
 
     Ok(public_account_entries(&config))

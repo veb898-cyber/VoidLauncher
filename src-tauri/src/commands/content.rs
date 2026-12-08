@@ -327,7 +327,7 @@ async fn materialize_candidate_metadata(
             .ok_or(CandidateMetadataIssue::InvalidPlanMetadata)?
             .parse::<u64>()
             .map_err(|_| CandidateMetadataIssue::InvalidPlanMetadata)?;
-        crate::content_install::ensure_api_key(curseforge_api_key)
+        crate::content_install::ensure_curseforge_enabled()
             .map_err(|_| CandidateMetadataIssue::ProviderLookupFailed)?;
         let response = crate::curseforge::get_files_by_ids(&[file_id], curseforge_api_key)
             .await
@@ -929,8 +929,9 @@ struct GraphFetcher {
     unresolved: Vec<UnresolvedItem>,
     attempted: HashSet<String>,
     queued: HashSet<String>,
-    /// CurseForge API key (empty when unconfigured — CF metadata calls then
-    /// fail soft and CDN-only downloads still work later).
+    /// Retired CurseForge credential slot. CurseForge is disabled until
+    /// official API access is arranged; the value is never populated
+    /// automatically and is unused while the integration is disabled.
     cf_key: String,
     /// `file_id` → file metadata fetched while resolving CF entries.
     cf_files: HashMap<u64, crate::curseforge::CfFile>,
@@ -1648,6 +1649,9 @@ async fn classify_cf_one(
     loader: Option<&str>,
     api_key: &str,
 ) -> &'static str {
+    if !crate::curseforge::INTEGRATION_ENABLED {
+        return content::COMPAT_UNKNOWN;
+    }
     let Ok(pid) = project_id.parse::<u64>() else {
         return content::COMPAT_UNKNOWN;
     };
@@ -1792,6 +1796,8 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(&cache)
             .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if !status.is_ok_and(|status| status.success()) {
             eprintln!("skipping junction test: mklink /J failed");

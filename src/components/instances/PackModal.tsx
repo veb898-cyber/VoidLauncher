@@ -8,6 +8,7 @@ import { Button } from '../ui/Button';
 import { ProgressBar } from '../ui/ProgressBar';
 import { addToast } from '../ui/Toast';
 import { useT, type MessageKey } from '../../lib/i18n';
+import { CURSEFORGE_INTEGRATION_ENABLED, isCurseforgeUnavailable } from '../../lib/curseforgeStatus';
 
 interface PackLock {
   provider: string;
@@ -30,6 +31,7 @@ interface PackUpdateInfo {
   latest_file_name: string | null;
   channel_unknown: boolean;
   version_order_unknown: boolean;
+  provider_unavailable?: boolean;
 }
 
 interface PackUpdateReport {
@@ -82,6 +84,8 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   const busyRef = useRef(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
+  const curseforgeUnavailable = lock?.provider === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED;
+  const providerUnavailable = curseforgeUnavailable || update?.provider_unavailable === true;
 
   const refresh = useCallback(async () => {
     setChecking(true);
@@ -90,11 +94,15 @@ export function PackModal({ open, instanceName, onClose }: Props) {
       const l = await invoke<PackLock | null>('cmd_get_pack_lock', { instanceName });
       setLock(l);
       if (l) {
-        try {
-          setUpdate(await invoke<PackUpdateInfo>('cmd_check_modpack_update', { instanceName }));
-        } catch (e: any) {
+        if (l.provider === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) {
           setUpdate(null);
-          setCheckError(e.toString());
+        } else {
+          try {
+            setUpdate(await invoke<PackUpdateInfo>('cmd_check_modpack_update', { instanceName }));
+          } catch (e: any) {
+            setUpdate(null);
+            setCheckError(e.toString());
+          }
         }
       } else {
         setUpdate(null);
@@ -137,7 +145,12 @@ export function PackModal({ open, instanceName, onClose }: Props) {
     try {
       await fn();
     } catch (e: any) {
-      addToast(t('pack.error', { error: e.toString() }), 'error');
+      addToast(
+        isCurseforgeUnavailable(e)
+          ? t('modpacks.curseforge_unavailable')
+          : t('pack.error', { error: e.toString() }),
+        isCurseforgeUnavailable(e) ? 'info' : 'error',
+      );
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -193,13 +206,13 @@ export function PackModal({ open, instanceName, onClose }: Props) {
           <Button
             variant="ghost"
             onClick={handleRepair}
-            disabled={busy || !lock || checking}
+            disabled={busy || !lock || checking || providerUnavailable}
           >
             {t('pack.btn_repair')}
           </Button>
           <Button
             onClick={handleUpdate}
-            disabled={busy || !lock || checking || !update || update.up_to_date}
+            disabled={busy || !lock || checking || providerUnavailable || !update || update.up_to_date}
           >
             {t('pack.btn_update')}
           </Button>
@@ -252,7 +265,13 @@ export function PackModal({ open, instanceName, onClose }: Props) {
           </div>
 
           {/* Status */}
-          {!checking && !checkError && update && (
+          {!checking && providerUnavailable && (
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-sm)' }}>
+              <AlertTriangle size={14} style={{ color: 'var(--warning)', flexShrink: 0, marginTop: 1 }} />
+              <span style={{ color: 'var(--warning)' }}>{t('modpacks.curseforge_unavailable')}</span>
+            </div>
+          )}
+          {!checking && !checkError && !providerUnavailable && update && (
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-sm)' }}>
               {update.channel_unknown ? (
                 <>
@@ -279,7 +298,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
               )}
             </div>
           )}
-          {checkError && (
+          {checkError && !providerUnavailable && (
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-xs)', color: 'var(--warning)' }}>
               <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
               <span>{t('pack.check_error', { error: checkError })}</span>

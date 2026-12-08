@@ -23,6 +23,30 @@ describe('friendlyErrorMessage', () => {
     ).toBe('t:errors.elyby_skins');
   });
 
+  it('maps the missing active account before generic launch errors', () => {
+    expect(
+      friendlyErrorMessage(
+        'No active account is selected. Open Accounts, add an account if needed, and choose Make active.',
+        t,
+      ),
+    ).toBe('t:errors.no_active_account');
+    expect(friendlyErrorMessage('No account available to launch the game.', t)).toBe(
+      't:errors.no_active_account',
+    );
+  });
+
+  it('maps the disabled CurseForge integration to the neutral catalog message', () => {
+    expect(
+      friendlyErrorMessage(
+        'CurseForge integration is temporarily unavailable while official API access is being arranged.',
+        t,
+      ),
+    ).toBe('t:modpacks.curseforge_unavailable');
+    expect(friendlyErrorMessage('curseforge_unavailable', t)).toBe(
+      't:modpacks.curseforge_unavailable',
+    );
+  });
+
   it('maps access, disk and launch failures', () => {
     expect(friendlyErrorMessage('Access is denied. (os error 5)', t)).toBe(
       't:errors.access',

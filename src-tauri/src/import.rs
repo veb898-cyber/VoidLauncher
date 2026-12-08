@@ -1791,6 +1791,9 @@ pub(crate) async fn import_modpack_reserved<'a>(
             )
         }
         ModpackFormat::CurseForge => {
+            // CurseForge packs cannot be resolved without the provider API.
+            // Fail before creating any instance directory.
+            crate::curseforge::ensure_enabled()?;
             let ((instance, report), reservation) = import_with_cleanup_keep(
                 instances_dir,
                 instance_name,
@@ -3396,6 +3399,7 @@ pub(crate) async fn retry_curseforge_import_files(
     files: &[(u64, u64)],
     api_key: &str,
 ) -> Result<ImportReport> {
+    crate::curseforge::ensure_enabled()?;
     let instance_dir = instances_dir.join(instance_name);
     let mc_dir = instance_dir.join(".minecraft");
     if !instance_dir.exists() {
@@ -3479,6 +3483,7 @@ pub(crate) async fn import_curseforge_pack(
     _libraries_dir: &Path,
     app: Option<&AppHandle>,
 ) -> Result<(Instance, ImportReport)> {
+    crate::curseforge::ensure_enabled()?;
     emit_progress(app, "extracting", 0, 1, "Extracting overrides...");
 
     // File-backed archive: the pack is not buffered in memory.
@@ -5653,10 +5658,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn curseforge_import_without_any_downloadable_file_is_rejected() {
-        // A manifest whose only entry has no fileID cannot install a single
-        // mod. That is a critical failure: no network is needed to prove it,
-        // and the partially created instance directory must be cleaned up.
+    async fn curseforge_import_fails_closed_while_integration_is_disabled() {
+        // A CurseForge pack cannot be resolved without the provider API. The
+        // import must fail before creating an instance directory, and the
+        // message must stay neutral (no credentials, no key guidance).
         let manifest = br#"{"minecraft":{"version":"1.20.1","modLoaders":[{"id":"forge-1.20.1-47.2.0","primary":true}]},"files":[{"projectID":123}]}"#;
         let zip_path = temp_probe_zip(
             "cf_critical.zip",
@@ -5682,13 +5687,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("none of the 1 pack files"),
+            err.to_string().contains("temporarily unavailable"),
             "unexpected error: {}",
             err
         );
         assert!(
+            !err.to_string().to_lowercase().contains("api key"),
+            "the neutral message must not mention credentials: {}",
+            err
+        );
+        assert!(
             !instances_dir.join("Broken Pack").exists(),
-            "a critically failed import must not leave a shell instance"
+            "a disabled CurseForge import must not leave a shell instance"
         );
 
         let _ = std::fs::remove_file(&zip_path);

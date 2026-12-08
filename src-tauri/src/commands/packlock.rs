@@ -1813,6 +1813,27 @@ pub struct PackUpdateInfo {
     /// are intentionally disabled; a later publication date is not a version
     /// order.
     pub version_order_unknown: bool,
+    /// The provider integration is temporarily unavailable (for example while
+    /// official CurseForge API access is being arranged). The UI must not
+    /// present the pack as "up to date" and must disable provider actions.
+    #[serde(default)]
+    pub provider_unavailable: bool,
+}
+
+/// Update state returned for a tracked pack whose provider integration is
+/// temporarily disabled. Deliberately not "up to date": nothing was checked.
+fn provider_unavailable_update_info(lock: &PackLock) -> PackUpdateInfo {
+    PackUpdateInfo {
+        up_to_date: false,
+        current_file_id: lock.file_id.clone(),
+        current_version: lock.file_display_name.clone(),
+        latest_file_id: None,
+        latest_version: None,
+        latest_file_name: None,
+        channel_unknown: false,
+        version_order_unknown: false,
+        provider_unavailable: true,
+    }
 }
 
 /// Compare the lock's version identity against the newest pack release.
@@ -1826,6 +1847,9 @@ pub async fn cmd_check_modpack_update(
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
         "curseforge" => {
+            if !curseforge::INTEGRATION_ENABLED {
+                return Ok(provider_unavailable_update_info(&lock));
+            }
             let candidate = curseforge_update_candidate(&lock, &ctx.api_key).await?;
             let (
                 up_to_date,
@@ -1858,6 +1882,7 @@ pub async fn cmd_check_modpack_update(
                 up_to_date,
                 channel_unknown,
                 version_order_unknown,
+                provider_unavailable: false,
                 current_file_id: lock.file_id.clone(),
                 current_version: lock.file_display_name.clone(),
                 latest_file_id,
@@ -1905,6 +1930,7 @@ pub async fn cmd_check_modpack_update(
                 up_to_date,
                 channel_unknown,
                 version_order_unknown,
+                provider_unavailable: false,
                 current_file_id: lock.file_id.clone(),
                 current_version: lock.file_display_name.clone(),
                 latest_file_id,
@@ -1948,7 +1974,10 @@ pub async fn cmd_update_modpack(
     let lock = PackLock::read(&ctx.instance_dir)
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
-        "curseforge" => update_curseforge(&app, &ctx, lock).await,
+        "curseforge" => {
+            curseforge::ensure_enabled().map_err(|e| e.to_string())?;
+            update_curseforge(&app, &ctx, lock).await
+        }
         "modrinth" => update_modrinth(&app, &ctx, lock).await,
         p => Err(format!("Unsupported pack provider: {}", p)),
     }
@@ -1981,7 +2010,10 @@ pub async fn cmd_repair_modpack(
     let lock = PackLock::read(&ctx.instance_dir)
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
-        "curseforge" => repair_curseforge(&app, &ctx, lock).await,
+        "curseforge" => {
+            curseforge::ensure_enabled().map_err(|e| e.to_string())?;
+            repair_curseforge(&app, &ctx, lock).await
+        }
         "modrinth" => repair_modrinth(&app, &ctx, lock).await,
         p => Err(format!("Unsupported pack provider: {}", p)),
     }
@@ -2041,7 +2073,7 @@ async fn update_curseforge(
             return Err(
                 "Cannot determine the release channel of the installed pack. \
                  Automatic updates are disabled to avoid a downgrade or a silent channel change; \
-                 reinstall the pack to switch channels."
+                 install the desired version as a new instance from the catalog."
                     .to_string(),
             )
         }
@@ -2826,7 +2858,7 @@ async fn update_modrinth(
             return Err(
                 "Cannot determine the release channel of the installed pack. \
                  Automatic updates are disabled to avoid a downgrade or a silent channel change; \
-                 reinstall the pack to switch channels."
+                 install the desired version as a new instance from the catalog."
                     .to_string(),
             )
         }
@@ -3399,6 +3431,19 @@ mod update_integrity_tests {
             overrides_prefix: String::new(),
             override_hashes: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn cf_unavailable_state_is_not_reported_as_up_to_date() {
+        let lock = sample_lock("42");
+        let info = provider_unavailable_update_info(&lock);
+        assert!(!info.up_to_date);
+        assert!(info.provider_unavailable);
+        assert_eq!(info.current_file_id, "42");
+        assert_eq!(info.current_version, "v42");
+        assert!(info.latest_file_id.is_none());
+        assert!(!info.channel_unknown);
+        assert!(!info.version_order_unknown);
     }
 
     fn write_sidecar(pack: &TestPack, name: &str, provider: &str, file_id: &str) {
@@ -5982,6 +6027,8 @@ mod update_integrity_tests {
             target.display()
         ));
         command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|status| status.success())
             .unwrap_or(false)

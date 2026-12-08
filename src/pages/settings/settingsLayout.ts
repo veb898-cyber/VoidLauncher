@@ -136,7 +136,7 @@ export const SETTINGS_UI_CONFIG_KEYS = [
 
 /**
  * AppConfig fields that intentionally have no Settings row: backend-only
- * credentials and compatibility fields, plus `default_jvm_args`, which is
+ * identifiers and compatibility fields, plus `default_jvm_args`, which is
  * inherited by the per-instance editor rather than edited globally.
  */
 export const SETTINGS_NON_UI_CONFIG_KEYS = [

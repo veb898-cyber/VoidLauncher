@@ -248,6 +248,9 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     try {
       const accounts = await invoke<AccountEntry[]>('cmd_set_default_account', { id });
       set({ accounts });
+      // Keep the visible Microsoft session aligned with the explicit choice:
+      // switching to Offline/Ely.by clears it, Microsoft loads its session.
+      await useAuthStore.getState().checkAuth();
     } catch (e: any) {
       set({ error: e.toString() });
       throw e;

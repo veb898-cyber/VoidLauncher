@@ -834,22 +834,11 @@ pub fn remove_account(
 ) -> Result<Vec<AccountEntry>, String> {
     tracing::info!(target: "launcher", "Removing account with id: {}", id);
     let mut accounts = list_accounts(accounts_dir);
-    let removed_was_default = accounts
-        .iter()
-        .find(|a| a.id == id)
-        .map(|a| a.default)
-        .unwrap_or(false);
     accounts.retain(|a| a.id != id);
 
-    // Keep the list self-consistent: if the removed account was the default,
-    // promote the next account before writing. Doing this in the same atomic
-    // save (instead of a second write) avoids a window where no account is
-    // marked as default.
-    if removed_was_default {
-        if let Some(next) = accounts.first_mut() {
-            next.default = true;
-        }
-    }
+    // Removing the active account deliberately leaves no default. The user
+    // must choose the next account with Make active; the launcher never
+    // promotes the first remaining entry on its own.
 
     // Persist the account list first. If this fails, the account must remain
     // usable: deleting its vault tokens before the save would leave the
@@ -933,11 +922,7 @@ pub fn set_default_account(
 
 #[allow(dead_code)]
 pub fn get_default_account(accounts_dir: &std::path::Path) -> Option<AccountEntry> {
-    let accounts = list_accounts(accounts_dir);
-    accounts.into_iter().find(|a| a.default).or_else(|| {
-        let accounts = list_accounts(accounts_dir);
-        accounts.into_iter().next()
-    })
+    list_accounts(accounts_dir).into_iter().find(|a| a.default)
 }
 
 #[cfg(test)]
@@ -1116,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_account_drops_only_target_and_promotes_new_default() {
+    fn remove_account_drops_only_target_without_auto_activation() {
         let dir = temp_accounts_dir("remove");
         let mut first = AccountEntry::new_microsoft("First", "uuid-first");
         first.default = true;
@@ -1127,16 +1112,33 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second.id);
         assert!(
-            remaining[0].default,
-            "remaining account must become default"
+            !remaining[0].default,
+            "the remaining account must stay inactive until Make active"
+        );
+        assert!(
+            get_default_account(&dir).is_none(),
+            "removing the active account must leave no default"
         );
 
         // The persistent list must be the same after a simulated restart.
         let reread = list_accounts(&dir);
         assert_eq!(reread.len(), 1);
         assert_eq!(reread[0].id, second.id);
-        assert!(reread[0].default);
+        assert!(!reread[0].default);
         assert!(!reread.iter().any(|a| a.id == first.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_offline_or_elyby_accounts_does_not_activate_them() {
+        let dir = temp_accounts_dir("add_inactive");
+        let offline = add_account(&dir, AccountEntry::new_offline("Offline")).unwrap();
+        assert!(!offline[0].default);
+
+        let elyby = add_account(&dir, AccountEntry::new_elyby("ElyBy", "uuid-elyby")).unwrap();
+        assert!(elyby.iter().all(|account| !account.default));
+        assert!(get_default_account(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

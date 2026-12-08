@@ -34,14 +34,11 @@ fn content_error(message: impl Into<String>) -> LauncherError {
     LauncherError::Download(message.into())
 }
 
-pub(crate) fn ensure_api_key(api_key: &str) -> Result<()> {
-    if api_key.trim().is_empty() {
-        Err(content_error(
-            "CurseForge API key is not configured; remote content install is unavailable",
-        ))
-    } else {
-        Ok(())
-    }
+/// CurseForge content resolution is unavailable while the integration is
+/// disabled. Callers use this before any local work or network request so the
+/// user gets the neutral message instead of a raw provider error.
+pub(crate) fn ensure_curseforge_enabled() -> Result<()> {
+    crate::curseforge::ensure_enabled()
 }
 
 fn validate_modrinth_id(value: &str, label: &str) -> Result<()> {
@@ -766,9 +763,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_curseforge_api_key_is_rejected_before_network() {
-        assert!(ensure_api_key("").is_err());
-        assert!(ensure_api_key("   ").is_err());
-        assert!(ensure_api_key("key").is_ok());
+    fn curseforge_resolution_fails_closed_while_disabled() {
+        let error = ensure_curseforge_enabled()
+            .expect_err("the disabled integration must not resolve content")
+            .to_string();
+        assert!(error.to_lowercase().contains("temporarily unavailable"));
+        assert!(!error.to_lowercase().contains("api key"));
+        assert!(!error.to_lowercase().contains("x-api-key"));
     }
 }

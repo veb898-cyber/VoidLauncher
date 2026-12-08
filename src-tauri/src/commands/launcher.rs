@@ -922,18 +922,17 @@ pub(crate) fn acquire_launch_gate(
     Ok(reservation)
 }
 
-/// The account the launcher would use for a normal launch: the explicit
-/// default, or the first stored account as the existing fallback.
 fn should_bypass_elyby_skins(is_elyby: bool, enabled: bool, skip: bool) -> bool {
     skip && is_elyby && enabled
 }
 
+/// The account the launcher uses for a normal launch. Only an explicitly
+/// marked account is eligible: there is no fallback to the first stored
+/// account, so every launch path requires a deliberate **Make active**.
 fn active_account(data_dir: &std::path::Path) -> Option<accounts::AccountEntry> {
-    let list = accounts::list_accounts(data_dir);
-    list.iter()
+    accounts::list_accounts(data_dir)
+        .into_iter()
         .find(|a| a.default)
-        .or_else(|| list.first())
-        .cloned()
 }
 
 /// Result of the UI preflight. Expected preparation failures are returned as
@@ -1191,8 +1190,7 @@ pub async fn cmd_launch_game(
     // Accounts page). Each account type resolves its own credentials;
     // Microsoft accounts use their per-account stored session.
     let Some(account) = active_account(&data_dir) else {
-        let msg =
-            "No account available to launch the game. Please add an account first.".to_string();
+        let msg = "No active account is selected. Open Accounts, add an account if needed, and choose Make active.".to_string();
         events::emit_log(&app, "error", "launch", &msg);
         return Err(msg.into());
     };
@@ -3016,6 +3014,48 @@ mod tests {
             data_dir: data_dir.to_path_buf(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn active_account_requires_an_explicit_default_and_never_promotes() {
+        let dir = std::env::temp_dir().join(format!("vl-active-account-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            active_account(&dir).is_none(),
+            "no accounts must not produce an account"
+        );
+
+        let first = accounts::AccountEntry::new_offline("First");
+        accounts::save_accounts(&dir, std::slice::from_ref(&first)).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "a single inactive account must not be selected"
+        );
+
+        let second = accounts::AccountEntry::new_offline("Second");
+        accounts::save_accounts(&dir, &[first.clone(), second.clone()]).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "several inactive accounts must not produce a fallback"
+        );
+
+        let mut active = first.clone();
+        active.default = true;
+        accounts::save_accounts(&dir, &[active.clone(), second]).unwrap();
+        assert_eq!(
+            active_account(&dir).map(|account| account.id),
+            Some(active.id.clone()),
+            "the explicitly active account must be selected"
+        );
+
+        accounts::remove_account(&dir, &active.id).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "removing the active account must not promote another one"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn mock_base(server: &MockServer) -> String {

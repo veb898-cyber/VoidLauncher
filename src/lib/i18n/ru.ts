@@ -1194,7 +1194,7 @@ export const ru: Record<string, string> = {
 
   // ── Modpack Catalog ─────────────────────────────────────────
   'modpacks.title':                    'Модпаки',
-  'modpacks.subtitle':                 'Просмотр и установка модпаков с Modrinth, CurseForge и ATLauncher',
+  'modpacks.subtitle':                 'Просмотр и установка модпаков с Modrinth и ATLauncher. CurseForge временно недоступен.',
   'modpacks.tab_modrinth':             'Modrinth',
   'modpacks.tab_curseforge':           'CurseForge',
   'modpacks.tab_atlauncher':           'ATLauncher',
@@ -1228,7 +1228,7 @@ export const ru: Record<string, string> = {
   'import_report.retry':               'Повторить загрузку ({n})',
   'import_report.dismiss':             'Скрыть',
 
-  'modpacks.curseforge_key_missing':   'Ключ CurseForge API не настроен. Добавьте его в Настройках, чтобы просматривать CurseForge.',
+  'modpacks.curseforge_unavailable':   'Интеграция CurseForge временно недоступна до получения официального доступа к API.',
   'modpacks.loading':                  'Загрузка...',
   'modpacks.retry_hint':               '(попытка {attempt}/{total})',
   'modpacks.file_progress':            'Файл: {bytes} / {total} ({percent}%)',
@@ -1401,7 +1401,7 @@ export const ru: Record<string, string> = {
   'elyby_skins.error_description':     'VoidLauncher не смог подключиться к серверам Ely.by и получить данные, необходимые для поддержки скинов в Minecraft.\n\nВозможно, сервис временно недоступен или заблокирован в вашей сети.\n\nВы можете повторить попытку или запустить Minecraft без поддержки Ely.by-скинов. В таком режиме некоторые скины могут не отображаться, а подключение к серверам с Ely.by-авторизацией может не работать.',
   'elyby_skins.retry':                 'Повторить попытку',
   'elyby_skins.bypass':                'Запустить без поддержки Ely.by',
-  'errors.elyby_skins':                'Не удалось подготовить скины Ely.by. Повторите запуск или отключите интеграцию в разделе «Настройки → Лаунчер».',
+  'errors.elyby_skins':                'Не удалось подготовить скины Ely.by. Повторите запуск или отключите интеграцию в разделе «Настройки → Основные».',
   'errors.elyby_skins_bypassed':       'Запуск без поддержки скинов Ely.by. Некоторые скины могут не отображаться, а серверы с авторизацией Ely.by могут отклонить подключение.',
   'errors.elyby_skins_unsupported_mc': 'Скины Ely.by в игре требуют Minecraft {version} или новее. Игра запустится без них.',
   'errors.gc_zgc_fallback_java':       'ZGC недоступен: сборка использует Java {version}, требуется Java 17+. Лаунчер запустит игру с G1GC.',
@@ -1409,6 +1409,7 @@ export const ru: Record<string, string> = {
   'errors.gc_zgc_fallback_unknown_java':'ZGC недоступен: не удалось определить версию Java. Лаунчер запустит игру с G1GC.',
   'errors.network':                    'Нет сети - проверьте подключение к интернету или настройки прокси',
   'errors.launch_failed':              'Не удалось запустить игру: {error}',
+  'errors.no_active_account':          'Нет активного аккаунта. Откройте «Аккаунты», при необходимости добавьте аккаунт и нажмите «Сделать активным».',
   'errors.access':                     'Доступ запрещён — файл или папка заняты другой программой',
   'errors.disk':                       'Недостаточно места на диске',
   'errors.main_class':                 'Игра не запустилась: главный класс не найден (повреждённая установка)',

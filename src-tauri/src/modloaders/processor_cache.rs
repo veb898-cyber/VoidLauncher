@@ -2375,6 +2375,8 @@ mod tests {
             target.display()
         ));
         command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|status| status.success())
             .unwrap_or(false)

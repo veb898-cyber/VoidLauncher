@@ -17,6 +17,7 @@ import { ImportReportPanel } from '../components/import/ImportReportPanel';
 import { reportHasGaps, type ImportOutcome, type ImportReport } from '../lib/importReport';
 import { needsLoaderVersionFetch } from '../lib/loaderVersions';
 import { planCreateFailure, type CreateInstanceStage } from '../lib/createInstanceFlow';
+import { CURSEFORGE_INTEGRATION_ENABLED, isCurseforgeUnavailable } from '../lib/curseforgeStatus';
 
 interface VersionEntry {
   id: string;
@@ -558,7 +559,12 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         onClose();
       }
     } catch (e: any) {
-      addToast(t('create_instance.failed', { error: e.toString() }), 'error');
+      addToast(
+        isCurseforgeUnavailable(e)
+          ? t('modpacks.curseforge_unavailable')
+          : t('create_instance.failed', { error: e.toString() }),
+        isCurseforgeUnavailable(e) ? 'info' : 'error',
+      );
     }
     if (unlisten) unlisten();
     setIsCreating(false);
@@ -566,6 +572,10 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   };
 
   const handleRetryImport = async () => {
+    if (!CURSEFORGE_INTEGRATION_ENABLED) {
+      addToast(t('modpacks.curseforge_unavailable'), 'info');
+      return;
+    }
     if (!importReport || retryingImport) return;
     const retryable = importReport.failed.filter(
       (f) => f.retryable && f.project_id != null && f.file_id != null,
@@ -601,7 +611,12 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         await loadInstances();
       }
     } catch (e: any) {
-      addToast(t('modpacks.retry_error', { error: e.toString() }), 'error');
+      addToast(
+        isCurseforgeUnavailable(e)
+          ? t('modpacks.curseforge_unavailable')
+          : t('modpacks.retry_error', { error: e.toString() }),
+        isCurseforgeUnavailable(e) ? 'info' : 'error',
+      );
     } finally {
       setRetryingImport(false);
     }

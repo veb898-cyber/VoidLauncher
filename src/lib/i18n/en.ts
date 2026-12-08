@@ -1191,7 +1191,7 @@ export const en = {
 
   // ── Modpack Catalog ─────────────────────────────────────────
   'modpacks.title':                    'Modpacks',
-  'modpacks.subtitle':                 'Browse and install modpacks from Modrinth, CurseForge and ATLauncher',
+  'modpacks.subtitle':                 'Browse and install modpacks from Modrinth and ATLauncher. CurseForge is temporarily unavailable.',
   'modpacks.tab_modrinth':             'Modrinth',
   'modpacks.tab_curseforge':           'CurseForge',
   'modpacks.tab_atlauncher':           'ATLauncher',
@@ -1225,7 +1225,7 @@ export const en = {
   'import_report.retry':               'Retry download ({n})',
   'import_report.dismiss':             'Dismiss',
 
-  'modpacks.curseforge_key_missing':   'CurseForge API key is not configured. Add it in Settings to browse CurseForge.',
+  'modpacks.curseforge_unavailable':   'CurseForge integration is temporarily unavailable while official API access is being arranged.',
   'modpacks.loading':                  'Loading...',
   'modpacks.retry_hint':               '(attempt {attempt}/{total})',
   'modpacks.file_progress':            'File: {bytes} / {total} ({percent}%)',
@@ -1398,7 +1398,7 @@ export const en = {
   'elyby_skins.error_description':     'VoidLauncher could not connect to Ely.by servers and get the data required for in-game skin support.\n\nThe service may be temporarily unavailable or blocked on your network.\n\nYou can retry, or launch Minecraft without Ely.by skin support. In that mode some skins may not appear, and connecting to servers with Ely.by authentication may fail.',
   'elyby_skins.retry':                 'Try again',
   'elyby_skins.bypass':                'Launch without Ely.by support',
-  'errors.elyby_skins':                'Ely.by skins could not be prepared. Retry the launch, or disable Ely.by Skin Integration in Settings > Launcher.',
+  'errors.elyby_skins':                'Ely.by skins could not be prepared. Retry the launch, or disable Ely.by Skin Integration in Settings → General.',
   'errors.elyby_skins_bypassed':       'Launching without Ely.by skin support. Some skins may not appear, and servers with Ely.by authentication may reject the session.',
   'errors.elyby_skins_unsupported_mc': 'Ely.by skins in game require Minecraft {version} or newer. The game will launch without them.',
   'errors.gc_zgc_fallback_java':       'ZGC is unavailable: this instance uses Java {version}, but Java 17+ is required. The game will launch with G1GC.',
@@ -1406,6 +1406,7 @@ export const en = {
   'errors.gc_zgc_fallback_unknown_java':'ZGC is unavailable: the Java version could not be determined. The game will launch with G1GC.',
   'errors.network':                    'Network unavailable - check your internet connection or proxy settings',
   'errors.launch_failed':              'Failed to launch the game: {error}',
+  'errors.no_active_account':          'No active account. Open Accounts, add an account if needed, and choose Make active.',
   'errors.access':                     'Access denied — a file or folder is locked by another program',
   'errors.disk':                       'Not enough disk space on the drive',
   'errors.main_class':                 'The game did not start: main class not found (broken installation)',

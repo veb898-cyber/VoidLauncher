@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { Play, Plus, Package, Clock, Image, Upload, X } from 'lucide-react';
-import { useAuthStore } from '../stores/authStore';
 import { useAccountsStore } from '../stores/accountsStore';
 import { useInstanceStore } from '../stores/instanceStore';
 import { useBrowserGuardStore } from '../stores/browserGuardStore';
@@ -19,7 +18,6 @@ interface HomeProps {
 
 export function Home({ onNavigate }: HomeProps) {
   const t = useT();
-  const { profile, isLoggedIn } = useAuthStore();
   const accounts = useAccountsStore((s) => s.accounts);
   const loadAccounts = useAccountsStore((s) => s.loadAccounts);
   const instances = useInstanceStore((s) => s.instances);
@@ -122,9 +120,11 @@ export function Home({ onNavigate }: HomeProps) {
     [accounts]
   );
 
-  const activeName = defaultAccount?.name ?? profile?.name ?? null;
-  const activeId = defaultAccount?.uuid ?? profile?.id ?? null;
-  const hasAccount = !!defaultAccount || isLoggedIn;
+  const activeName = defaultAccount?.name ?? null;
+  const activeId = defaultAccount?.uuid ?? null;
+  // Only an explicitly active account counts. A cached Microsoft profile must
+  // never make Home look ready when no account carries the ACTIVE badge.
+  const hasAccount = !!defaultAccount;
 
   const handleQuickPlay = async () => {
     if (!hasAccount) {

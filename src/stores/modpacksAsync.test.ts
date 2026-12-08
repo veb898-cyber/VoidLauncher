@@ -104,3 +104,31 @@ describe('modpacks stale response guards', () => {
     expect(state.loadingByTab.modrinth).toBe(false);
   });
 });
+
+describe('CurseForge disabled state', () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    addToast.mockReset();
+    useModpacksStore.setState({
+      tab: 'curseforge',
+      query: '',
+      cfResults: [],
+      cfOffset: 0,
+      cfHasMore: true,
+      loadingByTab: { modrinth: false, curseforge: false, atlauncher: false },
+      loadingMore: false,
+      selected: null,
+      versions: [],
+    });
+  });
+
+  it('does not start a CurseForge catalog request from the renderer', async () => {
+    await useModpacksStore.getState().loadInitial('curseforge');
+    await useModpacksStore.getState().search();
+    await useModpacksStore.getState().loadMore();
+
+    expect(invoke).not.toHaveBeenCalled();
+    expect(useModpacksStore.getState().cfResults).toEqual([]);
+    expect(useModpacksStore.getState().loadingByTab.curseforge).toBe(false);
+  });
+});

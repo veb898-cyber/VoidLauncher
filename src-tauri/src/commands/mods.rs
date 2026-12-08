@@ -401,7 +401,7 @@ pub async fn cmd_check_mod_updates(
         .filter(|(_, m)| m.provider == "curseforge" && m.project_id.is_some())
         .map(|(i, _)| i)
         .collect();
-    if !cf_indices.is_empty() {
+    if !cf_indices.is_empty() && crate::curseforge::INTEGRATION_ENABLED {
         let cf_loader_id: Option<Option<u32>> = if is_mods {
             match loader.as_deref() {
                 None | Some("Vanilla") => None,
@@ -705,6 +705,7 @@ pub async fn cmd_search_curseforge(
     offset: u32,
     limit: u32,
 ) -> Result<curseforge::CfSearchResponse, String> {
+    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -737,6 +738,7 @@ pub async fn cmd_get_curseforge_files(
     loader: Option<String>,
     offset: Option<u32>,
 ) -> Result<curseforge::CfFilesResponse, String> {
+    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -757,6 +759,7 @@ pub async fn cmd_get_curseforge_mod_detail(
     state: State<'_, AppState>,
     mod_id: u64,
 ) -> Result<curseforge::CfModDetail, String> {
+    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -773,6 +776,7 @@ pub async fn cmd_popular_curseforge(
     loader: Option<String>,
     limit: u32,
 ) -> Result<curseforge::CfSearchResponse, String> {
+    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -3012,11 +3016,10 @@ async fn download_to_folder_inner(
             .map_err(|e| e.to_string())?
         }
         "curseforge" => {
+            crate::curseforge::ensure_enabled().map_err(|e| e.to_string())?;
             let project =
                 parse_positive_content_id(project_id.as_deref(), "CurseForge project id")?;
             let file = parse_positive_content_id(file_id.as_deref(), "CurseForge file id")?;
-            crate::content_install::ensure_api_key(&curseforge_api_key)
-                .map_err(|e| e.to_string())?;
             let files = curseforge::get_files_by_ids(&[file], &curseforge_api_key)
                 .await
                 .map_err(|e| format!("CurseForge metadata lookup failed for file {file}: {e}"))?;
@@ -3493,7 +3496,7 @@ pub async fn cmd_resolve_mod_project_names(
 
     let mut fetched = ProjectNameCache::new();
     const BATCH: usize = 50;
-    if !config.curseforge_api_key.is_empty() {
+    if crate::curseforge::INTEGRATION_ENABLED && !config.curseforge_api_key.is_empty() {
         for chunk in curseforge_ids.chunks(BATCH) {
             match curseforge::get_mods_by_ids(chunk, &config.curseforge_api_key).await {
                 Ok(projects) => {
@@ -5622,8 +5625,9 @@ async fn cmd_get_mod_icon_impl(
         return Ok(Some(icon));
     }
 
-    // Fallback: try CurseForge API by project_id from sidecar (only if API key is configured)
-    if !curseforge_api_key.is_empty() {
+    // Fallback: try CurseForge API by project_id from sidecar (only while the
+    // official integration is enabled and a credential is configured).
+    if crate::curseforge::INTEGRATION_ENABLED && !curseforge_api_key.is_empty() {
         if let Some(mods_dir) = jar_path.parent() {
             if let Some(val) = crate::instances::read_sidecar_meta(mods_dir, &safe_filename) {
                 if val["provider"]

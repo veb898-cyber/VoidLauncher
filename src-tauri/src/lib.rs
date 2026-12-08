@@ -303,7 +303,7 @@ pub fn run() {
     {
         let list = accounts::list_accounts(&data_dir);
         let active_uuid = auth_state.profile.as_ref().map(|p| p.id.as_str());
-        let default_acc = list.iter().find(|a| a.default).or_else(|| list.first());
+        let default_acc = list.iter().find(|a| a.default);
         match default_acc {
             Some(acc) if acc.account_type == accounts::AccountType::Microsoft => {
                 let matches = acc.uuid.as_deref().zip(active_uuid).map(|(u, a)| u == a);
@@ -323,6 +323,14 @@ pub fn run() {
                 auth_state = auth::AuthState::default();
                 // Also drop the global blob: leaving it behind made the
                 // hidden Microsoft account look active again after a restart.
+                auth::clear_auth_state(&config.auth_file());
+            }
+            None if auth_state.profile.is_some() => {
+                tracing::info!(
+                    target: "launcher",
+                    "No account is marked active; clearing the cached Microsoft session"
+                );
+                auth_state = auth::AuthState::default();
                 auth::clear_auth_state(&config.auth_file());
             }
             _ => {}
