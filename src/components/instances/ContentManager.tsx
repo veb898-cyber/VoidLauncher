@@ -23,7 +23,6 @@ import {
 import { useFocusStore } from '../../stores/focusStore';
 import { useEventStore } from '../../hooks/useGameEvents';
 import { isInstanceRunning } from '../../lib/runningGames';
-import { CURSEFORGE_INTEGRATION_ENABLED, isCurseforgeUnavailable } from '../../lib/curseforgeStatus';
 import { useT } from '../../lib/i18n';
 import { useIconCacheStore } from '../../stores/iconCacheStore';
 import { useThemeStore } from '../../stores/themeStore';
@@ -597,7 +596,6 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
     await runPool(needModrinthFetch, 6, async (plan) => {
       try {
         if (plan.isCf) {
-          if (!CURSEFORGE_INTEGRATION_ENABLED) return;
           const resp = await invoke<{ logo?: { thumbnailUrl?: string | null; url?: string | null } | null }>('cmd_get_curseforge_mod_detail', { modId: Number(plan.projectId) });
           const icon = resp?.logo?.thumbnailUrl || resp?.logo?.url;
           if (icon) {
@@ -1186,20 +1184,9 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
       }));
       succeedUpdateCheck(updateCheckKey, found);
       if (found.length === 0) addToast(t('common.up_to_date'), 'success');
-      if (
-        !CURSEFORGE_INTEGRATION_ENABLED
-        && items.some((item) => (item.provider || '').toLowerCase().includes('curseforge'))
-      ) {
-        addToast(t('modpacks.curseforge_unavailable'), 'info');
-      }
     } catch (e: any) {
       failUpdateCheck(updateCheckKey);
-      addToast(
-        isCurseforgeUnavailable(e)
-          ? t('modpacks.curseforge_unavailable')
-          : t('manager.update_error', { name: '', error: e.toString() }),
-        isCurseforgeUnavailable(e) ? 'info' : 'error',
-      );
+      addToast(t('manager.update_error', { name: '', error: e.toString() }), 'error');
     }
   };
 

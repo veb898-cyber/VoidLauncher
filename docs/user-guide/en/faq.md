@@ -58,7 +58,7 @@ Select the account and choose **Make active** to switch. See [Accounts](accounts
 
 An instance is an isolated setup with its own Minecraft version, loader, Java path, memory, content and settings. A modpack is a pack manifest that installs a prepared set of mods, configs and overrides.
 
-Installing a pack creates a new instance. Update tracking is stored for catalog-installed Modrinth and CurseForge packs; CurseForge updates are paused while its integration is unavailable. See [Modpacks](modpacks.md).
+Installing a pack creates a new instance. Update tracking is stored for catalog-installed Modrinth and CurseForge packs. See [Modpacks](modpacks.md).
 
 ## Where are instances, mods and worlds stored?
 
@@ -68,7 +68,7 @@ Launcher logs are in `%APPDATA%\VoidLauncher\logs`, and game logs are in `%APPDA
 
 ## Can I import a modpack from CurseForge, Prism or MultiMC?
 
-Modrinth, Prism/MultiMC and ATLauncher archives can be imported with **Import**. CurseForge/FTB pack import requires the CurseForge integration and is paused while official API access is being arranged.
+Modrinth, CurseForge/FTB, Prism/MultiMC and ATLauncher archives can be imported with **Import**.
 
 An import always creates a new instance. Local imports are not tracked as modpacks, so the **Modpack** dialog, its update action and **Restore Missing** are not available for them. See [Modpacks](modpacks.md).
 

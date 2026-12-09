@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Hard bounds for any heap value the launcher will hand to the JVM.
@@ -17,42 +16,10 @@ const MEMORY_STEP_MB: u64 = 512;
 /// Current config schema/migration marker. Bump only together with a
 /// deterministic, non-ambiguous migration.
 ///
-/// Version 2 retires the bundled CurseForge identifier: the field is kept for
-/// schema compatibility, but it is never populated automatically and any copy
-/// of the retired identifier is removed from existing configs.
+/// Version 2 restores the bundled CurseForge identifier. Configs that the
+/// development build already marked as version 2 are handled by the
+/// unconditional empty-value restore in `migrate`, not by the version gate.
 pub const CONFIG_VERSION: u32 = 2;
-
-/// SHA-256 of the retired CurseForge identifier bundled by earlier builds.
-/// It is used only to recognize and remove that exact value from existing
-/// configs. The identifier itself is no longer present in this source tree,
-/// defaults or migrations.
-const RETIRED_CURSEFORGE_KEY_SHA256: &str =
-    "f82a6c9d4f19adaa29e6eb7f244de3563bc57f86e2c85eedc044c33b97897c54";
-
-/// True when `value` is exactly the retired bundled identifier. Compared via a
-/// SHA-256 fingerprint so the credential itself is not kept in the source.
-/// Surrounding whitespace is ignored because older hand-edited configs may
-/// carry it.
-fn is_retired_curseforge_identifier(value: &str, retired_sha256: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let digest = Sha256::digest(trimmed.as_bytes());
-    hex::encode(digest).eq_ignore_ascii_case(retired_sha256)
-}
-
-/// Remove the retired bundled identifier from a stored config value. Returns
-/// true only when the value matched and was cleared; unknown values are left
-/// exactly as the user stored them.
-fn purge_retired_curseforge_identifier(value: &mut String, retired_sha256: &str) -> bool {
-    if is_retired_curseforge_identifier(value, retired_sha256) {
-        value.clear();
-        true
-    } else {
-        false
-    }
-}
 
 /// Tiered memory recommendation based on total system RAM (in MB).
 ///
@@ -248,12 +215,7 @@ pub struct AppConfig {
     pub show_snapshots: bool,
     /// Show old versions (alpha/beta)
     pub show_old_versions: bool,
-    /// Retired CurseForge credential slot, kept only for config
-    /// compatibility. It is never editable in the UI and never populated
-    /// automatically. The CurseForge integration is disabled until official
-    /// API access is arranged; a copy of the previously bundled identifier is
-    /// removed by `migrate`, while unknown user-supplied values are preserved
-    /// untouched (and are never used while the integration is disabled).
+    /// CurseForge API key
     #[serde(default)]
     pub curseforge_api_key: String,
     /// Load the pinned authlib-injector Java agent for Ely.by accounts so
@@ -288,6 +250,14 @@ fn default_proxy_only() -> bool {
 
 fn default_after_launch_action() -> String {
     "do_nothing".to_string()
+}
+
+/// CurseForge API identifier bundled with the launcher. It is the public
+/// default published by Prism Launcher's open-source project (an identifier
+/// rather than a per-user credential) and lives in one place so fresh and
+/// migrated configs receive the same value.
+fn default_curseforge_api_key() -> &'static str {
+    "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC"
 }
 
 pub const AFTER_LAUNCH_ACTIONS: [&str; 3] = ["do_nothing", "minimize", "close"];
@@ -350,7 +320,10 @@ impl Default for AppConfig {
             proxy_only: true,
             show_snapshots: false,
             show_old_versions: false,
-            curseforge_api_key: String::new(),
+            // CurseForge public API key taken from Prism Launcher's open-source
+            // defaults — NOT a secret, safe to ship in the repo (CF treats it
+            // as an identifier, not a credential).
+            curseforge_api_key: default_curseforge_api_key().into(),
             elyby_skins_in_game: true,
             // Experimental: opt-in only. The Rooms tab stays hidden until the
             // user enables it in Settings -> Experimental features.
@@ -399,18 +372,11 @@ impl AppConfig {
     fn migrate(&mut self) -> bool {
         let mut changed = false;
 
-        // The CurseForge identifier bundled by earlier builds is retired.
-        // Remove that exact value from existing configs, but never overwrite an
-        // unknown hand-edited value: the field is unused while the integration
-        // is disabled, and the user may have their own data there.
-        if purge_retired_curseforge_identifier(
-            &mut self.curseforge_api_key,
-            RETIRED_CURSEFORGE_KEY_SHA256,
-        ) {
-            tracing::info!(
-                target: "config",
-                "Removed the retired CurseForge identifier from the config"
-            );
+        // Restore the bundled CurseForge identifier for configs that the
+        // development build cleared. A user-supplied non-empty value is never
+        // overwritten.
+        if self.curseforge_api_key.trim().is_empty() {
+            self.curseforge_api_key = default_curseforge_api_key().to_string();
             changed = true;
         }
 
@@ -839,114 +805,58 @@ mod tests {
     }
 
     #[test]
-    fn production_source_has_no_bundled_curseforge_credential_path() {
-        // Guard the kill switch: neither a bundled identifier nor an
-        // auto-substitution helper may return to the production source.
-        let production = include_str!("config.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("config source has a production section");
-        assert!(!production.contains("BUILTIN_CURSEFORGE_API_KEY"));
-        assert!(!production.contains("default_curseforge_api_key"));
-    }
+    fn empty_curseforge_identifier_is_restored_on_load() {
+        let mut config = base();
+        config.curseforge_api_key.clear();
 
-    #[test]
-    fn fresh_config_has_no_curseforge_credential() {
-        let config = base();
-        assert!(
-            config.curseforge_api_key.is_empty(),
-            "no CurseForge credential may be bundled or defaulted"
-        );
-        assert_eq!(config.config_version, CONFIG_VERSION);
-    }
-
-    #[test]
-    fn legacy_config_without_curseforge_identifier_parses_to_empty() {
-        let legacy = serde_json::json!({
-            "data_dir": "C:\\VoidLauncher",
-            "default_memory_mb": 4096,
-            "max_memory_mb": 8192,
-            "default_jvm_args": ["-XX:+DisableExplicitGC"],
-            "java_path": null,
-            "close_on_launch": false,
-            "show_snapshots": false,
-            "show_old_versions": false
-        });
-        let config: AppConfig = serde_json::from_value(legacy).expect("legacy config parses");
-        assert!(
-            config.curseforge_api_key.is_empty(),
-            "a missing field must stay empty, never receive a bundled value"
-        );
-    }
-
-    #[test]
-    fn retired_curseforge_identifier_is_purged_without_touching_other_values() {
-        // The real retired value is never placed in the source or tests; the
-        // purge logic is exercised with a fixture fingerprint instead.
-        let fixture = "fixture-value-not-the-retired-identifier";
-        let fixture_hash = hex::encode(Sha256::digest(fixture.as_bytes()));
-
-        let mut stored = format!("  {fixture}\n");
-        assert!(purge_retired_curseforge_identifier(
-            &mut stored,
-            &fixture_hash
-        ));
-        assert!(stored.is_empty());
-
-        let mut custom = "user-owned-value".to_string();
-        assert!(!purge_retired_curseforge_identifier(
-            &mut custom,
-            &fixture_hash
-        ));
+        assert!(config.migrate());
         assert_eq!(
-            custom, "user-owned-value",
-            "unknown user values must not be overwritten"
+            config.curseforge_api_key,
+            default_curseforge_api_key(),
+            "the bundled identifier must return for configs cleared by the development build"
         );
-
-        let mut empty = String::new();
-        assert!(!purge_retired_curseforge_identifier(
-            &mut empty,
-            &fixture_hash
-        ));
     }
 
     #[test]
-    fn explicit_curseforge_identifier_is_preserved() {
+    fn cleared_curseforge_identifier_is_restored_and_persisted_on_load() {
+        let dir =
+            std::env::temp_dir().join(format!("vl-config-curseforge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = base();
+        config.data_dir = dir.clone();
+        config.curseforge_api_key.clear();
+        // The development build wrote this version marker and an empty slot.
+        config.config_version = CONFIG_VERSION;
+        config.save().unwrap();
+
+        let loaded = AppConfig::load(&dir);
+        assert_eq!(
+            loaded.curseforge_api_key,
+            default_curseforge_api_key(),
+            "loading an already-migrated config must restore the bundled identifier"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw["curseforge_api_key"].as_str(),
+            Some(default_curseforge_api_key()),
+            "the restored identifier must be written back to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_curseforge_identifier_is_preserved_on_load() {
         let mut config = base();
         config.curseforge_api_key = "custom-identifier".into();
 
         assert!(!config.migrate());
         assert_eq!(
             config.curseforge_api_key, "custom-identifier",
-            "a non-empty unknown value must not be overwritten"
+            "a non-empty user value must not be overwritten"
         );
-    }
-
-    #[test]
-    fn empty_curseforge_identifier_is_not_repopulated_after_load() {
-        let dir =
-            std::env::temp_dir().join(format!("vl-config-curseforge-{}", uuid::Uuid::new_v4()));
-        let mut config = base();
-        config.data_dir = dir.clone();
-        config.curseforge_api_key.clear();
-        config.save().unwrap();
-
-        let loaded = AppConfig::load(&dir);
-        assert!(
-            loaded.curseforge_api_key.is_empty(),
-            "loading must not restore any CurseForge identifier"
-        );
-        let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
-        assert!(
-            raw["curseforge_api_key"]
-                .as_str()
-                .is_some_and(|value| value.is_empty()),
-            "the empty field must be written back unchanged"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { Button } from '../ui/Button';
 import { ProgressBar } from '../ui/ProgressBar';
 import { addToast } from '../ui/Toast';
 import { useT, type MessageKey } from '../../lib/i18n';
-import { CURSEFORGE_INTEGRATION_ENABLED, isCurseforgeUnavailable } from '../../lib/curseforgeStatus';
+import { PackRepairReportView, type PackRepairReportData } from './PackRepairReportView';
 
 interface PackLock {
   provider: string;
@@ -31,7 +31,6 @@ interface PackUpdateInfo {
   latest_file_name: string | null;
   channel_unknown: boolean;
   version_order_unknown: boolean;
-  provider_unavailable?: boolean;
 }
 
 interface PackUpdateReport {
@@ -41,13 +40,6 @@ interface PackUpdateReport {
   overrides_removed: number;
   overrides_skipped: number;
   new_version: string;
-}
-
-interface PackRepairReport {
-  checked: number;
-  restored: number;
-  skipped: number;
-  failed: string[];
 }
 
 interface ProgressPayload {
@@ -84,8 +76,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   const busyRef = useRef(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
-  const curseforgeUnavailable = lock?.provider === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED;
-  const providerUnavailable = curseforgeUnavailable || update?.provider_unavailable === true;
+  const [repairReport, setRepairReport] = useState<PackRepairReportData | null>(null);
 
   const refresh = useCallback(async () => {
     setChecking(true);
@@ -94,15 +85,11 @@ export function PackModal({ open, instanceName, onClose }: Props) {
       const l = await invoke<PackLock | null>('cmd_get_pack_lock', { instanceName });
       setLock(l);
       if (l) {
-        if (l.provider === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) {
+        try {
+          setUpdate(await invoke<PackUpdateInfo>('cmd_check_modpack_update', { instanceName }));
+        } catch (e: any) {
           setUpdate(null);
-        } else {
-          try {
-            setUpdate(await invoke<PackUpdateInfo>('cmd_check_modpack_update', { instanceName }));
-          } catch (e: any) {
-            setUpdate(null);
-            setCheckError(e.toString());
-          }
+          setCheckError(e.toString());
         }
       } else {
         setUpdate(null);
@@ -117,6 +104,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   useEffect(() => {
     if (open) {
       setProgress(null);
+      setRepairReport(null);
       refresh();
     }
   }, [open, refresh]);
@@ -145,12 +133,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
     try {
       await fn();
     } catch (e: any) {
-      addToast(
-        isCurseforgeUnavailable(e)
-          ? t('modpacks.curseforge_unavailable')
-          : t('pack.error', { error: e.toString() }),
-        isCurseforgeUnavailable(e) ? 'info' : 'error',
-      );
+      addToast(t('pack.error', { error: e.toString() }), 'error');
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -160,6 +143,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   };
 
   const handleUpdate = () => runBusy(async () => {
+    setRepairReport(null);
     const rep = await invoke<PackUpdateReport>('cmd_update_modpack', { instanceName });
     addToast(
       t('pack.update_summary', {
@@ -176,11 +160,26 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   });
 
   const handleRepair = () => runBusy(async () => {
-    const rep = await invoke<PackRepairReport>('cmd_repair_modpack', { instanceName });
+    setRepairReport(null);
+    const rep = await invoke<PackRepairReportData>('cmd_repair_modpack', { instanceName });
+    setRepairReport(rep);
+    const unavailable = rep.unavailable ?? [];
     if (rep.failed.length > 0) {
       addToast(
         t('pack.repair_partial', { restored: rep.restored, checked: rep.checked, files: rep.failed.join(', ') }),
         'error',
+      );
+      if (unavailable.length > 0) {
+        addToast(t('pack.repair_unavailable', { files: unavailable.join(', ') }), 'warning');
+      }
+    } else if (unavailable.length > 0) {
+      addToast(
+        t('pack.repair_partial_unavailable', {
+          restored: rep.restored,
+          checked: rep.checked,
+          files: unavailable.join(', '),
+        }),
+        'warning',
       );
     } else {
       addToast(t('pack.repair_success', { restored: rep.restored, checked: rep.checked }), 'success');
@@ -206,13 +205,13 @@ export function PackModal({ open, instanceName, onClose }: Props) {
           <Button
             variant="ghost"
             onClick={handleRepair}
-            disabled={busy || !lock || checking || providerUnavailable}
+            disabled={busy || !lock || checking}
           >
             {t('pack.btn_repair')}
           </Button>
           <Button
             onClick={handleUpdate}
-            disabled={busy || !lock || checking || providerUnavailable || !update || update.up_to_date}
+            disabled={busy || !lock || checking || !update || update.up_to_date}
           >
             {t('pack.btn_update')}
           </Button>
@@ -265,13 +264,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
           </div>
 
           {/* Status */}
-          {!checking && providerUnavailable && (
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-sm)' }}>
-              <AlertTriangle size={14} style={{ color: 'var(--warning)', flexShrink: 0, marginTop: 1 }} />
-              <span style={{ color: 'var(--warning)' }}>{t('modpacks.curseforge_unavailable')}</span>
-            </div>
-          )}
-          {!checking && !checkError && !providerUnavailable && update && (
+          {!checking && !checkError && update && (
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-sm)' }}>
               {update.channel_unknown ? (
                 <>
@@ -298,12 +291,16 @@ export function PackModal({ open, instanceName, onClose }: Props) {
               )}
             </div>
           )}
-          {checkError && !providerUnavailable && (
+          {checkError && (
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-sm)', fontSize: 'var(--font-size-xs)', color: 'var(--warning)' }}>
               <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
               <span>{t('pack.check_error', { error: checkError })}</span>
             </div>
           )}
+
+          {/* Last repair report. It stays in the dialog so unavailable files
+              are visible even when warning toasts are disabled in Settings. */}
+          {!busy && repairReport && <PackRepairReportView report={repairReport} />}
 
           {/* Live progress while update/repair runs */}
           {busy && stageLabel && (

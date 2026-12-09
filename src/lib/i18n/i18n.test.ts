@@ -16,19 +16,6 @@ describe('translation completeness', () => {
   });
 });
 
-describe('CurseForge temporary unavailability message', () => {
-  it('uses the required neutral wording in English and Russian', () => {
-    setLanguage('en');
-    expect(t('modpacks.curseforge_unavailable')).toBe(
-      'CurseForge integration is temporarily unavailable while official API access is being arranged.',
-    );
-    setLanguage('ru');
-    expect(t('modpacks.curseforge_unavailable')).toBe(
-      'Интеграция CurseForge временно недоступна до получения официального доступа к API.',
-    );
-  });
-});
-
 describe('translation interpolation', () => {  it('treats replacement-pattern characters in values literally', () => {
     setLanguage('en');
     const value = t('install.progress', { prepared: '$&', total: "$' and $1" });

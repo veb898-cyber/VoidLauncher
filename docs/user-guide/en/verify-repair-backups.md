@@ -102,10 +102,10 @@ Do not delete the instance folder or shared `libraries`, `assets` or `versions` 
 |---|---|---|---|
 | **Verify Files** | Nothing; it only reports | None | Read-only report |
 | **Repair** | Launcher-managed game, loader and Java files | None | Never modified automatically |
-| **Restore Missing** | Missing files of a tracked Modrinth modpack; paused for CurseForge packs while its integration is unavailable | None | Existing files are skipped |
+| **Restore Missing** | Missing files of a tracked Modrinth or CurseForge modpack | None | Existing files are skipped |
 | **Restore from Backup** | A whole instance or a whole world from a snapshot | Returns to the version in the snapshot | Reverts included files |
 
-**Restore Missing** is the **Modpack** action described in [Modpacks](modpacks.md). It restores pack-managed files that are absent. It is not a checksum repair: a present but modified or corrupt file is skipped. **Verify Files** can confirm that a user file is damaged, but **Repair** never changes user content. If you are sure a pack-managed file is damaged and not an intentional edit, remove it and run **Restore Missing** again, or replace the file manually. For CurseForge packs, **Restore Missing** is paused while official API access is being arranged; installed files are not changed.
+**Restore Missing** is the **Modpack** action described in [Modpacks](modpacks.md). It restores pack-managed files that are absent. It is not a checksum repair: a present but modified or corrupt file is skipped. **Verify Files** can confirm that a user file is damaged, but **Repair** never changes user content. If you are sure a pack-managed file is damaged and not an intentional edit, remove it and run **Restore Missing** again, or replace the file manually.
 
 Use **Restore Missing** when a tracked modpack is missing mods or overrides. Use **Verify Files / Repair** when the game, loader, libraries, assets or Java are missing or damaged. Use a backup when you need to return to an earlier state.
 

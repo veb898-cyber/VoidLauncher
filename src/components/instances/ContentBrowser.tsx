@@ -28,11 +28,12 @@ import {
   type ProviderVersion,
 } from '../../lib/contentProviders';
 import { usePagedCatalog, type CatalogPageRequest } from '../../hooks/usePagedCatalog';
-import { CURSEFORGE_INTEGRATION_ENABLED } from '../../lib/curseforgeStatus';
+import { useSettingsStore } from '../../stores/settingsStore';
 import { batchImportToastType } from '../../lib/localImport';
 import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
 import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
 import { InstallCompatibilityResults } from './InstallCompatibilityResults';
+import { ProjectAuthor } from './ProjectAuthor';
 import { formatBytes } from '../../lib/format';
 import {
   fileProgressPercent,
@@ -221,8 +222,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     setProviderId(next);
     writeContentProviderPreference(contentType, next);
   }, [contentType]);
-  const curseforgeUnavailable =
-    providerId === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED;
+  const curseforgeApiKey = useSettingsStore((s) => s.config?.curseforge_api_key);
   const [sortMode, setSortMode] = useState<SortMode>('downloads');
   // Modrinth has no "oldest" index; we request newest and page backwards.
   // CurseForge supports ascending creation-date order, so it pages normally.
@@ -498,14 +498,14 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   };
   const popularCatalog = usePagedCatalog<Hit>({
     request: { ...catalogBase, mode: 'popular', query: '' },
-    enabled: activeQuery.length === 0 && !curseforgeUnavailable,
+    enabled: activeQuery.length === 0,
     pageSize: PAGE_SIZE,
     fetchPage: fetchCatalogPage,
     itemId: catalogHitId,
   });
   const searchCatalog = usePagedCatalog<Hit>({
     request: { ...catalogBase, mode: 'search', query: activeQuery },
-    enabled: activeQuery.length > 0 && !curseforgeUnavailable,
+    enabled: activeQuery.length > 0,
     pageSize: PAGE_SIZE,
     fetchPage: fetchCatalogPage,
     itemId: catalogHitId,
@@ -1737,16 +1737,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         <SlidingTabs<ProviderId>
           tabs={[
             { id: 'modrinth', label: t('content.provider_modrinth') },
-            {
-              id: 'curseforge',
-              label: curseforgeUnavailable ? (
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  {t('content.provider_curseforge')}
-                  <AlertTriangle size={10} aria-hidden="true" style={{ color: 'var(--warning)' }} />
-                </span>
-              ) : t('content.provider_curseforge'),
-              title: curseforgeUnavailable ? t('modpacks.curseforge_unavailable') : undefined,
-            },
+            { id: 'curseforge', label: t('content.provider_curseforge') },
           ]}
           active={providerId}
           onChange={changeProvider}
@@ -1756,10 +1747,8 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         />
       </div>
 
-      {/* CurseForge is disabled until official API access is arranged. The
-          provider tab stays visible, but no request is started and no API key
-          is ever requested from the user. */}
-      {curseforgeUnavailable && (
+      {/* CurseForge without a configured key: search would just 401. */}
+      {providerId === 'curseforge' && !curseforgeApiKey && (
         <div
           style={{
             margin: 'var(--space-xs) var(--space-xl) 0',
@@ -1772,7 +1761,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             flexShrink: 0,
           }}
         >
-          {t('modpacks.curseforge_unavailable')}
+          {t('modpacks.curseforge_key_missing')}
         </div>
       )}
 
@@ -1827,6 +1816,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                   <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', marginTop: 2 }}>
                     {hit.downloads != null && t('content.download_count', { n: formatDownloads(hit.downloads) })}
                   </div>
+                  <ProjectAuthor author={hit.author} block />
                 </div>
                 <Button size="sm" variant={installed ? 'ghost' : added ? 'ghost' : 'primary'} onClick={(e) => { e.stopPropagation(); installed ? undefined : added ? removeByProjectId(hit.project_id) : addLatest(hit); }} disabled={installed || addingId === hit.project_id} loading={addingId === hit.project_id} style={{ flexShrink: 0, alignSelf: 'center', color: installed ? 'var(--text-tertiary)' : added ? 'var(--color-danger)' : undefined }}>
                   {installed ? <><Check size={12} /> {t('content.already_installed')}</> : added ? <X size={12} /> : <><Download size={12} /> {t('content.add_btn')}</>}
@@ -1851,11 +1841,9 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
             >
               <AlertTriangle size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
               <span style={{ flex: 1, minWidth: 0 }}>
-                {providerId === 'curseforge'
-                  ? t('modpacks.curseforge_unavailable')
-                  : t(displayHits.length === 0 ? 'content.load_error' : 'content.load_more_error', {
-                      error: activeCatalog.error,
-                    })}
+                {t(displayHits.length === 0 ? 'content.load_error' : 'content.load_more_error', {
+                  error: activeCatalog.error,
+                })}
               </span>
               <Button size="sm" variant="secondary" onClick={activeCatalog.retry} style={{ flexShrink: 0 }}>
                 {t('common.retry')}
@@ -1885,6 +1873,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                     {selected.downloads != null && (
                       <p style={{ margin: '4px 0 0', fontSize: 'var(--font-size-xs)', color: 'var(--text-tertiary)' }}>{t('content.download_count', { n: formatDownloads(selected.downloads) })}</p>
                     )}
+                    <ProjectAuthor author={selected.author} block />
                   </div>
                   <Button size="sm" variant={isInstalled(selected.project_id, selected.slug, selected.title) ? 'ghost' : isAdded(selected.project_id, selected.slug, selected.title) ? 'ghost' : 'primary'}
                     onClick={() => addLatest(selected)}

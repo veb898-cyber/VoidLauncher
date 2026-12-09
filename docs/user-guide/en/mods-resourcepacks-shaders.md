@@ -26,7 +26,7 @@ The installed-content list shows an ON checkbox, the content name, version and p
 
 | Control | What it does |
 |---|---|
-| **Download mods / Download resource packs / Download shader packs** | Opens the Modrinth catalog; the CurseForge tab is visible but temporarily unavailable. |
+| **Download mods / Download resource packs / Download shader packs** | Opens the content catalog. Choose **Modrinth** or **CurseForge**. |
 | **Add File** | Imports one or more local files. Mods must be `.jar`; packs must be `.zip`. |
 | **Add Folder** | Imports a resource pack or shader pack folder. This button is not shown for mods. |
 | **Check for updates** | Checks the selected files, or all files when nothing is selected. |
@@ -44,7 +44,7 @@ You can also right-click a row for a context menu with **Enable/Disable**, **Mov
 
 1. Open the instance's **Mods** tab.
 2. Select **Download mods**.
-3. At the top of the catalog, choose **Modrinth**. The **CurseForge** tab shows the temporary unavailability message.
+3. At the top of the catalog, choose **Modrinth** or **CurseForge**.
 4. Browse the popular projects or type a query and select **Find**. Use **Downloads**, **Newest** or **Oldest** to sort the results.
 5. Select a project to open its details. Read the description and choose a version, or select **Add** to use the latest compatible version.
 6. Repeat for other mods. The selected items appear in the bar at the bottom.
@@ -69,7 +69,7 @@ The confirmation screen has these parts:
 | Source | Notes |
 |---|---|
 | **Modrinth** | The default catalog. |
-| **CurseForge** | Temporarily unavailable while official API access is being arranged. |
+| **CurseForge** | Community catalog with mods, resource packs, shader packs and modpacks. |
 
 ### Install a mod from a file
 

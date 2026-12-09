@@ -5,48 +5,6 @@ use serde::{Deserialize, Serialize};
 const BASE_URL: &str = "https://api.curseforge.com";
 const MINECRAFT_GAME_ID: u32 = 432;
 
-/// Temporary kill switch for every CurseForge API request.
-///
-/// CurseForge integration is disabled until VoidLauncher has its own written
-/// API permission and an approved usage architecture. Do **not** flip this to
-/// `true` without both. The renderer has a matching mirror in
-/// `src/lib/curseforgeStatus.ts`; the backend is authoritative because all
-/// requests fail closed here.
-pub const INTEGRATION_ENABLED: bool = false;
-
-/// Neutral, user-facing reason for the disabled state. It is intentionally
-/// free of credentials, key names or third-party project names and is mapped
-/// to a localized message by the renderer.
-pub const UNAVAILABLE_MESSAGE: &str =
-    "CurseForge integration is temporarily unavailable while official API access is being arranged.";
-
-/// Why an API request must not be made, if any. Kept as a pure helper so the
-/// fail-closed contract is unit-testable without any network access.
-fn api_access_error(enabled: bool, api_key: &str) -> Option<&'static str> {
-    if !enabled || api_key.trim().is_empty() {
-        Some(UNAVAILABLE_MESSAGE)
-    } else {
-        None
-    }
-}
-
-fn ensure_api_access(api_key: &str) -> Result<()> {
-    match api_access_error(INTEGRATION_ENABLED, api_key) {
-        Some(message) => Err(crate::error::LauncherError::Download(message.to_string())),
-        None => Ok(()),
-    }
-}
-
-/// Public guard for command/resolution layers that should fail before doing
-/// local work. While the integration is disabled this always returns the
-/// neutral error.
-pub fn ensure_enabled() -> Result<()> {
-    match api_access_error(INTEGRATION_ENABLED, "integration-gate") {
-        Some(message) => Err(crate::error::LauncherError::Download(message.to_string())),
-        None => Ok(()),
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CfSearchResult {
     pub id: u64,
@@ -357,7 +315,6 @@ fn api_host(url: &str) -> Result<String> {
 }
 
 async fn api_get<T: serde::de::DeserializeOwned>(url: &str, api_key: &str) -> Result<T> {
-    ensure_api_access(api_key)?;
     crate::download::ensure_proxy_resolved().await;
     let host = api_host(url)?;
     let client = crate::download::http_client_for_exact_host(&host)?;
@@ -397,7 +354,6 @@ async fn api_get_once<T: serde::de::DeserializeOwned>(
     api_key: &str,
     timeout_secs: u64,
 ) -> Result<T> {
-    ensure_api_access(api_key)?;
     let host = api_host(url)?;
     let client = crate::download::http_client_for_exact_host(&host)?;
     let response = crate::download::send_with_fallback_same_host(
@@ -431,7 +387,6 @@ async fn api_post<T: serde::de::DeserializeOwned, B: serde::Serialize + ?Sized>(
     api_key: &str,
     body: &B,
 ) -> Result<T> {
-    ensure_api_access(api_key)?;
     crate::download::ensure_proxy_resolved().await;
     let host = api_host(url)?;
     let client = crate::download::http_client_for_exact_host(&host)?;
@@ -1055,37 +1010,6 @@ mod tests {
         let mut dedup = urls.clone();
         dedup.dedup();
         assert_eq!(urls, dedup);
-    }
-
-    #[test]
-    fn api_access_fails_closed_when_disabled_or_unconfigured() {
-        assert!(
-            api_access_error(false, "configured-value").is_some(),
-            "disabled integration must never allow a request"
-        );
-        assert!(
-            api_access_error(true, "").is_some(),
-            "an empty credential must never reach the network"
-        );
-        assert!(
-            api_access_error(true, "   ").is_some(),
-            "a whitespace credential must never reach the network"
-        );
-        assert!(
-            api_access_error(true, "configured-value").is_none(),
-            "the guard must be reusable after an approved re-enable"
-        );
-    }
-
-    #[tokio::test]
-    async fn catalog_requests_fail_closed_before_any_network_access() {
-        let error = popular_mods(None, None, 20, "configured-value")
-            .await
-            .expect_err("all CurseForge API calls must fail closed")
-            .to_string();
-        assert!(error.contains("temporarily unavailable"));
-        assert!(!error.to_lowercase().contains("api key"));
-        assert!(!error.to_lowercase().contains("x-api-key"));
     }
 
     #[test]

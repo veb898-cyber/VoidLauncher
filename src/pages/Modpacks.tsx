@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { listen } from '@tauri-apps/api/event';
-import { Search, X, Check, Download, CirclePause, CirclePlay, AlertTriangle } from 'lucide-react';
+import { Search, X, Check, Download, CirclePause, CirclePlay } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { SnakeSpinner } from '../components/ui/SnakeSpinner';
 import { EmptyState } from '../components/ui/EmptyState';
@@ -14,7 +14,7 @@ import {
   fileProgressPercent,
   importProgressPercent,
 } from '../lib/downloadProgress';
-import { CURSEFORGE_INTEGRATION_ENABLED } from '../lib/curseforgeStatus';
+import { useSettingsStore } from '../stores/settingsStore';
 import { useRemoteImage, IconShine } from '../lib/remoteImage';
 import { ImportReportPanel } from '../components/import/ImportReportPanel';
 import { reportHasGaps } from '../lib/importReport';
@@ -170,6 +170,7 @@ export function Modpacks() {
     onImportProgress: s.onImportProgress,
   })));
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const curseforgeApiKey = useSettingsStore((s) => s.config?.curseforge_api_key);
 
   const {
     tab, query, mcFilter, loadingByTab, loadingMore,
@@ -181,7 +182,6 @@ export function Modpacks() {
   } = store;
 
   const loading = loadingByTab[tab];
-  const curseforgeUnavailable = tab === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED;
 
   // Listen for retry + byte-level progress events while this page exists;
   // state itself lives in the store so it survives page switches.
@@ -231,7 +231,6 @@ export function Modpacks() {
 
   // Load the initial catalog once per page mount (per tab, cached in store)
   useEffect(() => {
-    if (tab === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) return;
     const dataReady = tab === 'atlauncher'
       ? atlPacks.length > 0
       : tab === 'curseforge'
@@ -443,7 +442,6 @@ export function Modpacks() {
                 store.setInstallCfFileId(null);
                 store.setInstallAtlVersion('');
                 if (tab === 'curseforge') {
-                  if (!CURSEFORGE_INTEGRATION_ENABLED) return;
                   import('@tauri-apps/api/core').then(({ invoke }) => {
                     invoke<any>('cmd_get_curseforge_modpack_files', { modId: (selected as CfHit).id, mcVersion: e.target.value || null, loader: null })
                       .then((res) => useModpacksStore.setState({ versions: res.data || [] }))
@@ -510,19 +508,10 @@ export function Modpacks() {
       {/* Installers: tab row with one indicator that slides between the
           buttons (owner directive: the frame must travel, not pop). */}
       <SlidingTabs<ModpacksTab>
-        tabs={(['modrinth', 'curseforge', 'atlauncher'] as ModpacksTab[]).map((tb) => {
-          const unavailable = tb === 'curseforge' && curseforgeUnavailable;
-          return {
-            id: tb,
-            label: unavailable ? (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                {t(`modpacks.tab_${tb}`)}
-                <AlertTriangle size={11} aria-hidden="true" style={{ color: 'var(--warning)' }} />
-              </span>
-            ) : t(`modpacks.tab_${tb}`),
-            title: unavailable ? t('modpacks.curseforge_unavailable') : undefined,
-          };
-        })}
+        tabs={(['modrinth', 'curseforge', 'atlauncher'] as ModpacksTab[]).map((tb) => ({
+          id: tb,
+          label: t(`modpacks.tab_${tb}`),
+        }))}
         active={tab}
         onChange={(tb) => store.switchTab(tb)}
         ariaLabel={t('modpacks.title')}
@@ -559,9 +548,9 @@ export function Modpacks() {
         )}
       </div>
 
-      {curseforgeUnavailable && (
+      {tab === 'curseforge' && !curseforgeApiKey && (
         <div style={{ padding: 'var(--space-lg)', background: 'var(--warning-dim)', borderRadius: 'var(--radius-md)', color: 'var(--text-secondary)', fontSize: 'var(--font-size-sm)' }}>
-          {t('modpacks.curseforge_unavailable')}
+          {t('modpacks.curseforge_key_missing')}
         </div>
       )}
 
@@ -581,7 +570,7 @@ export function Modpacks() {
           {!loading && tab === 'modrinth' && mrResults.length === 0 && (
             <EmptyState icon={<Search size={28} />} title={t('modpacks.empty')} compact />
           )}
-          {!loading && tab === 'curseforge' && !curseforgeUnavailable && cfResults.length === 0 && (
+          {!loading && tab === 'curseforge' && cfResults.length === 0 && (
             <EmptyState icon={<Search size={28} />} title={t('modpacks.empty')} compact />
           )}
           {!loading && tab === 'atlauncher' && atlFiltered.length === 0 && (

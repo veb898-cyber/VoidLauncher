@@ -85,13 +85,13 @@ The in-app report is safer than manually copying a log because it redacts known 
 - **Symptoms:** the catalog does not load; search fails; results are empty; **No compatible version found**; installation from the catalog fails.
 - **Possible causes:** network or proxy failure; temporary provider outage or rate limit; filters that exclude the project; no version for the selected Minecraft version and loader.
 - **What to check:** confirm the internet connection and proxy; retry the search; clear filters; check the project's supported Minecraft versions and loader; try the other catalog.
-- **VoidLauncher tools:** **Retry**, another catalog tab, or local import of a file you already have. CurseForge integration is temporarily unavailable while official API access is being arranged; Modrinth and ATLauncher remain available.
+- **VoidLauncher tools:** **Retry**, another catalog tab, or local import of a file you already have.
 - **Logs:** **Terminal → Launcher Logs** and the catalog error message.
 - **When to report:** if a specific project consistently fails while other projects work, include the project URL or ID, the exact error and the launcher log. Do not include account secrets.
 
-### CurseForge shows a temporary unavailability message
+### CurseForge requests fail temporarily
 
-This is expected while official API access is being arranged. Modrinth and ATLauncher remain available. Installed CurseForge mods and packs stay on disk and can still be launched; catalog installs, updates and CurseForge pack imports are paused until access is restored.
+The catalog, install and update requests depend on the CurseForge service. Rate limits and short outages are reported as an error with a **Retry** action. Installed CurseForge mods and packs stay on disk and remain launchable, and Modrinth and ATLauncher remain available.
 
 ## A mod or modpack does not install
 

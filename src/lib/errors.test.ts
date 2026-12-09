@@ -35,18 +35,6 @@ describe('friendlyErrorMessage', () => {
     );
   });
 
-  it('maps the disabled CurseForge integration to the neutral catalog message', () => {
-    expect(
-      friendlyErrorMessage(
-        'CurseForge integration is temporarily unavailable while official API access is being arranged.',
-        t,
-      ),
-    ).toBe('t:modpacks.curseforge_unavailable');
-    expect(friendlyErrorMessage('curseforge_unavailable', t)).toBe(
-      't:modpacks.curseforge_unavailable',
-    );
-  });
-
   it('maps access, disk and launch failures', () => {
     expect(friendlyErrorMessage('Access is denied. (os error 5)', t)).toBe(
       't:errors.access',

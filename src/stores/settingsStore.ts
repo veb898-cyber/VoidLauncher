@@ -23,7 +23,7 @@ export interface AppConfig {
   // (fields are no longer editable in the UI).
   show_snapshots: boolean;
   show_old_versions: boolean;
-  /** Retired CurseForge field (integration disabled; never editable or populated). */
+  /** CurseForge API key — only used by Rust; not editable in the UI. */
   curseforge_api_key: string;
   /**
    * Load the pinned authlib-injector Java agent for Ely.by accounts.

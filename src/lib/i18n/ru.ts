@@ -646,6 +646,7 @@ export const ru: Record<string, string> = {
   'content.leave_unsaved_text':          'В настройках есть несохранённые изменения. Если уйти со страницы, они будут потеряны.',
   'content.empty_results':             '{label} не найдены',
   'content.download_count':            '{n} скачиваний',
+  'content.by_author':                 'автор: {author}',
   'content.add_btn':                   'Добавить',
   'content.added_btn':                 'Добавлено',
   'content.already_installed':         'Установлен',
@@ -1194,7 +1195,7 @@ export const ru: Record<string, string> = {
 
   // ── Modpack Catalog ─────────────────────────────────────────
   'modpacks.title':                    'Модпаки',
-  'modpacks.subtitle':                 'Просмотр и установка модпаков с Modrinth и ATLauncher. CurseForge временно недоступен.',
+  'modpacks.subtitle':                 'Просмотр и установка модпаков с Modrinth, CurseForge и ATLauncher',
   'modpacks.tab_modrinth':             'Modrinth',
   'modpacks.tab_curseforge':           'CurseForge',
   'modpacks.tab_atlauncher':           'ATLauncher',
@@ -1228,7 +1229,7 @@ export const ru: Record<string, string> = {
   'import_report.retry':               'Повторить загрузку ({n})',
   'import_report.dismiss':             'Скрыть',
 
-  'modpacks.curseforge_unavailable':   'Интеграция CurseForge временно недоступна до получения официального доступа к API.',
+  'modpacks.curseforge_key_missing':   'Ключ CurseForge API не настроен.',
   'modpacks.loading':                  'Загрузка...',
   'modpacks.retry_hint':               '(попытка {attempt}/{total})',
   'modpacks.file_progress':            'Файл: {bytes} / {total} ({percent}%)',
@@ -1387,6 +1388,8 @@ export const ru: Record<string, string> = {
   'pack.update_overrides_kept':        'Сохранено файлов конфигурации: {n}. Возможно, в них есть ваши изменения, а пакет не подтвердил, что владеет ими. Если нужны версии из пака, используйте «Восстановить».',
   'pack.repair_success':               'Восстановлено {restored} из {checked} файлов',
   'pack.repair_partial':               'Восстановлено {restored} из {checked} файлов. Ошибки: {files}',
+  'pack.repair_partial_unavailable':   'Восстановлено {restored} из {checked} файлов. Недоступны: {files}',
+  'pack.repair_unavailable':           'Недоступны: {files}',
   'pack.btn_update':                   'Обновить',
   'pack.btn_repair':                   'Восстановить недостающие',
   'pack.stage_updating_pack':          'Проверка версии пака...',

@@ -43,13 +43,13 @@ Loader versions are requested from the respective official services. A loader ma
 
 ### Manage mods, resource packs and shader packs
 
-You can browse and install mods, resource packs and shader packs from Modrinth (CurseForge is temporarily unavailable while official API access is being arranged), or import local files. Installed content can be enabled, disabled or removed per instance. Resource packs have a configurable priority order.
+You can browse and install mods, resource packs and shader packs from Modrinth and CurseForge, or import local files. Installed content can be enabled, disabled or removed per instance. Resource packs have a configurable priority order.
 
 For mods, the launcher can check for updates and review compatibility before installing or updating. The installed mod list of an instance can also be exported.
 
 ### Install and update modpacks
 
-VoidLauncher can browse and install modpacks from Modrinth and ATLauncher. CurseForge is temporarily unavailable while official API access is being arranged. It can also import `.mrpack` and ZIP modpack archives. Each installed modpack becomes a separate instance with its own loader and Minecraft version.
+VoidLauncher can browse and install modpacks from Modrinth, CurseForge and ATLauncher. It can also import `.mrpack` and ZIP modpack archives. Each installed modpack becomes a separate instance with its own loader and Minecraft version.
 
 Supported modpacks can be updated and repaired. Updating a modpack does not mix its files with another instance.
 
@@ -138,7 +138,7 @@ The amount of free disk space depends on the Minecraft version, mods, modpacks a
 | **Tokio** | The asynchronous runtime used by the native backend for network and file work. |
 | **Mojang services** | Minecraft version metadata, game files and assets. |
 | **Loader services** | Fabric, Forge and NeoForge version metadata and installer files. |
-| **Modrinth, CurseForge and ATLauncher** | Modrinth provides mod, resource pack, shader pack and modpack catalogs; ATLauncher provides modpacks. CurseForge is temporarily unavailable while official API access is being arranged. |
+| **Modrinth, CurseForge and ATLauncher** | Modrinth and CurseForge provide mod, resource pack, shader pack and modpack catalogs; ATLauncher provides modpacks. |
 | **Microsoft and Ely.by** | Account authentication. |
 | **GitHub Releases** | Launcher releases and update metadata. |
 | **Tailscale** | The private network used by the experimental Rooms feature. |

@@ -643,6 +643,7 @@ export const en = {
   'content.leave_unsaved_text':          'You have unsaved settings changes. Leaving this page will discard them.',
   'content.empty_results':             'No {label} found',
   'content.download_count':            '{n} downloads',
+  'content.by_author':                 'by {author}',
   'content.add_btn':                   'Add',
   'content.added_btn':                 'Added',
   'content.already_installed':         'Installed',
@@ -1191,7 +1192,7 @@ export const en = {
 
   // ── Modpack Catalog ─────────────────────────────────────────
   'modpacks.title':                    'Modpacks',
-  'modpacks.subtitle':                 'Browse and install modpacks from Modrinth and ATLauncher. CurseForge is temporarily unavailable.',
+  'modpacks.subtitle':                 'Browse and install modpacks from Modrinth, CurseForge and ATLauncher',
   'modpacks.tab_modrinth':             'Modrinth',
   'modpacks.tab_curseforge':           'CurseForge',
   'modpacks.tab_atlauncher':           'ATLauncher',
@@ -1225,7 +1226,7 @@ export const en = {
   'import_report.retry':               'Retry download ({n})',
   'import_report.dismiss':             'Dismiss',
 
-  'modpacks.curseforge_unavailable':   'CurseForge integration is temporarily unavailable while official API access is being arranged.',
+  'modpacks.curseforge_key_missing':   'CurseForge API key is not configured.',
   'modpacks.loading':                  'Loading...',
   'modpacks.retry_hint':               '(attempt {attempt}/{total})',
   'modpacks.file_progress':            'File: {bytes} / {total} ({percent}%)',
@@ -1384,6 +1385,8 @@ export const en = {
   'pack.update_overrides_kept':        'Kept {n} existing config file(s) that may contain your changes. The pack did not prove it owns them; use Repair if you want the pack copies restored.',
   'pack.repair_success':               'Restored {restored} of {checked} files',
   'pack.repair_partial':               'Restored {restored} of {checked} files. Failed: {files}',
+  'pack.repair_partial_unavailable':   'Restored {restored} of {checked} files. Unavailable: {files}',
+  'pack.repair_unavailable':           'Unavailable: {files}',
   'pack.btn_update':                   'Update',
   'pack.btn_repair':                   'Restore Missing',
   'pack.stage_updating_pack':          'Checking pack version...',

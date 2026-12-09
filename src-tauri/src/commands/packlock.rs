@@ -1813,27 +1813,6 @@ pub struct PackUpdateInfo {
     /// are intentionally disabled; a later publication date is not a version
     /// order.
     pub version_order_unknown: bool,
-    /// The provider integration is temporarily unavailable (for example while
-    /// official CurseForge API access is being arranged). The UI must not
-    /// present the pack as "up to date" and must disable provider actions.
-    #[serde(default)]
-    pub provider_unavailable: bool,
-}
-
-/// Update state returned for a tracked pack whose provider integration is
-/// temporarily disabled. Deliberately not "up to date": nothing was checked.
-fn provider_unavailable_update_info(lock: &PackLock) -> PackUpdateInfo {
-    PackUpdateInfo {
-        up_to_date: false,
-        current_file_id: lock.file_id.clone(),
-        current_version: lock.file_display_name.clone(),
-        latest_file_id: None,
-        latest_version: None,
-        latest_file_name: None,
-        channel_unknown: false,
-        version_order_unknown: false,
-        provider_unavailable: true,
-    }
 }
 
 /// Compare the lock's version identity against the newest pack release.
@@ -1847,9 +1826,6 @@ pub async fn cmd_check_modpack_update(
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
         "curseforge" => {
-            if !curseforge::INTEGRATION_ENABLED {
-                return Ok(provider_unavailable_update_info(&lock));
-            }
             let candidate = curseforge_update_candidate(&lock, &ctx.api_key).await?;
             let (
                 up_to_date,
@@ -1882,7 +1858,6 @@ pub async fn cmd_check_modpack_update(
                 up_to_date,
                 channel_unknown,
                 version_order_unknown,
-                provider_unavailable: false,
                 current_file_id: lock.file_id.clone(),
                 current_version: lock.file_display_name.clone(),
                 latest_file_id,
@@ -1930,7 +1905,6 @@ pub async fn cmd_check_modpack_update(
                 up_to_date,
                 channel_unknown,
                 version_order_unknown,
-                provider_unavailable: false,
                 current_file_id: lock.file_id.clone(),
                 current_version: lock.file_display_name.clone(),
                 latest_file_id,
@@ -1974,10 +1948,7 @@ pub async fn cmd_update_modpack(
     let lock = PackLock::read(&ctx.instance_dir)
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
-        "curseforge" => {
-            curseforge::ensure_enabled().map_err(|e| e.to_string())?;
-            update_curseforge(&app, &ctx, lock).await
-        }
+        "curseforge" => update_curseforge(&app, &ctx, lock).await,
         "modrinth" => update_modrinth(&app, &ctx, lock).await,
         p => Err(format!("Unsupported pack provider: {}", p)),
     }
@@ -1989,6 +1960,24 @@ pub struct PackRepairReport {
     pub restored: usize,
     pub skipped: usize,
     pub failed: Vec<String>,
+    /// Files the provider still lists in the manifest but no longer serves
+    /// (deleted or broken). They are reported separately from hard failures:
+    /// the rest of the repair can still succeed, and the UI must not present
+    /// this as a complete restore.
+    #[serde(default)]
+    pub unavailable: Vec<String>,
+}
+
+impl PackRepairReport {
+    fn new() -> Self {
+        Self {
+            checked: 0,
+            restored: 0,
+            skipped: 0,
+            failed: Vec::new(),
+            unavailable: Vec::new(),
+        }
+    }
 }
 
 /// Re-install anything the manifest lists but the instance is missing
@@ -2010,10 +1999,7 @@ pub async fn cmd_repair_modpack(
     let lock = PackLock::read(&ctx.instance_dir)
         .ok_or_else(|| "This instance is not a tracked modpack.".to_string())?;
     match lock.provider.as_str() {
-        "curseforge" => {
-            curseforge::ensure_enabled().map_err(|e| e.to_string())?;
-            repair_curseforge(&app, &ctx, lock).await
-        }
+        "curseforge" => repair_curseforge(&app, &ctx, lock).await,
         "modrinth" => repair_modrinth(&app, &ctx, lock).await,
         p => Err(format!("Unsupported pack provider: {}", p)),
     }
@@ -2534,6 +2520,89 @@ fn repair_temp_zip(tag: &str, instance_name: &str, file_id: &str, extension: &st
     ))
 }
 
+/// How a manifest row is satisfied by the installed content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfRepairMatch {
+    /// The exact provider file id is installed.
+    Exact(usize),
+    /// Another file of the same project and content class is installed. This
+    /// is the normal state after the user updated the mod through the update
+    /// dialog: the pack's old file is gone, but the project is not missing.
+    SameProject(usize),
+    /// No installed file satisfies this row; restore it.
+    Missing,
+}
+
+/// Match a manifest row against installed CurseForge content.
+///
+/// Identity is provider + project + content class, not the file id alone. A
+/// mod updated through the normal updater keeps its project id but gets a new
+/// file id; Restore Missing must not treat the pack's previous file as missing
+/// and install a second copy next to the updated one. Exact file ids are
+/// consumed first so a pack that really lists two files of one project still
+/// gets one installed file per row.
+fn match_cf_repair_entry(
+    installed: &[content::InstalledContent],
+    consumed: &mut [bool],
+    project_id: &str,
+    file_id: &str,
+    class: crate::curseforge::CfContentClass,
+) -> CfRepairMatch {
+    debug_assert_eq!(installed.len(), consumed.len());
+    for (index, item) in installed.iter().enumerate() {
+        if consumed[index] || item.provider != "curseforge" {
+            continue;
+        }
+        if item.project_id.as_deref() == Some(project_id)
+            && item.file_id.as_deref() == Some(file_id)
+        {
+            consumed[index] = true;
+            return CfRepairMatch::Exact(index);
+        }
+    }
+    for (index, item) in installed.iter().enumerate() {
+        if consumed[index] || item.provider != "curseforge" {
+            continue;
+        }
+        if item.project_id.as_deref() == Some(project_id)
+            && item.content_type == class.content_type()
+        {
+            consumed[index] = true;
+            return CfRepairMatch::SameProject(index);
+        }
+    }
+    CfRepairMatch::Missing
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfRepairFileState {
+    Available,
+    Unavailable,
+}
+
+fn cf_repair_file_state(file: &curseforge::CfFile) -> CfRepairFileState {
+    if file.is_available == Some(false) {
+        CfRepairFileState::Unavailable
+    } else {
+        CfRepairFileState::Available
+    }
+}
+
+/// CurseForge reports a deleted/broken file as unavailable after the metadata
+/// call; `download_mod_file` uses the same wording. That is a permanent
+/// per-file condition, not a reason to abort the whole repair.
+fn cf_error_means_unavailable(error: &str) -> bool {
+    error.contains("is not available")
+}
+
+fn record_cf_repair_error(report: &mut PackRepairReport, label: &str, error: &str) {
+    if cf_error_means_unavailable(error) {
+        report.unavailable.push(format!("{label}: {error}"));
+    } else {
+        report.failed.push(format!("{label}: {error}"));
+    }
+}
+
 /// CF manifest repair: identity checks against the sidecar index, pack zip
 /// re-download for missing overrides. Everything is downloaded/extracted into
 /// a staging folder first; the instance is modified only by the shared
@@ -2544,14 +2613,10 @@ async fn repair_curseforge(
     lock: PackLock,
 ) -> Result<PackRepairReport, String> {
     let installed = list_cf_installed(&ctx.mc_dir);
+    let mut consumed = vec![false; installed.len()];
     let manifest_files = packlock::manifest_files(&lock.manifest);
     let total = manifest_files.len();
-    let mut report = PackRepairReport {
-        checked: 0,
-        restored: 0,
-        skipped: 0,
-        failed: Vec::new(),
-    };
+    let mut report = PackRepairReport::new();
 
     let staging = operation_staging_dir(&ctx.instance_dir, "pack-repair");
     let stage_mods = staging.join("mods");
@@ -2579,12 +2644,26 @@ async fn repair_curseforge(
         // ---- Content listed by the manifest but missing/misclassified here ----
         for (i, (pid_str, fid_str)) in manifest_files.iter().enumerate() {
             report.checked += 1;
-            let pid = pid_str
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid CurseForge project id '{}'", pid_str))?;
-            let fid = fid_str
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid CurseForge file id '{}'", fid_str))?;
+            let pid = match pid_str.parse::<u64>() {
+                Ok(pid) => pid,
+                Err(_) => {
+                    report.failed.push(format!(
+                        "{}:{}: Invalid CurseForge project id",
+                        pid_str, fid_str
+                    ));
+                    continue;
+                }
+            };
+            let fid = match fid_str.parse::<u64>() {
+                Ok(fid) => fid,
+                Err(_) => {
+                    report.failed.push(format!(
+                        "{}:{}: Invalid CurseForge file id",
+                        pid_str, fid_str
+                    ));
+                    continue;
+                }
+            };
             let class = match curseforge::content_class_from_bulk(&projects, pid) {
                 Some(class) => class,
                 None => {
@@ -2601,26 +2680,38 @@ async fn repair_curseforge(
                     continue;
                 }
             };
-            let old = installed.iter().find(|ic| {
-                ic.provider == "curseforge"
-                    && ic.project_id.as_deref() == Some(pid_str.as_str())
-                    && ic.file_id.as_deref() == Some(fid_str.as_str())
-            });
-            if let Some(old) = old {
-                if old.content_type == class.content_type() {
+            let mut old_index = None;
+            match match_cf_repair_entry(&installed, &mut consumed, pid_str, fid_str, class) {
+                CfRepairMatch::Exact(index) => {
+                    let old = &installed[index];
+                    if old.content_type == class.content_type() {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    old_index = Some(index);
+                    // The file exists but in the wrong content folder (for
+                    // example a resource pack installed by an older build).
+                    // Restore it to its real class instead of leaving a broken
+                    // pack.
+                    let old_dir = cf_destination_dir(
+                        &ctx.mc_dir,
+                        cf_content_class_for_type(&old.content_type),
+                    );
+                    plan.removals.push(PlannedRemoval {
+                        path: old_dir.join(&old.filename),
+                        is_mod: false,
+                        counted: false,
+                    });
+                }
+                CfRepairMatch::SameProject(_) => {
+                    // The project is installed with another file id: this is
+                    // the normal state after the user updated the mod through
+                    // the update dialog. The pack's older file is not missing
+                    // and must not be restored next to the updated one.
                     report.skipped += 1;
                     continue;
                 }
-                // The file exists but in the wrong content folder (for example
-                // a resource pack installed by an older build). Restore it to
-                // its real class instead of leaving a broken pack.
-                let old_dir =
-                    cf_destination_dir(&ctx.mc_dir, cf_content_class_for_type(&old.content_type));
-                plan.removals.push(PlannedRemoval {
-                    path: old_dir.join(&old.filename),
-                    is_mod: false,
-                    counted: false,
-                });
+                CfRepairMatch::Missing => {}
             }
             emit(
                 app,
@@ -2632,22 +2723,47 @@ async fn repair_curseforge(
             if i > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
-            let cf_file = curseforge::get_mod_file(pid, fid, &ctx.api_key)
-                .await
-                .map_err(|e| format!("CurseForge info for {} failed: {}", pid_str, e))?;
-            check_safe_file_name(&cf_file.file_name).map_err(|e| e.to_string())?;
+            let label = format!("{}:{}", pid_str, fid_str);
+            let cf_file = match curseforge::get_mod_file(pid, fid, &ctx.api_key).await {
+                Ok(file) => file,
+                Err(e) => {
+                    record_cf_repair_error(&mut report, &label, &e.to_string());
+                    continue;
+                }
+            };
+            if cf_repair_file_state(&cf_file) == CfRepairFileState::Unavailable {
+                report
+                    .unavailable
+                    .push(format!("{label}: {}", cf_file.file_name));
+                continue;
+            }
+            if let Err(e) = check_safe_file_name(&cf_file.file_name) {
+                report.failed.push(format!("{label}: {e}"));
+                continue;
+            }
             let rel = format!("{}/{}", class.folder(), cf_file.file_name);
-            extract_budget.claim_path(&rel).map_err(|e| e.to_string())?;
+            if let Err(e) = extract_budget.claim_path(&rel) {
+                report.failed.push(format!("{label}: {e}"));
+                continue;
+            }
             let staged = cf_staged_path(&stage_mods, class, &cf_file.file_name);
             if let Some(parent) = staged.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create staging folder: {}", e))?;
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    report
+                        .failed
+                        .push(format!("{label}: Cannot create staging folder: {e}"));
+                    continue;
+                }
             }
-            curseforge::download_mod_file(pid, fid, &cf_file, &ctx.api_key, &staged)
-                .await
-                .map_err(|e| format!("Download of {} failed: {}", cf_file.file_name, e))?;
-            let preserve_disabled = old
-                .map(|o| o.filename.ends_with(".disabled"))
+            if let Err(e) =
+                curseforge::download_mod_file(pid, fid, &cf_file, &ctx.api_key, &staged).await
+            {
+                let _ = std::fs::remove_file(&staged);
+                record_cf_repair_error(&mut report, &label, &e.to_string());
+                continue;
+            }
+            let preserve_disabled = old_index
+                .map(|index| installed[index].filename.ends_with(".disabled"))
                 .unwrap_or(false);
             let display = cf_file.display_name.clone();
             plan.installs.push(PlannedInstall {
@@ -2689,25 +2805,36 @@ async fn repair_curseforge(
                 total + 1,
                 "Restoring pack overrides...",
             );
-            let pack_pid = parse_id(&lock.pack_project_id, "pack")?;
-            let file_id = parse_id(&lock.file_id, "file")?;
-            let file = curseforge::get_mod_file(pack_pid, file_id, &ctx.api_key)
-                .await
-                .map_err(|e| format!("Pack archive info failed: {}", e))?;
-            curseforge::download_mod_file(pack_pid, file_id, &file, &ctx.api_key, &temp_zip)
-                .await
-                .map_err(|e| format!("Pack archive download failed: {}", e))?;
-            let installs = stage_repair_overrides(
-                &temp_zip,
-                OverridePrefix::CurseForge(repair_overrides_prefix.clone()),
-                &missing,
-                &stage_overrides,
-                &ctx.mc_dir,
-                "curseforge",
-                &mut extract_budget,
-            )?;
-            report.checked += installs.len();
-            plan.installs.extend(installs);
+            let overrides: Result<Vec<PlannedInstall>, String> = async {
+                let pack_pid = parse_id(&lock.pack_project_id, "pack")?;
+                let file_id = parse_id(&lock.file_id, "file")?;
+                let file = curseforge::get_mod_file(pack_pid, file_id, &ctx.api_key)
+                    .await
+                    .map_err(|e| format!("Pack archive info failed: {}", e))?;
+                if cf_repair_file_state(&file) == CfRepairFileState::Unavailable {
+                    return Err(format!("Pack archive file {} is not available", file_id));
+                }
+                curseforge::download_mod_file(pack_pid, file_id, &file, &ctx.api_key, &temp_zip)
+                    .await
+                    .map_err(|e| format!("Pack archive download failed: {}", e))?;
+                stage_repair_overrides(
+                    &temp_zip,
+                    OverridePrefix::CurseForge(repair_overrides_prefix.clone()),
+                    &missing,
+                    &stage_overrides,
+                    &ctx.mc_dir,
+                    "curseforge",
+                    &mut extract_budget,
+                )
+            }
+            .await;
+            match overrides {
+                Ok(installs) => {
+                    report.checked += installs.len();
+                    plan.installs.extend(installs);
+                }
+                Err(e) => record_cf_repair_error(&mut report, "pack overrides", &e),
+            }
         }
         Ok(())
     }
@@ -3087,12 +3214,7 @@ async fn repair_modrinth(
     // user's options.txt, servers.dat or saves.
     check_repair_manifest_paths(&map)?;
     let total = map.len();
-    let mut report = PackRepairReport {
-        checked: 0,
-        restored: 0,
-        skipped: 0,
-        failed: Vec::new(),
-    };
+    let mut report = PackRepairReport::new();
     let no_embedded: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::new());
 
     let staging = operation_staging_dir(&ctx.instance_dir, "pack-repair");
@@ -3431,19 +3553,6 @@ mod update_integrity_tests {
             overrides_prefix: String::new(),
             override_hashes: BTreeMap::new(),
         }
-    }
-
-    #[test]
-    fn cf_unavailable_state_is_not_reported_as_up_to_date() {
-        let lock = sample_lock("42");
-        let info = provider_unavailable_update_info(&lock);
-        assert!(!info.up_to_date);
-        assert!(info.provider_unavailable);
-        assert_eq!(info.current_file_id, "42");
-        assert_eq!(info.current_version, "v42");
-        assert!(info.latest_file_id.is_none());
-        assert!(!info.channel_unknown);
-        assert!(!info.version_order_unknown);
     }
 
     fn write_sidecar(pack: &TestPack, name: &str, provider: &str, file_id: &str) {
@@ -5106,6 +5215,247 @@ mod update_integrity_tests {
                 .iter()
                 .any(|r| r.path == pack.mods().join("pack.zip")),
             "the wrong-class copy must be parked, not left next to the new one"
+        );
+    }
+
+    fn installed_content(
+        name: &str,
+        content_type: &str,
+        pid: &str,
+        fid: &str,
+    ) -> content::InstalledContent {
+        content::InstalledContent {
+            filename: name.to_string(),
+            content_type: content_type.to_string(),
+            provider: "curseforge".to_string(),
+            project_id: Some(pid.to_string()),
+            version_id: None,
+            file_id: Some(fid.to_string()),
+            project_name: None,
+            version_number: None,
+            hash: None,
+            enabled: !name.ends_with(".disabled"),
+            installed_at: None,
+        }
+    }
+
+    #[test]
+    fn cf_repair_matching_does_not_downgrade_an_updated_mod() {
+        let installed = vec![installed_content(
+            "modmenu-11.0.5.jar",
+            "mod",
+            "308769",
+            "8966434",
+        )];
+        let mut consumed = vec![false];
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "308769",
+                "7808443",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::SameProject(0),
+            "the pack's old file id must be satisfied by the updated project file"
+        );
+        assert!(consumed[0]);
+    }
+
+    #[test]
+    fn cf_repair_matching_consumes_one_installed_file_per_manifest_row() {
+        let installed = vec![
+            installed_content("mod-a.jar", "mod", "10", "5"),
+            installed_content("mod-a-new.jar", "mod", "10", "6"),
+        ];
+        let mut consumed = vec![false, false];
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "5",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Exact(0)
+        );
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "7",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::SameProject(1)
+        );
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "8",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Missing
+        );
+    }
+
+    #[test]
+    fn cf_repair_matching_keeps_the_manifest_content_class() {
+        let installed = vec![installed_content("pack.zip", "resourcepack", "10", "6")];
+        let mut consumed = vec![false];
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "7",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Missing,
+            "a resource pack must not satisfy a mod manifest row"
+        );
+        let mut consumed = vec![false];
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "6",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Exact(0),
+            "an exact file id is still matched so the caller can reclassify it"
+        );
+    }
+
+    #[test]
+    fn cf_repair_keeps_available_files_when_one_manifest_file_is_unavailable() {
+        let mut unavailable = cf_file("SodiumTranslations.zip", 8203766);
+        unavailable.is_available = Some(false);
+        let available = cf_file("jei.jar", 9882341);
+        let mut report = PackRepairReport::new();
+        let mut planned = Vec::new();
+        for (pid, fid, file) in [
+            ("867964", "8203766", &unavailable),
+            ("238222", "9882341", &available),
+        ] {
+            report.checked += 1;
+            match cf_repair_file_state(file) {
+                CfRepairFileState::Available => planned.push(fid.to_string()),
+                CfRepairFileState::Unavailable => {
+                    report.unavailable.push(format!("{pid}:{fid}"));
+                }
+            }
+        }
+        assert_eq!(planned, vec!["9882341"]);
+        assert_eq!(report.unavailable.len(), 1);
+        assert!(report.failed.is_empty());
+        assert_eq!(report.restored, 0);
+    }
+
+    #[test]
+    fn cf_repair_reports_every_unavailable_manifest_file() {
+        let mut report = PackRepairReport::new();
+        for id in [8203766u64, 8203767] {
+            let mut file = cf_file("gone.zip", id);
+            file.is_available = Some(false);
+            assert_eq!(cf_repair_file_state(&file), CfRepairFileState::Unavailable);
+            report.unavailable.push(format!("867964:{id}"));
+        }
+        assert_eq!(report.unavailable.len(), 2);
+        assert!(report.failed.is_empty());
+    }
+
+    #[test]
+    fn cf_repair_download_failure_does_not_discard_already_staged_files() {
+        let mut report = PackRepairReport::new();
+        let mut staged = Vec::new();
+        for (fid, result) in [("1", Ok(())), ("2", Err("network down"))] {
+            match result {
+                Ok(()) => staged.push(fid),
+                Err(e) => record_cf_repair_error(&mut report, fid, e),
+            }
+        }
+        assert_eq!(staged, vec!["1"]);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("network down"));
+        assert!(report.unavailable.is_empty());
+    }
+
+    #[test]
+    fn cf_repair_classifies_a_vanished_file_as_unavailable() {
+        assert!(cf_error_means_unavailable(
+            "CurseForge file 8203766 is not available"
+        ));
+        assert!(!cf_error_means_unavailable("network down"));
+        let mut report = PackRepairReport::new();
+        record_cf_repair_error(
+            &mut report,
+            "867964:8203766",
+            "CurseForge file 8203766 is not available",
+        );
+        assert_eq!(report.unavailable.len(), 1);
+        assert!(report.failed.is_empty());
+    }
+
+    #[test]
+    fn cf_repair_second_run_skips_a_file_that_was_restored() {
+        let mut consumed = Vec::new();
+        assert_eq!(
+            match_cf_repair_entry(
+                &[],
+                &mut consumed,
+                "10",
+                "5",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Missing
+        );
+        let installed = vec![installed_content("restored.jar", "mod", "10", "5")];
+        let mut consumed = vec![false];
+        assert_eq!(
+            match_cf_repair_entry(
+                &installed,
+                &mut consumed,
+                "10",
+                "5",
+                crate::curseforge::CfContentClass::Mod,
+            ),
+            CfRepairMatch::Exact(0)
+        );
+    }
+
+    #[test]
+    fn cf_repair_apply_does_not_rewrite_the_pack_lock() {
+        let pack = TestPack::new("cf_repair_lock");
+        let lock_path = pack.instance.join("pack-lock.json");
+        write(
+            &lock_path,
+            b"{\"provider\":\"curseforge\",\"file_id\":\"1\"}",
+        );
+        let before = std::fs::read(&lock_path).unwrap();
+
+        let staged = pack.staging.join("mods/restored.jar");
+        write(&staged, b"restored");
+        let plan = ApplyPlan {
+            installs: vec![repair_install(
+                staged,
+                pack.mods().join("restored.jar"),
+                true,
+                false,
+            )],
+            removals: vec![],
+        };
+        let outcome = apply_plan(&pack.mc, &plan, &pack.staging, &pack.temp_zip)
+            .expect("repair apply succeeds");
+        assert_eq!(outcome.mods_installed, 1);
+        assert!(pack.mods().join("restored.jar").exists());
+        assert_eq!(
+            std::fs::read(&lock_path).unwrap(),
+            before,
+            "repair must never rewrite the pack lock"
         );
     }
 

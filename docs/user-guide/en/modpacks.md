@@ -6,7 +6,7 @@
 
 A modpack is a curated Minecraft setup: a selected Minecraft version, a mod loader, a list of mods and a set of configuration files. VoidLauncher installs a modpack as an isolated instance, so it does not mix with your other builds.
 
-This guide covers the Modrinth and ATLauncher catalogs, local imports, updates, restoring missing files, verification, export and common limitations. CurseForge integration is temporarily unavailable while official API access is being arranged.
+This guide covers the Modrinth, CurseForge and ATLauncher catalogs, local imports, updates, restoring missing files, verification, export and common limitations.
 
 > **Before you start:** read [Instances and Mod Loaders](instances-and-loaders.md) for instance management and [Installation and first launch](installation.md) for the initial setup. Before updating or repairing a pack, create an instance backup.
 
@@ -17,16 +17,16 @@ This guide covers the Modrinth and ATLauncher catalogs, local imports, updates, 
 | **What it is** | A curated collection of mods, configs and sometimes resource packs for a specific Minecraft version and loader | An isolated Minecraft build managed by VoidLauncher | One mod file that adds or changes game content |
 | **Contains** | A pack manifest, mod list, configuration and overrides | A Minecraft version, loader, settings, content and worlds | A single `.jar` |
 | **Installed as** | A new instance | A new or existing build | Content inside one instance |
-| **Updates** | Only for tracked catalog packs from Modrinth; CurseForge pack updates are paused while its integration is unavailable | Through the instance tools | Through the content update check |
+| **Updates** | For tracked catalog packs from Modrinth and CurseForge | Through the instance tools | Through the content update check |
 
-A regular instance can be assembled manually. A modpack adds a pack manifest and, for catalog-installed Modrinth and CurseForge packs, update tracking. CurseForge tracking data is preserved, but its update and restore actions are paused while the integration is unavailable. A single mod is only one part of a modpack.
+A regular instance can be assembled manually. A modpack adds a pack manifest and, for catalog-installed Modrinth and CurseForge packs, update tracking. A single mod is only one part of a modpack.
 
 ## Modpack catalog
 
 Open **Instances**, select **+**, then open the **Modpacks** tab. The catalog opens as a full-window view over the Instances page; **Back** returns to the Create Instance dialog. The catalog has three tabs:
 
 - **Modrinth**
-- **CurseForge** (temporarily unavailable)
+- **CurseForge**
 - **ATLauncher**
 
 The search field filters the catalog. Type a query and press Enter; use the clear button to reset the search. Select a modpack card to open its details.
@@ -36,16 +36,16 @@ The search field filters the catalog. Type a query and press Enter; use the clea
 | Source | Catalog | Pack format | Update tracking |
 |---|---|---|---|
 | **Modrinth** | Yes | `.mrpack` | Yes, for catalog-installed packs |
-| **CurseForge** | Temporarily unavailable while official API access is being arranged | `.zip` | Stored for installed packs; update and restore actions are paused |
+| **CurseForge** | Yes | `.zip` | Yes, for catalog-installed packs |
 | **ATLauncher** | Yes | `.zip` | No pack lock; the Modpack update action is not available |
 | **Local file** | Through **Import** | `.zip` or `.mrpack` | No pack lock; updates are not tracked |
 
-CurseForge integration is temporarily unavailable while official API access is being arranged. Modrinth and ATLauncher remain available, and installed CurseForge packs stay on disk and remain launchable. Existing pack tracking data is preserved.
+Modrinth, CurseForge and ATLauncher work side by side. Installed packs from any source stay on disk and remain launchable, and their update tracking is preserved.
 
 ### Search and inspect a modpack
 
 1. Open **Instances**, select **+**, then open the **Modpacks** tab.
-2. Choose **Modrinth** or **ATLauncher**. The **CurseForge** tab stays visible but shows the temporary unavailability message.
+2. Choose **Modrinth**, **CurseForge** or **ATLauncher**.
 3. Type a name in the search field and press Enter.
 4. Select a card to open the detail panel.
 5. Review the pack name, description and available versions.
@@ -102,7 +102,7 @@ The import creates a new instance. It does not update, replace or reinstall an e
 
 An unrecognized archive is rejected with a message listing the supported formats. Local imports do not create a pack lock, so imported packs are not tracked by the **Modpack** update and restore action. Manage them as regular instances.
 
-CurseForge/FTB archives require the CurseForge integration, so their import is paused while official API access is being arranged.
+CurseForge/FTB archives are resolved through the CurseForge API during import, so their files are downloaded directly from the pack manifest.
 
 If an import finishes partially, the same **Import finished partially** panel appears. Retry the missing files, add files without provider IDs manually, or dismiss the panel and use the instance; some game files may be downloaded on first launch.
 
@@ -121,7 +121,7 @@ This is not a Modrinth `.mrpack` or CurseForge pack archive, and it does not pre
 
 ## Update or restore an installed modpack
 
-Catalog-installed Modrinth and CurseForge packs can have a pack lock. For these instances, the **Modpack** action appears in the instance context menu. CurseForge packs keep their lock and installed files, but **Update** and **Restore Missing** are paused while the integration is unavailable.
+Catalog-installed Modrinth and CurseForge packs can have a pack lock. For these instances, the **Modpack** action appears in the instance context menu and offers **Update** and **Restore Missing** for both providers.
 
 ### What the Modpack action shows
 
@@ -132,8 +132,6 @@ Open **Instances**, right-click the instance and choose **Modpack**. The dialog 
 - whether the pack is up to date;
 - warnings when the release channel or version order cannot be determined;
 - **Update** and **Restore Missing** actions.
-
-For CurseForge packs these actions are disabled while the integration is unavailable; no installed files are changed.
 
 The **Modpack** action is not shown for ATLauncher packs or local imports because they have no pack lock. It is also unavailable if update tracking could not be saved during installation.
 
@@ -199,7 +197,7 @@ The **Modpack** action only appears for tracked catalog packs. ATLauncher packs 
 - Exporting an instance as a Prism-compatible `.zip` does not preserve catalog update tracking.
 - A pack update can change or remove pack-managed files. Custom mods, configuration edits and other user changes are not guaranteed to survive; create a backup.
 - **Restore Missing** restores absent files. It does not replace a present but modified or corrupt file.
-- Catalog availability, pack metadata and download URLs depend on Modrinth, CurseForge and ATLauncher. A temporary service or network problem can interrupt installation or updates. CurseForge catalog, install and update requests are paused while official API access is being arranged.
+- Catalog availability, pack metadata and download URLs depend on Modrinth, CurseForge and ATLauncher. A temporary service or network problem can interrupt installation or updates.
 - An installation or update can finish partially. Review the report and retry the missing files instead of assuming the pack is complete.
 
 ## Common problems
@@ -207,7 +205,7 @@ The **Modpack** action only appears for tracked catalog packs. ATLauncher packs 
 | Problem | What to do |
 |---|---|
 | The catalog is empty or does not load | Check the internet connection, press Enter to search again or switch to another catalog tab. |
-| The **CurseForge** tab shows a temporary unavailability message | This is expected while official API access is being arranged. Use Modrinth or ATLauncher; installed CurseForge packs remain on disk and launchable. |
+| A **CurseForge** request fails | The service, network or API limits can fail temporarily. Retry later; installed CurseForge packs remain on disk and launchable. |
 | The install button does not start | Enter a non-empty instance name. If the name is already used, choose a unique name. |
 | Installation is paused | Select **Resume**. If it still does not continue, check the network and free disk space, then retry. |
 | The pack was installed partially | Use **Retry download**, add files without provider IDs manually, or dismiss the report and launch the instance. Missing game files may be downloaded on first launch. |

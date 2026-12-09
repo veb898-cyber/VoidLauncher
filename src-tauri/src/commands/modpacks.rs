@@ -173,7 +173,6 @@ pub async fn cmd_search_curseforge_modpacks(
     offset: u32,
     limit: u32,
 ) -> Result<curseforge::CfSearchResponse, String> {
-    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -202,7 +201,6 @@ pub async fn cmd_get_curseforge_modpack_files(
     mc_version: Option<String>,
     loader: Option<String>,
 ) -> Result<curseforge::CfFilesResponse, String> {
-    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let api_key = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.curseforge_api_key.clone()
@@ -226,7 +224,6 @@ pub async fn cmd_install_curseforge_modpack(
     file_id: u64,
     instance_name: String,
 ) -> Result<crate::import::ImportOutcome, String> {
-    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     let _pause_scope = crate::download::PausableInstallScope::begin();
     validate_instance_name(&instance_name)?;
     let (instances_dir, api_key, libraries_dir) = {
@@ -382,7 +379,6 @@ pub async fn cmd_retry_curseforge_import_files(
     instance_name: String,
     files: Vec<RetryCurseForgeFile>,
 ) -> Result<crate::import::ImportReport, String> {
-    curseforge::ensure_enabled().map_err(|e| e.to_string())?;
     validate_instance_name(&instance_name)?;
     if files.is_empty() {
         return Ok(crate::import::ImportReport::default());

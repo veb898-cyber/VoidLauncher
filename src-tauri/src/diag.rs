@@ -159,7 +159,7 @@ fn diag_packs_what_ui_sees() {
         meta3.slug
     );
 
-    if crate::curseforge::INTEGRATION_ENABLED && !config.curseforge_api_key.is_empty() {
+    if !config.curseforge_api_key.is_empty() {
         let key = config.curseforge_api_key.clone();
         println!("  CF key present, testing CF API icon fetch for 880814 (Hearths)...");
         let rt = tokio::runtime::Runtime::new().unwrap();

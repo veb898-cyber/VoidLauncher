@@ -25,16 +25,16 @@ VoidLauncher is not a Minecraft server, not a Bedrock Edition launcher, and not 
 
 ### Mods, resource packs and shader packs
 
-- Browse and install mods, resource packs and shader packs from Modrinth; CurseForge is temporarily unavailable while official API access is being arranged.
+- Browse and install mods, resource packs and shader packs from Modrinth and CurseForge.
 - Import local content, enable or disable mods and resource packs, remove content, and set resource-pack priority.
 - Check for mod updates and review mod compatibility before installing or updating mods.
 - Export the installed mod list of an instance.
 
 ### Modpacks
 
-- Browse and install modpacks from Modrinth and ATLauncher; CurseForge is temporarily unavailable while official API access is being arranged.
-- Import `.mrpack` and ZIP modpack archives.
-- Update and repair supported Modrinth modpacks while keeping their instance content separate. CurseForge pack updates and restores are paused until access is arranged.
+- Browse and install modpacks from Modrinth, CurseForge and ATLauncher.
+- Import `.mrpack`, CurseForge/FTB and ZIP modpack archives.
+- Update and repair supported Modrinth and CurseForge modpacks while keeping their instance content separate.
 - Each installed modpack becomes an isolated instance with its own loader and Minecraft version.
 
 ### Accounts
@@ -99,7 +99,7 @@ You can view the data directory location and open it from Settings → General. 
 
 - VoidLauncher is a Windows application for Minecraft: Java Edition. It does not support Bedrock Edition, Linux or macOS.
 - Not every mod, resource pack, shader pack, modpack or loader version is compatible with every Minecraft version. Check the project or pack page before installing.
-- Modrinth, ATLauncher, Mojang services and network availability can affect browsing, downloads, account sign-in and updates. CurseForge integration is temporarily unavailable while official API access is being arranged.
+- Modrinth, CurseForge, ATLauncher, Mojang services and network availability can affect browsing, downloads, account sign-in and updates.
 - Offline accounts are local accounts and do not authenticate with Mojang. Online-mode servers may reject them.
 - The MSI installer may have different privileges or installation behavior from the recommended NSIS installer.
 - Feature availability can vary between launcher releases. Use the latest release for the current feature set.

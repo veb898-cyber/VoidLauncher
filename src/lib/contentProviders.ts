@@ -5,7 +5,6 @@
 // of implementing `ContentProvider` and registering it — no UI changes.
 
 import { invoke } from '@tauri-apps/api/core';
-import { CURSEFORGE_INTEGRATION_ENABLED, CURSEFORGE_UNAVAILABLE_MESSAGE } from '../lib/curseforgeStatus';
 
 export type ProviderId = 'modrinth' | 'curseforge';
 
@@ -75,6 +74,16 @@ export interface ProviderProjectDetail {
   description?: string;
   title?: string;
   icon_url?: string | null;
+}
+
+/**
+ * Trim a provider author name. CurseForge sometimes omits the author and
+ * Modrinth does not populate the field at all; blank values must render
+ * nothing instead of an empty "by" label.
+ */
+export function projectAuthor(author?: string | null): string | null {
+  const name = author?.trim();
+  return name ? name : null;
 }
 
 export interface ProviderFile {
@@ -249,9 +258,6 @@ const curseforgeProvider: ContentProvider = {
   id: 'curseforge',
 
   async search(query, params) {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      throw new Error(CURSEFORGE_UNAVAILABLE_MESSAGE);
-    }
     const resp = await invoke<CfSearchResp>('cmd_search_curseforge', {
       query,
       mcVersion: params.mcVersion,
@@ -265,9 +271,6 @@ const curseforgeProvider: ContentProvider = {
   },
 
   async popular(params) {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      throw new Error(CURSEFORGE_UNAVAILABLE_MESSAGE);
-    }
     // Popularity = the same search with an empty query (backend sorts it by
     // downloads), keeping the per-project-type classId filter.
     const resp = await invoke<CfSearchResp>('cmd_search_curseforge', {
@@ -283,9 +286,6 @@ const curseforgeProvider: ContentProvider = {
   },
 
   async getProject(projectId) {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      throw new Error(CURSEFORGE_UNAVAILABLE_MESSAGE);
-    }
     const resp = await invoke<CfDetailRow>('cmd_get_curseforge_mod_detail', {
       modId: Number(projectId),
     });
@@ -297,9 +297,6 @@ const curseforgeProvider: ContentProvider = {
   },
 
   async getVersions(projectId, mcVersion, loader) {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      throw new Error(CURSEFORGE_UNAVAILABLE_MESSAGE);
-    }
     const resp = await invoke<CfFilesResp>('cmd_get_curseforge_files', {
       modId: Number(projectId),
       mcVersion,

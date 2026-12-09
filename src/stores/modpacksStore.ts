@@ -2,8 +2,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { addToast } from '../components/ui/Toast';
 import { useInstanceStore } from './instanceStore';
+import { useSettingsStore } from './settingsStore';
 import { t } from '../lib/i18n';
-import { CURSEFORGE_INTEGRATION_ENABLED } from '../lib/curseforgeStatus';
 import { reportHasGaps, type ImportOutcome, type ImportReport } from '../lib/importReport';
 import type { FileProgressPayload } from '../lib/downloadProgress';
 
@@ -301,16 +301,6 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
   setNameError: (v) => set({ nameError: v }),
 
   loadInitial: async (tb: ModpacksTab) => {
-    if (tb === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) {
-      // The neutral banner explains the state; do not start a request.
-      set((s) => ({
-        loadingByTab: { ...s.loadingByTab, curseforge: false },
-        cfResults: [],
-        cfOffset: 0,
-        cfHasMore: false,
-      }));
-      return;
-    }
     const generation = ++catalogGeneration[tb];
     set((s) => ({ loadingByTab: { ...s.loadingByTab, [tb]: true }, selected: null, fetchRetry: null }));
     try {
@@ -320,12 +310,18 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
           set({ atlPacks: packs, atlFiltered: packs });
         }
       } else if (tb === 'curseforge') {
-        // The backend owns the CurseForge catalog; the disabled-state guard
-        // above prevents this branch from running while access is unavailable.
-        const res = await invoke<any>('cmd_search_curseforge_modpacks', { query: '', mcVersion: null, loader: null, offset: 0, limit: PAGE_SIZE });
-        const data: CfHit[] = res.data || [];
-        if (generation === catalogGeneration[tb]) {
-          set({ cfResults: data, cfOffset: data.length, cfHasMore: data.length >= PAGE_SIZE });
+        const apiKey = useSettingsStore.getState().config?.curseforge_api_key;
+        if (!apiKey) {
+          // No API key: show the "key required" hint. Must NOT return early —
+          // the loading flag is reset after this block, and skipping it left
+          // the CurseForge tab spinning forever.
+          if (generation === catalogGeneration[tb]) set({ cfResults: [] });
+        } else {
+          const res = await invoke<any>('cmd_search_curseforge_modpacks', { query: '', mcVersion: null, loader: null, offset: 0, limit: PAGE_SIZE });
+          const data: CfHit[] = res.data || [];
+          if (generation === catalogGeneration[tb]) {
+            set({ cfResults: data, cfOffset: data.length, cfHasMore: data.length >= PAGE_SIZE });
+          }
         }
       } else {
         const res = await invoke<any>('cmd_search_modrinth_modpacks', { query: '', mcVersion: null, loader: null, index: 'downloads', offset: 0, limit: PAGE_SIZE });
@@ -336,12 +332,7 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
       }
     } catch (e: any) {
       if (generation === catalogGeneration[tb]) {
-        addToast(
-          tb === 'curseforge'
-            ? t('modpacks.curseforge_unavailable')
-            : t('modpacks.load_error', { error: e.toString() }),
-          'error',
-        );
+        addToast(t('modpacks.load_error', { error: e.toString() }), 'error');
       }
     }
     if (generation === catalogGeneration[tb]) {
@@ -354,20 +345,20 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
     // ATLauncher catalog is fetched once and filtered on the client; do not
     // invalidate an in-flight initial load just because the user pressed Enter.
     if (tab === 'atlauncher') return;
-    if (tab === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) {
-      set((s) => ({ loadingByTab: { ...s.loadingByTab, curseforge: false }, cfResults: [], cfHasMore: false }));
-      return;
-    }
     const generation = ++catalogGeneration[tab];
     set((s) => ({ loadingByTab: { ...s.loadingByTab, [tab]: true }, selected: null, fetchRetry: null }));
     try {
       if (tab === 'curseforge') {
-        // The backend owns the CurseForge catalog; the disabled-state guard
-        // above prevents this branch from running while access is unavailable.
-        const res = await invoke<any>('cmd_search_curseforge_modpacks', { query, mcVersion: null, loader: null, offset: 0, limit: PAGE_SIZE });
-        const data: CfHit[] = res.data || [];
-        if (generation === catalogGeneration[tab]) {
-          set({ cfResults: data, cfOffset: data.length, cfHasMore: data.length >= PAGE_SIZE });
+        const apiKey = useSettingsStore.getState().config?.curseforge_api_key;
+        // No API key: leave the previous results (empty) in place — the tab
+        // shows the "key required" hint. Must not return early: the loading
+        // flag is cleared after the try block.
+        if (apiKey) {
+          const res = await invoke<any>('cmd_search_curseforge_modpacks', { query, mcVersion: null, loader: null, offset: 0, limit: PAGE_SIZE });
+          const data: CfHit[] = res.data || [];
+          if (generation === catalogGeneration[tab]) {
+            set({ cfResults: data, cfOffset: data.length, cfHasMore: data.length >= PAGE_SIZE });
+          }
         }
       } else if (tab === 'modrinth') {
         const res = await invoke<any>('cmd_search_modrinth_modpacks', { query, mcVersion: null, loader: null, index: 'downloads', offset: 0, limit: PAGE_SIZE });
@@ -378,12 +369,7 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
       }
     } catch (e: any) {
       if (generation === catalogGeneration[tab]) {
-        addToast(
-          tab === 'curseforge'
-            ? t('modpacks.curseforge_unavailable')
-            : t('modpacks.search_error', { error: e.toString() }),
-          'error',
-        );
+        addToast(t('modpacks.search_error', { error: e.toString() }), 'error');
       }
     }
     if (generation === catalogGeneration[tab]) {
@@ -395,7 +381,6 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
     const s = get();
     const { tab } = s;
     if (s.loadingMore) return;
-    if (tab === 'curseforge' && !CURSEFORGE_INTEGRATION_ENABLED) return;
     const hasMore = tab === 'curseforge' ? s.cfHasMore : s.mrHasMore;
     if (!hasMore) return;
     const generation = catalogGeneration[tab];
@@ -438,10 +423,6 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
   },
 
   selectCf: async (hit) => {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      addToast(t('modpacks.curseforge_unavailable'), 'info');
-      return;
-    }
     const st = get();
     const sourceId = `cf:${hit.id}`;
     const generation = ++detailGeneration;
@@ -576,10 +557,6 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
   },
 
   installFromCf: async (hit) => {
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      addToast(t('modpacks.curseforge_unavailable'), 'info');
-      return;
-    }
     const { installCfFileId } = get();
     if (installCfFileId == null) return;
     await get().runInstall(async () => {
@@ -606,10 +583,6 @@ export const useModpacksStore = create<ModpacksState>()((set, get) => ({
   retryFailedInstallFiles: async () => {
     const report = get().installReport;
     if (!report || get().retryingInstallFiles) return;
-    if (!CURSEFORGE_INTEGRATION_ENABLED) {
-      addToast(t('modpacks.curseforge_unavailable'), 'info');
-      return;
-    }
     const retryable = report.failed.filter(
       (f) =>
         f.retryable &&

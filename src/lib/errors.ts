@@ -23,7 +23,6 @@ const RULES: Rule[] = [
   // Keep the Ely.by integration's actionable guidance even when the root
   // cause is a network failure (the generic network rule would hide it).
   { test: /Ely\.by Skin Integration/i, key: 'errors.elyby_skins' },
-  { test: /CurseForge integration is temporarily unavailable|curseforge_unavailable/i, key: 'modpacks.curseforge_unavailable' },
   { test: /no active account|no account available to launch/i, key: 'errors.no_active_account' },
   { test: /timed? ?out|timeout|connection (reset|refused|aborted|closed)|dns|unreachable|no such host|failed to lookup|network|proxy/i, key: 'errors.network' },
   { test: /access is denied|access denied|permission denied|\(os error 5\)/i, key: 'errors.access' },
