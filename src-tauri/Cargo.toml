@@ -1,6 +1,7 @@
 [package]
 name = "voidlauncher"
 version = "1.5.0"
+rust-version = "1.94"
 description = "VoidLauncher — Custom Minecraft Launcher"
 authors = ["VoidLauncher"]
 license = "MIT"
