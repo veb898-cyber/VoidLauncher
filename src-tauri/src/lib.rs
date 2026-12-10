@@ -10,6 +10,7 @@ mod content;
 mod content_install;
 mod crash_signals;
 mod curseforge;
+mod data_dir_lock;
 mod default_skin;
 mod diagnostics;
 mod download;
@@ -22,6 +23,7 @@ mod i18n;
 mod import;
 mod install_progress;
 mod instance_readiness;
+mod instance_security;
 pub mod instances;
 mod integrity;
 mod java;
@@ -39,6 +41,7 @@ mod rooms;
 mod running_state;
 mod server_ping;
 mod servers;
+mod servers_security;
 mod single_instance;
 mod verify;
 pub mod versions;
@@ -125,6 +128,28 @@ fn app_data_dir() -> std::path::PathBuf {
         .join("VoidLauncher")
 }
 
+/// Read only the `data_dir` field before the full config parser runs. This
+/// lets startup lock the directory that `AppConfig::load` may migrate/save.
+/// E2E builds always replace the parsed value with their isolated root, so
+/// they must never touch a path from a stale/malformed fixture config.
+#[cfg(not(feature = "e2e"))]
+fn config_data_dir_hint(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let raw = std::fs::read_to_string(root.join("config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let dir = value.get("data_dir")?.as_str()?.trim();
+    (!dir.is_empty()).then(|| std::path::PathBuf::from(dir))
+}
+
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The launcher owns one shared data directory. Acquire the process-wide
@@ -157,22 +182,105 @@ pub fn run() {
         orig_hook(info);
     }));
 
-    let data_dir = app_data_dir();
+    let app_root = app_data_dir();
+
+    // The single-instance mutex is per-session. A second Windows user or a
+    // manually redirected/shared data directory can still point two launchers
+    // at the same files, so lock the actual data roots too. The lock handles
+    // are held for the whole run and are released by the kernel on a crash.
+    let mut data_locks = Vec::new();
+    if let Err(error) = std::fs::create_dir_all(&app_root) {
+        single_instance::show_startup_error(&format!(
+            "Cannot create the VoidLauncher data directory {}: {error}",
+            app_root.display()
+        ));
+        return;
+    }
+    match data_dir_lock::acquire(&app_root) {
+        Ok(lock) => data_locks.push(lock),
+        Err(data_dir_lock::AcquireError::AlreadyLocked) => {
+            data_dir_lock::show_data_dir_in_use();
+            return;
+        }
+        Err(error) => {
+            single_instance::show_startup_error(&error.to_string());
+            return;
+        }
+    }
+
+    // Read the configured data_dir before AppConfig::load: loading may migrate
+    // and rewrite the config, and that write must already be covered by the
+    // lock of the directory it targets.
+    #[cfg(not(feature = "e2e"))]
+    let hinted_data_dir = config_data_dir_hint(&app_root);
+    #[cfg(feature = "e2e")]
+    let hinted_data_dir: Option<std::path::PathBuf> = None;
+    if let Some(hinted) = &hinted_data_dir {
+        if !same_directory(&app_root, hinted) {
+            if let Err(error) = std::fs::create_dir_all(hinted) {
+                single_instance::show_startup_error(&format!(
+                    "Cannot create the configured data directory {}: {error}",
+                    hinted.display()
+                ));
+                return;
+            }
+            match data_dir_lock::acquire(hinted) {
+                Ok(lock) => data_locks.push(lock),
+                Err(data_dir_lock::AcquireError::AlreadyLocked) => {
+                    data_dir_lock::show_data_dir_in_use();
+                    return;
+                }
+                Err(error) => {
+                    single_instance::show_startup_error(&error.to_string());
+                    return;
+                }
+            }
+        }
+    }
 
     // File logger MUST be initialized first, before any other code path
     // that might emit a tracing event or call eprintln! (e.g. AppConfig::load
     // when the on-disk config is corrupt).
-    logger::init(&data_dir);
+    logger::init(&app_root);
 
-    let config = AppConfig::load(&data_dir);
+    #[cfg(feature = "e2e")]
+    let mut config = AppConfig::load(&app_root);
+    #[cfg(not(feature = "e2e"))]
+    let config = AppConfig::load(&app_root);
     // A malformed isolated config must never make the E2E app fall back to the
     // real user's data directory from AppConfig::default().
     #[cfg(feature = "e2e")]
-    let mut config = config;
-    #[cfg(feature = "e2e")]
     {
-        config.data_dir = data_dir.clone();
+        config.data_dir = app_root.clone();
     }
+
+    // If the parsed config points somewhere other than the root we locked
+    // above (or the pre-read hint was missing/stale), cover that directory too.
+    if !same_directory(&app_root, &config.data_dir)
+        && !hinted_data_dir
+            .as_ref()
+            .is_some_and(|hinted| same_directory(hinted, &config.data_dir))
+    {
+        if let Err(error) = std::fs::create_dir_all(&config.data_dir) {
+            single_instance::show_startup_error(&format!(
+                "Cannot create the configured data directory {}: {error}",
+                config.data_dir.display()
+            ));
+            return;
+        }
+        match data_dir_lock::acquire(&config.data_dir) {
+            Ok(lock) => data_locks.push(lock),
+            Err(data_dir_lock::AcquireError::AlreadyLocked) => {
+                data_dir_lock::show_data_dir_in_use();
+                return;
+            }
+            Err(error) => {
+                single_instance::show_startup_error(&error.to_string());
+                return;
+            }
+        }
+    }
+    let data_dir = config.data_dir.clone();
     // E2E runs start signed out and never load the cached Microsoft session
     // from the user's OS credential vault.
     #[cfg(feature = "e2e")]
@@ -474,6 +582,8 @@ pub fn run() {
             commands::versions::cmd_list_available_java,
             commands::versions::cmd_download_java,
             commands::versions::cmd_list_managed_java,
+            commands::versions::cmd_check_managed_java_security,
+            commands::versions::cmd_update_managed_java,
             commands::versions::cmd_remove_managed_java,
             commands::launcher::cmd_install_version,
             commands::launcher::cmd_prepare_elyby_skins,
@@ -569,6 +679,8 @@ pub fn run() {
             commands::instances::cmd_delete_screenshot,
             commands::instances::cmd_read_screenshot,
             commands::instances::cmd_list_packs,
+            commands::instances::cmd_check_instance_freetype_security,
+            commands::provenance::cmd_content_provenance,
             commands::instances::cmd_set_resource_pack_enabled,
             commands::instances::cmd_set_resource_packs_order,
             commands::instances::cmd_get_pack_icon,
@@ -627,6 +739,9 @@ pub fn run() {
             commands::servers::cmd_update_server,
             commands::servers::cmd_delete_server,
             commands::servers::cmd_ping_server,
+            commands::servers::cmd_set_server_accept_textures,
+            commands::servers::cmd_migrate_servers_security,
+            commands::servers::cmd_ack_servers_security_notice,
             commands::launcher::cmd_stop_game,
         ])
         .build(tauri::generate_context!())

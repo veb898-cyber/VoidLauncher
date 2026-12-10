@@ -12,6 +12,25 @@ use tauri::{AppHandle, Emitter, State};
 const MAX_ICON_DATA_BYTES: usize = 9 * 1024 * 1024;
 const MAX_BANNER_DATA_BYTES: usize = 18 * 1024 * 1024;
 
+/// Read-only FreeType security check for an installed version. The command
+/// never downloads or modifies game files.
+#[tauri::command]
+pub async fn cmd_check_instance_freetype_security(
+    state: State<'_, AppState>,
+    instance_name: String,
+) -> Result<crate::instance_security::FreeTypeSecurityReport, String> {
+    validate_instance_name(&instance_name)?;
+    let config = {
+        let guard = state.config.lock().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::instance_security::check_instance_freetype(&config, &instance_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Validate an instance name. Used by every Tauri command that takes an
 /// `instance_name` parameter, to prevent path-traversal attacks where a
 /// malicious frontend sends `..` or other escape characters that would
