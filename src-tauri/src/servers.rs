@@ -1,15 +1,19 @@
 // ==================== Server List (servers.dat) ====================
 // Per-instance multiplayer server list stored in the vanilla format:
-// `servers.dat` is GZip-compressed NBT whose root compound holds a
-// `servers` list of compounds (name / ip / optional icon / acceptTextures /
-// hidden). We parse the whole tree, mutate only the list and serialize it
-// back, so unknown keys (root level or per server) survive untouched.
+// `servers.dat` is UNCOMPRESSED NBT (the game reads it with `NbtIo.read`, not
+// `readCompressed`); its root compound holds a `servers` list of compounds
+// (name / ip / optional icon / acceptTextures / hidden). We parse the whole
+// tree, mutate only the list and serialize it back, so unknown keys (root
+// level or per server) survive untouched. Reading gzip is kept only for files
+// written by older buggy launcher builds / third-party tools; every write
+// emits the vanilla uncompressed layout.
 
 use crate::error::{LauncherError, Result};
 use crate::instances;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const TAG_END: u8 = 0;
@@ -41,7 +45,9 @@ pub struct ServerEntry {
     pub ip: String,
     /// Base64 PNG icon as stored by the game (no data-URL prefix).
     pub icon: Option<String>,
-    /// `acceptTextures` flag; `None` when the game has not decided yet.
+    /// `acceptTextures` state: `None` means the field is absent, so Minecraft
+    /// asks the player before accepting a server resource pack. `Some(true)`
+    /// accepts automatically and `Some(false)` always rejects.
     pub accept_textures: Option<bool>,
     pub hidden: bool,
     /// SHA-256 of the canonical full NBT compound (all fields, including
@@ -392,13 +398,14 @@ fn server_entry_fingerprint(fields: &[(String, Nbt)]) -> String {
 }
 
 fn serialize_document(root: &Nbt) -> std::io::Result<Vec<u8>> {
+    // Vanilla writes servers.dat as raw NBT. Gzip here made Minecraft 1.21.1
+    // report "Couldn't load server list: Invalid tag id: 31" (the gzip magic
+    // 0x1f was read as an NBT tag) and the saved servers disappeared.
     let mut plain = Vec::new();
     plain.push(TAG_COMPOUND);
     write_string(&mut plain, "")?;
     write_payload(root, &mut plain)?;
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&plain)?;
-    gz.finish()
+    Ok(plain)
 }
 
 // ==================== File operations ====================
@@ -496,7 +503,9 @@ fn load_root_versioned(path: &Path) -> Result<(Nbt, FileVersion)> {
     }
 
     let parsed: std::io::Result<Nbt> = if bytes.starts_with(&[0x1f, 0x8b]) {
-        // What the game itself writes: gzip-compressed NBT.
+        // Legacy launcher builds wrote gzip-compressed NBT; third-party tools
+        // sometimes do the same. Keep reading it so upgrading users do not
+        // lose their server list, but writes below always use vanilla raw NBT.
         let mut plain = Vec::new();
         let decoded = flate2::read::GzDecoder::new(bytes.as_slice())
             .take(MAX_FILE_BYTES)
@@ -506,7 +515,6 @@ fn load_root_versioned(path: &Path) -> Result<(Nbt, FileVersion)> {
             Err(e) => Err(e),
         }
     } else {
-        // Some third-party tools write plain, uncompressed NBT.
         parse_document(&mut bytes.as_slice())
     };
     let root =
@@ -701,8 +709,34 @@ pub fn list(path: &Path) -> Result<Vec<ServerEntry>> {
     Ok(list_from_root(&root))
 }
 
-/// Append a server and return the updated list.
+/// Remove the `acceptTextures` field or replace it with an explicit value.
+///
+/// The field is optional in `servers.dat`: absent = ask the player,
+/// `0` = always reject, non-zero = always accept. Removing it is therefore
+/// the only representation of the prompt state.
+fn write_accept_textures_field(fields: &mut Vec<(String, Nbt)>, value: Option<bool>) {
+    fields.retain(|(key, _)| key != "acceptTextures");
+    if let Some(accept) = value {
+        fields.push((
+            "acceptTextures".to_string(),
+            Nbt::Byte(if accept { 1 } else { 0 }),
+        ));
+    }
+}
+
+/// Append a server in the safe default mode.
+#[cfg(test)]
 pub fn add(path: &Path, name: &str, ip: &str) -> Result<Vec<ServerEntry>> {
+    add_with_accept_textures(path, name, ip, None)
+}
+
+/// Append a server with an explicit resource-pack mode.
+pub fn add_with_accept_textures(
+    path: &Path,
+    name: &str,
+    ip: &str,
+    accept_textures: Option<bool>,
+) -> Result<Vec<ServerEntry>> {
     let (name, ip) = validate_entry(name, ip)?;
     let (mut root, version) = load_root_versioned(path)?;
     let items = servers_list_mut(&mut root)?;
@@ -710,7 +744,7 @@ pub fn add(path: &Path, name: &str, ip: &str) -> Result<Vec<ServerEntry>> {
         ("name".to_string(), Nbt::String(name)),
         ("ip".to_string(), Nbt::String(ip)),
     ];
-    fields.push(("acceptTextures".to_string(), Nbt::Byte(1)));
+    write_accept_textures_field(&mut fields, accept_textures);
     items.push(Nbt::Compound(fields));
     save_if_unchanged(path, &root, &version)?;
     Ok(list_from_root(&root))
@@ -760,6 +794,50 @@ pub fn update_fingerprint(
     )
 }
 
+/// Update the name/address and the resource-pack mode atomically.
+pub fn update_fingerprint_with_accept_textures(
+    path: &Path,
+    index: usize,
+    expected_fingerprint: &str,
+    name: &str,
+    ip: &str,
+    accept_textures: Option<bool>,
+) -> Result<Vec<ServerEntry>> {
+    update_impl_with_accept_textures(
+        path,
+        index,
+        Some(ExpectedIdentity::Fingerprint(expected_fingerprint)),
+        name,
+        ip,
+        Some(accept_textures),
+    )
+}
+
+/// Change only the resource-pack mode of the row the user saw.
+pub fn set_accept_textures_fingerprint(
+    path: &Path,
+    index: usize,
+    expected_fingerprint: &str,
+    accept_textures: Option<bool>,
+) -> Result<Vec<ServerEntry>> {
+    let (mut root, version) = load_root_versioned(path)?;
+    let items = servers_list_mut(&mut root)?;
+    ensure_expected_identity(
+        items,
+        index,
+        Some(ExpectedIdentity::Fingerprint(expected_fingerprint)),
+    )?;
+    let Some(Nbt::Compound(fields)) = items.get_mut(index) else {
+        return Err(LauncherError::Instance(format!(
+            "Server #{} does not exist",
+            index
+        )));
+    };
+    write_accept_textures_field(fields, accept_textures);
+    save_if_unchanged(path, &root, &version)?;
+    Ok(list_from_root(&root))
+}
+
 enum ExpectedIdentity<'a> {
     NameIp(&'a str, &'a str),
     Fingerprint(&'a str),
@@ -771,6 +849,17 @@ fn update_impl(
     expected: Option<ExpectedIdentity<'_>>,
     name: &str,
     ip: &str,
+) -> Result<Vec<ServerEntry>> {
+    update_impl_with_accept_textures(path, index, expected, name, ip, None)
+}
+
+fn update_impl_with_accept_textures(
+    path: &Path,
+    index: usize,
+    expected: Option<ExpectedIdentity<'_>>,
+    name: &str,
+    ip: &str,
+    accept_textures: Option<Option<bool>>,
 ) -> Result<Vec<ServerEntry>> {
     let (name, ip) = validate_entry(name, ip)?;
     let (mut root, version) = load_root_versioned(path)?;
@@ -784,6 +873,9 @@ fn update_impl(
     };
     set_string_field(fields, "name", name);
     set_string_field(fields, "ip", ip);
+    if let Some(mode) = accept_textures {
+        write_accept_textures_field(fields, mode);
+    }
     save_if_unchanged(path, &root, &version)?;
     Ok(list_from_root(&root))
 }
@@ -841,6 +933,104 @@ fn delete_impl(
     items.remove(index);
     save_if_unchanged(path, &root, &version)?;
     Ok(list_from_root(&root))
+}
+
+/// Stable identity used by the security migration bookkeeping. It deliberately
+/// excludes `acceptTextures` and the icon, so an explicit mode choice keeps the
+/// same identity when the game rewrites the file.
+pub fn entry_identity(name: &str, ip: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update([0]);
+    hasher.update(ip.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn entry_identity_for(entry: &ServerEntry) -> String {
+    entry_identity(&entry.name, &entry.ip)
+}
+
+/// Result of the resource-pack safety migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptTexturesMigration {
+    /// Number of server entries whose explicit non-zero `acceptTextures`
+    /// value was removed.
+    pub changed: usize,
+    /// Backup created before the rewrite, when anything was changed.
+    pub backup_path: Option<PathBuf>,
+    /// Identities of every entry in the file after the migration.
+    pub seen_keys: Vec<String>,
+}
+
+/// One-time wrapper kept for callers/tests that do not track entry identities.
+pub fn migrate_accept_textures(path: &Path) -> Result<AcceptTexturesMigration> {
+    migrate_accept_textures_protected(path, &HashSet::new())
+}
+
+/// Move saved servers from automatic acceptance to the prompt state without
+/// touching identities the caller explicitly protects.
+///
+/// `protected_keys` contains entries that existed before an earlier migration
+/// or were configured through the launcher. Keeping them lets a later import
+/// be checked without resetting a deliberate user choice.
+pub fn migrate_accept_textures_protected(
+    path: &Path,
+    protected_keys: &HashSet<String>,
+) -> Result<AcceptTexturesMigration> {
+    let (mut root, version) = load_root_versioned(path)?;
+    let items = servers_list_mut(&mut root)?;
+    let mut changed = 0usize;
+    let mut seen = HashSet::new();
+    for item in items.iter_mut() {
+        let (name, ip) = entry_name_ip(item);
+        let identity = entry_identity(&name, &ip);
+        seen.insert(identity.clone());
+        let Nbt::Compound(fields) = item else {
+            continue;
+        };
+        let before = fields.len();
+        // An absent field is the prompt state; an explicit zero is a user
+        // choice to reject. A non-zero byte is automatically accepting; it is
+        // removed unless this identity was already processed or configured
+        // through the launcher. Malformed values are always removed.
+        fields.retain(|(key, value)| {
+            if key != "acceptTextures" {
+                return true;
+            }
+            match value {
+                Nbt::Byte(0) => true,
+                Nbt::Byte(_) if protected_keys.contains(&identity) => true,
+                _ => false,
+            }
+        });
+        if fields.len() != before {
+            changed += 1;
+        }
+    }
+    let mut seen_keys: Vec<String> = seen.into_iter().collect();
+    seen_keys.sort_unstable();
+    if changed == 0 {
+        return Ok(AcceptTexturesMigration {
+            changed: 0,
+            backup_path: None,
+            seen_keys,
+        });
+    }
+
+    // Never rewrite without a recoverable copy. If the backup cannot be
+    // created, the migration fails before the live file is touched.
+    let backup_path = path.with_file_name(format!(
+        "servers.dat.voidlauncher-backup-{}-{}.bak",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::copy(path, &backup_path)?;
+    save_if_unchanged(path, &root, &version)?;
+    Ok(AcceptTexturesMigration {
+        changed,
+        backup_path: Some(backup_path),
+        seen_keys,
+    })
 }
 
 fn entry_name_ip(item: &Nbt) -> (String, String) {
@@ -1002,11 +1192,7 @@ mod tests {
             ("longs".into(), Nbt::LongArray(vec![7, 8])),
         ]);
         let bytes = serialize_document(&root).unwrap();
-        let mut plain = Vec::new();
-        flate2::read::GzDecoder::new(std::io::Cursor::new(bytes))
-            .read_to_end(&mut plain)
-            .unwrap();
-        let parsed = parse_document(&mut std::io::Cursor::new(plain)).unwrap();
+        let parsed = parse_document(&mut std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(root, parsed);
     }
 
@@ -1021,23 +1207,166 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "My Server");
         assert_eq!(servers[0].ip, "play.example.com");
-        assert_eq!(servers[0].accept_textures, Some(true));
+        // Safe default: no `acceptTextures` field means Minecraft prompts.
+        assert_eq!(servers[0].accept_textures, None);
+
+        let servers =
+            add_with_accept_textures(&path, "Accepted", "accepted.example.com", Some(true))
+                .unwrap();
+        assert_eq!(servers[1].accept_textures, Some(true));
+        let servers =
+            add_with_accept_textures(&path, "Rejected", "rejected.example.com", Some(false))
+                .unwrap();
+        assert_eq!(servers[2].accept_textures, Some(false));
 
         let servers = add(&path, "Second", "second.example.com:25566").unwrap();
-        assert_eq!(servers.len(), 2);
+        assert_eq!(servers.len(), 4);
 
         let servers = update(&path, 0, "Renamed", "new.example.com").unwrap();
         assert_eq!(servers[0].name, "Renamed");
         assert_eq!(servers[0].ip, "new.example.com");
-        assert_eq!(servers[1].name, "Second");
+        // Editing the name/address must not change the existing mode.
+        assert_eq!(servers[0].accept_textures, None);
+        assert_eq!(servers[3].name, "Second");
 
-        let servers = delete(&path, 1).unwrap();
-        assert_eq!(servers.len(), 1);
+        let servers = delete(&path, 3).unwrap();
+        assert_eq!(servers.len(), 3);
         assert_eq!(servers[0].name, "Renamed");
 
         // The file really contains two reads of the same state.
         assert_eq!(list(&path).unwrap(), servers);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn accept_textures_mode_can_be_changed_atomically() {
+        let path = temp_path("accept-modes");
+        let _ = std::fs::remove_file(&path);
+        let servers = add_with_accept_textures(&path, "A", "a.example.com", Some(true)).unwrap();
+        let fingerprint = servers[0].fingerprint.clone();
+
+        let servers = set_accept_textures_fingerprint(&path, 0, &fingerprint, None).unwrap();
+        assert_eq!(servers[0].accept_textures, None);
+        let fingerprint = servers[0].fingerprint.clone();
+
+        let servers = set_accept_textures_fingerprint(&path, 0, &fingerprint, Some(false)).unwrap();
+        assert_eq!(servers[0].accept_textures, Some(false));
+        let fingerprint = servers[0].fingerprint.clone();
+
+        let servers = set_accept_textures_fingerprint(&path, 0, &fingerprint, Some(true)).unwrap();
+        assert_eq!(servers[0].accept_textures, Some(true));
+
+        // A stale fingerprint must be refused without touching the file.
+        let before = std::fs::read(&path).unwrap();
+        assert!(set_accept_textures_fingerprint(&path, 0, "stale", None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_prompts_unsafe_entries_and_preserves_the_rest() {
+        let path = temp_path("migrate");
+        let _ = std::fs::remove_file(&path);
+        let root = Nbt::Compound(vec![
+            ("customRoot".into(), Nbt::String("keep".into())),
+            (
+                "servers".into(),
+                Nbt::List {
+                    elem_type: TAG_COMPOUND,
+                    items: vec![
+                        Nbt::Compound(vec![
+                            ("name".into(), Nbt::String("Missing".into())),
+                            ("ip".into(), Nbt::String("missing.example.com".into())),
+                        ]),
+                        Nbt::Compound(vec![
+                            ("name".into(), Nbt::String("Rejected".into())),
+                            ("ip".into(), Nbt::String("rejected.example.com".into())),
+                            ("acceptTextures".into(), Nbt::Byte(0)),
+                        ]),
+                        Nbt::Compound(vec![
+                            ("name".into(), Nbt::String("Unsafe".into())),
+                            ("ip".into(), Nbt::String("unsafe.example.com".into())),
+                            ("acceptTextures".into(), Nbt::Byte(1)),
+                            ("futureField".into(), Nbt::String("keep".into())),
+                        ]),
+                    ],
+                },
+            ),
+        ]);
+        save(&path, &root).unwrap();
+
+        let report = migrate_accept_textures(&path).expect("migration succeeds");
+        assert_eq!(report.changed, 1);
+        let backup = report.backup_path.expect("backup path");
+        assert!(backup.exists(), "backup must be written before migration");
+        let backup_root = load_root(&backup).expect("backup is readable NBT");
+
+        let listed = list(&path).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].accept_textures, None);
+        assert_eq!(listed[1].accept_textures, Some(false));
+        assert_eq!(listed[2].accept_textures, None);
+        assert_eq!(listed[2].name, "Unsafe");
+
+        let migrated_root = load_root(&path).unwrap();
+        let Nbt::Compound(fields) = &migrated_root else {
+            panic!("root is a compound");
+        };
+        assert!(fields.iter().any(|(k, _)| k == "customRoot"));
+        let Nbt::List { items, .. } = &fields.iter().find(|(k, _)| k == "servers").unwrap().1
+        else {
+            panic!("servers list");
+        };
+        let Nbt::Compound(unsafe_fields) = &items[2] else {
+            panic!("server compound");
+        };
+        assert!(unsafe_fields.iter().any(|(k, _)| k == "futureField"));
+        assert!(!unsafe_fields.iter().any(|(k, _)| k == "acceptTextures"));
+
+        // The backup still contains the original unsafe value.
+        let Nbt::Compound(backup_fields) = &backup_root else {
+            panic!("backup root");
+        };
+        let Nbt::List { items, .. } = &backup_fields
+            .iter()
+            .find(|(k, _)| k == "servers")
+            .unwrap()
+            .1
+        else {
+            panic!("backup servers list");
+        };
+        assert!(items.iter().any(|item| {
+            matches!(
+                item,
+                Nbt::Compound(fields)
+                    if fields.iter().any(|(k, v)| k == "acceptTextures" && *v == Nbt::Byte(1))
+            )
+        }));
+
+        // Idempotent: a second run changes nothing and creates no backup.
+        let second = migrate_accept_textures(&path).expect("second migration succeeds");
+        assert_eq!(second.changed, 0);
+        assert_eq!(second.backup_path, None);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup);
+    }
+
+    #[test]
+    fn migration_leaves_missing_and_corrupt_files_alone() {
+        let missing = temp_path("migrate-missing");
+        let _ = std::fs::remove_file(&missing);
+        let report = migrate_accept_textures(&missing).expect("missing file is benign");
+        assert_eq!(report.changed, 0);
+        assert_eq!(report.backup_path, None);
+
+        let corrupt = temp_path("migrate-corrupt");
+        std::fs::write(&corrupt, b"this is not NBT").unwrap();
+        let before = std::fs::read(&corrupt).unwrap();
+        assert!(migrate_accept_textures(&corrupt).is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), before);
+        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]
@@ -1070,8 +1399,7 @@ mod tests {
         assert_eq!(servers.len(), 1);
 
         let stem = std::fs::File::open(&path).unwrap();
-        let mut decoder = flate2::read::GzDecoder::new(stem);
-        let parsed = parse_document(&mut decoder).unwrap();
+        let parsed = parse_document(&mut std::io::BufReader::new(stem)).unwrap();
         let Nbt::Compound(fields) = &parsed else {
             panic!()
         };
@@ -1277,9 +1605,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_uncompressed_nbt_is_read_and_written_back_as_gzip() {
-        // Some third-party tools write servers.dat without gzip; the entry
-        // must load, and every write must go back in the game's own format.
+    fn plain_uncompressed_nbt_is_read_and_written_back_as_plain_nbt() {
+        // The game itself writes servers.dat as raw NBT. Every write must go
+        // back in that exact layout; gzip is what made Minecraft 1.21.1 fail
+        // with "Invalid tag id: 31".
         let path = temp_path("plain");
         let _ = std::fs::remove_file(&path);
         let root = Nbt::Compound(vec![(
@@ -1305,7 +1634,47 @@ mod tests {
 
         add(&path, "Second", "second.example.com").unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.starts_with(&[0x1f, 0x8b]));
+        assert_eq!(bytes.first(), Some(&TAG_COMPOUND));
+        assert!(
+            !bytes.starts_with(&[0x1f, 0x8b]),
+            "servers.dat must not be gzip-compressed"
+        );
+        assert_eq!(list(&path).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_gzip_file_is_read_and_upgraded_to_plain_nbt() {
+        use std::io::Write;
+        let path = temp_path("legacy-gzip");
+        let _ = std::fs::remove_file(&path);
+        let root = Nbt::Compound(vec![(
+            "servers".to_string(),
+            Nbt::List {
+                elem_type: TAG_COMPOUND,
+                items: vec![Nbt::Compound(vec![
+                    ("name".to_string(), Nbt::String("Legacy".into())),
+                    ("ip".to_string(), Nbt::String("legacy.example.com".into())),
+                    ("acceptTextures".to_string(), Nbt::Byte(0)),
+                ])],
+            },
+        )]);
+        let mut plain = Vec::new();
+        plain.push(TAG_COMPOUND);
+        write_string(&mut plain, "").unwrap();
+        write_payload(&root, &mut plain).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&plain).unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+
+        let listed = list(&path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].accept_textures, Some(false));
+
+        add(&path, "Second", "second.example.com").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.first(), Some(&TAG_COMPOUND));
+        assert!(!bytes.starts_with(&[0x1f, 0x8b]));
         assert_eq!(list(&path).unwrap().len(), 2);
         let _ = std::fs::remove_file(&path);
     }
