@@ -331,6 +331,15 @@ impl LaunchRegistry {
         names.sort();
         names
     }
+
+    /// Any launch is either running or still being prepared. Used by the Java
+    /// updater, which must never swap a runtime under a starting game.
+    pub fn any_running_or_starting(&self) -> bool {
+        self.lock()
+            .entries
+            .values()
+            .any(|entry| matches!(entry.phase, LaunchPhase::Running | LaunchPhase::Starting))
+    }
 }
 
 /// Owns a `Preparing` reservation (import/install/creation) and releases
