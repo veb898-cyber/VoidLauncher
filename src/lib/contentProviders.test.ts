@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   contentProviderStorageKey,
   isCurrentProviderRequest,
+  projectAuthor,
   readContentProviderPreference,
   writeContentProviderPreference,
   type ProviderRequestToken,
@@ -29,6 +30,19 @@ describe('isCurrentProviderRequest', () => {
     const current: ProviderRequestToken = { provider: 'curseforge', generation: 4 };
 
     expect(isCurrentProviderRequest(started, current)).toBe(false);
+  });
+});
+
+describe('projectAuthor', () => {
+  it('trims a provider author name', () => {
+    expect(projectAuthor('  Notch ')).toBe('Notch');
+  });
+
+  it('treats a missing or blank author as absent', () => {
+    expect(projectAuthor(undefined)).toBeNull();
+    expect(projectAuthor(null)).toBeNull();
+    expect(projectAuthor('')).toBeNull();
+    expect(projectAuthor('   ')).toBeNull();
   });
 });
 

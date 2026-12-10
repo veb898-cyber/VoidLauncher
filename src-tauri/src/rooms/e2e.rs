@@ -30,6 +30,8 @@ use super::void_link::{
     bind_addr, ensure_void_link_server, query_host_status_for_test, stop_void_link_server,
     void_link_server, VOID_LINK_PORT,
 };
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -469,6 +471,152 @@ async fn ensure_does_not_recreate_a_bridge_after_leave() {
     stop_void_link_server().await;
     std::fs::remove_dir_all(&dir).ok();
     println!("[e2e] ensure is a no-op after leave");
+}
+
+/// Child process for the two-process handshake test below. It runs only when
+/// the parent sets the environment marker; in a normal test pass it is a no-op.
+#[test]
+fn two_process_host_helper() {
+    let Ok(dir) = std::env::var("VL_ROOM_CHILD_DIR") else {
+        return;
+    };
+    let ready = std::env::var("VL_ROOM_CHILD_READY").expect("ready path");
+    let state = Arc::new(RoomStateManager::new(std::path::Path::new(&dir)));
+    let row = state
+        .create_room(Some("Child host".into()))
+        .expect("create room");
+    state.set_minecraft_port(Some(45678)).expect("set port");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("child runtime");
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((HOST_IP, 0))
+            .await
+            .expect("child bridge bind");
+        let port = listener.local_addr().expect("child bridge addr").port();
+        tokio::spawn(void_link_server(listener, state.clone()));
+        let payload = serde_json::json!({
+            "room_id": row.room_id.expect("room id"),
+            "secret": row.room_secret.expect("secret"),
+            "port": port,
+        });
+        let temporary = std::path::PathBuf::from(format!("{}.tmp", ready));
+        std::fs::write(&temporary, payload.to_string()).expect("write ready file");
+        std::fs::rename(&temporary, &ready).expect("publish ready file");
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+}
+
+/// Two independent OS processes: the child is a real host room with the real
+/// VoidLink listener, the parent is the guest. They complete the fresh
+/// challenge-response over a real loopback TCP socket. This proves the
+/// process boundary and the real HMAC path; it still does not prove Tailscale
+/// transport (which needs two managed devices).
+#[tokio::test]
+async fn two_processes_complete_hmac_handshake_and_reject_bad_secret() {
+    let host_dir = temp_dir("two-process-host");
+    let guest_dir = temp_dir("two-process-guest");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    std::fs::create_dir_all(&guest_dir).expect("guest dir");
+    let ready = host_dir.join("ready.json");
+
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = Command::new(std::env::current_exe().expect("test exe"))
+        .arg("--exact")
+        .arg("rooms::e2e::two_process_host_helper")
+        .env("VL_ROOM_CHILD_DIR", &host_dir)
+        .env("VL_ROOM_CHILD_READY", &ready)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn host child");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child host did not publish its loopback bridge"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let hello: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ready).expect("read ready"))
+            .expect("ready json");
+    let code = hello["room_id"].as_str().expect("room id").to_string();
+    let secret = hello["secret"].as_str().expect("secret").to_string();
+    let port = hello["port"].as_u64().expect("port") as u16;
+
+    let status = query_host_status_for_test(HOST_IP, port, &code, &secret)
+        .await
+        .expect("child host must complete the handshake");
+    assert_eq!(status.mc_port, Some(45678));
+    assert!(
+        query_host_status_for_test(
+            HOST_IP,
+            port,
+            &code,
+            &crate::rooms::room_state::generate_room_secret()
+        )
+        .await
+        .is_err(),
+        "a different invitation secret must be rejected"
+    );
+
+    // The guest side stores only the invitation-derived secret. A fresh
+    // manager can re-read it, proving the guest state survives a launcher
+    // restart; leave clears it.
+    let guest = RoomStateManager::new(&guest_dir);
+    let joined = guest
+        .join_room(&crate::rooms::room_state::format_invitation(&code, &secret))
+        .expect("guest join");
+    assert_eq!(joined.role, RoomRole::Guest);
+    let reloaded = RoomStateManager::new(&guest_dir).snapshot();
+    assert_eq!(reloaded.role, RoomRole::Guest);
+    assert_eq!(reloaded.room_id.as_deref(), Some(code.as_str()));
+    assert_eq!(reloaded.room_secret.as_deref(), Some(secret.as_str()));
+    guest.leave().expect("guest leave");
+    assert_eq!(
+        RoomStateManager::new(&guest_dir).snapshot().role,
+        RoomRole::None
+    );
+    assert_eq!(
+        query_host_status_for_test(HOST_IP, port, &code, &secret)
+            .await
+            .expect("a guest leaving must not affect the host")
+            .mc_port,
+        Some(45678)
+    );
+
+    // A fresh guest manager can reconnect with the same invitation and gets
+    // the same live endpoint; a wrong secret still fails.
+    let rejoined = RoomStateManager::new(&guest_dir);
+    rejoined
+        .join_room(&crate::rooms::room_state::format_invitation(&code, &secret))
+        .expect("guest rejoin");
+    assert_eq!(
+        query_host_status_for_test(HOST_IP, port, &code, &secret)
+            .await
+            .expect("reconnect after leave")
+            .mc_port,
+        Some(45678)
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        query_host_status_for_test(HOST_IP, port, &code, &secret)
+            .await
+            .is_err(),
+        "the bridge must disappear when the host process dies"
+    );
+
+    std::fs::remove_dir_all(&host_dir).ok();
+    std::fs::remove_dir_all(&guest_dir).ok();
+    println!("[e2e] two OS processes: handshake, wrong secret, guest restart/leave, host death");
 }
 
 /// Concurrent starts on different loopback IPs previously could both bind and

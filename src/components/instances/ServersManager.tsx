@@ -1,10 +1,11 @@
 ﻿import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Server, Plus, Pencil, Trash2, Play, X, Lock } from 'lucide-react';
+import { Server, Plus, Pencil, Trash2, Play, X, Lock, HelpCircle, ShieldCheck, ShieldOff } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { RefreshIcon } from '../ui/RefreshIcon';
 import { Modal } from '../ui/Modal';
 import { Input } from '../ui/Input';
+import { CustomSelect } from '../ui/CustomSelect';
 import { Tooltip } from '../ui/Tooltip';
 import { addToast } from '../ui/Toast';
 import { t } from '../../lib/i18n';
@@ -23,6 +24,23 @@ import {
   shouldReloadAfterRunningChange,
   shouldReloadOnFocus,
 } from '../../lib/serversListState';
+
+type PackMode = 'prompt' | 'enabled' | 'disabled';
+
+function packModeOf(value: boolean | null): PackMode {
+  if (value === true) return 'enabled';
+  if (value === false) return 'disabled';
+  return 'prompt';
+}
+
+interface ServersSecurityReport {
+  performed: boolean;
+  migrated: number;
+  backup_path: string | null;
+  notice_pending: boolean;
+  deferred: boolean;
+  error: string | null;
+}
 
 interface ServerEntry {
   name: string;
@@ -120,6 +138,27 @@ function OnlineNumbers({ status, stale }: { status: ServerStatus; stale?: boolea
   );
 }
 
+/** Compact, always-visible indicator of the saved resource-pack mode. */
+function PackModeBadge({ mode }: { mode: PackMode }) {
+  const label = t(`servers.pack_mode_${mode}`);
+  const color =
+    mode === 'enabled'
+      ? 'var(--color-warning)'
+      : mode === 'disabled'
+        ? 'var(--color-success)'
+        : 'var(--text-tertiary)';
+  return (
+    <Tooltip content={`${t('servers.resource_packs_label')}: ${label}`}>
+      <span
+        aria-label={`${t('servers.resource_packs_label')}: ${label}`}
+        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color, flexShrink: 0 }}
+      >
+        {mode === 'enabled' ? <ShieldCheck size={14} /> : mode === 'disabled' ? <ShieldOff size={14} /> : <HelpCircle size={14} />}
+      </span>
+    </Tooltip>
+  );
+}
+
 export function ServersManager({ instanceName }: Props) {
   const liquidGlass = useThemeStore((s) => s.liquidGlass);
   const launchGame = useInstanceStore((s) => s.launchGame);
@@ -130,9 +169,11 @@ export function ServersManager({ instanceName }: Props) {
   const [loading, setLoading] = useState(true);
   const [formOpen, setFormOpen] = useState(false);
   const [editIndex, setEditIndex] = useState<number | null>(null);
-  const [editOriginal, setEditOriginal] = useState<{ name: string; ip: string; fingerprint: string } | null>(null);
+  const [editOriginal, setEditOriginal] = useState<{ name: string; ip: string; fingerprint: string; mode: PackMode } | null>(null);
   const [nameValue, setNameValue] = useState('');
   const [addrValue, setAddrValue] = useState('');
+  const [packMode, setPackMode] = useState<PackMode>('prompt');
+  const [securityReport, setSecurityReport] = useState<ServersSecurityReport | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ index: number; name: string; ip: string; fingerprint: string } | null>(null);
   const [launchingAddress, setLaunchingAddress] = useState<string | null>(null);
@@ -208,6 +249,29 @@ export function ServersManager({ instanceName }: Props) {
     return promise;
   }, [instanceName]);
 
+  /** Run the one-time resource-pack migration. The backend itself postpones
+   *  the rewrite while the game is running, so this is safe on every mount
+   *  and after the game exits. */
+  const runSecurityMigration = useCallback(async () => {
+    try {
+      const report = await invoke<ServersSecurityReport>('cmd_migrate_servers_security', {
+        instanceName,
+      });
+      setSecurityReport(report);
+    } catch (e: any) {
+      const message =
+        typeof e === 'string' ? e : (e?.message ?? JSON.stringify(e));
+      setSecurityReport({
+        performed: false,
+        migrated: 0,
+        backup_path: null,
+        notice_pending: false,
+        deferred: false,
+        error: message,
+      });
+    }
+  }, [instanceName]);
+
   // Reopening the tab or switching the instance always re-reads the actual
   // file; the previous instance's pending response is invalidated by seq.
   useEffect(() => {
@@ -218,9 +282,13 @@ export function ServersManager({ instanceName }: Props) {
       setServers([]);
       setHasLoaded(false);
       setLoadError(null);
+      setSecurityReport(null);
     }
-    void loadServers();
-  }, [instanceName, loadServers]);
+    void (async () => {
+      await runSecurityMigration();
+      await loadServers();
+    })();
+  }, [instanceName, loadServers, runSecurityMigration]);
 
   const addresses = useMemo(() => servers.map((s) => s.ip.trim()), [servers]);
   const { statuses, refresh } = useServerStatuses(instanceName, addresses);
@@ -265,15 +333,21 @@ export function ServersManager({ instanceName }: Props) {
       // opened before the exit so its index cannot target a different row.
       setFormOpen(false);
       setDeleteTarget(null);
-      void loadServers();
-      refresh();
+      void (async () => {
+        await runSecurityMigration();
+        await loadServers();
+        refresh();
+      })();
     }
     wasRunning.current = instanceRunning;
-  }, [instanceRunning, loadServers, refresh]);
+  }, [instanceRunning, loadServers, refresh, runSecurityMigration]);
 
   const handleRefresh = () => {
-    void loadServers();
-    refresh();
+    void (async () => {
+      await runSecurityMigration();
+      await loadServers();
+      refresh();
+    })();
   };
 
   const openAdd = () => {
@@ -285,6 +359,7 @@ export function ServersManager({ instanceName }: Props) {
     setEditOriginal(null);
     setNameValue('');
     setAddrValue('');
+    setPackMode('prompt');
     setFormOpen(true);
   };
 
@@ -294,9 +369,15 @@ export function ServersManager({ instanceName }: Props) {
       return;
     }
     setEditIndex(index);
-    setEditOriginal({ name: server.name, ip: server.ip, fingerprint: server.fingerprint });
+    setEditOriginal({
+      name: server.name,
+      ip: server.ip,
+      fingerprint: server.fingerprint,
+      mode: packModeOf(server.accept_textures),
+    });
     setNameValue(server.name);
     setAddrValue(server.ip);
+    setPackMode(packModeOf(server.accept_textures));
     setFormOpen(true);
   };
 
@@ -311,16 +392,27 @@ export function ServersManager({ instanceName }: Props) {
     setSaving(true);
     try {
       const updated = editIndex === null
-        ? await invoke<ServerEntry[]>('cmd_add_server', { instanceName, name, address })
-        : await invoke<ServerEntry[]>('cmd_update_server', {
-            instanceName,
-            index: editIndex,
-            name,
-            address,
-            expectedName: editOriginal?.name ?? null,
-            expectedIp: editOriginal?.ip ?? null,
-            expectedFingerprint: editOriginal?.fingerprint ?? null,
-          });
+        ? await invoke<ServerEntry[]>('cmd_add_server', { instanceName, name, address, acceptTextures: packMode })
+        : editOriginal &&
+            editOriginal.name === name &&
+            editOriginal.ip === address &&
+            editOriginal.mode !== packMode
+          ? await invoke<ServerEntry[]>('cmd_set_server_accept_textures', {
+              instanceName,
+              index: editIndex,
+              mode: packMode,
+              expectedFingerprint: editOriginal.fingerprint,
+            })
+          : await invoke<ServerEntry[]>('cmd_update_server', {
+              instanceName,
+              index: editIndex,
+              name,
+              address,
+              expectedName: editOriginal?.name ?? null,
+              expectedIp: editOriginal?.ip ?? null,
+              expectedFingerprint: editOriginal?.fingerprint ?? null,
+              acceptTextures: packMode,
+            });
       setServers(updated);
       setHasLoaded(true);
       // Any list read that started before this successful mutation must not
@@ -377,6 +469,17 @@ export function ServersManager({ instanceName }: Props) {
   // server (legacy `--server` on old versions, `--quickPlayMultiplayer` on
   // 1.20+ вЂ” the backend picks the mechanism). The ping result never blocks
   // the button: a server without a status answer can still accept the game.
+  const dismissSecurityNotice = async () => {
+    try {
+      await invoke('cmd_ack_servers_security_notice', { instanceName });
+    } catch {
+      // A failed acknowledgement must not hide the warning silently: keep it
+      // visible so the user can retry (the migration itself already ran).
+      return;
+    }
+    setSecurityReport((report) => (report ? { ...report, notice_pending: false } : report));
+  };
+
   const handlePlay = async (server: ServerEntry) => {
     const parsed = parseServerAddress(server.ip);
     if (!parsed) {
@@ -467,6 +570,46 @@ export function ServersManager({ instanceName }: Props) {
         </div>
       )}
 
+      {securityReport?.error && (
+        <div
+          role="status"
+          style={{
+            padding: 'var(--space-sm) var(--space-2xl)',
+            borderBottom: '1px solid var(--surface-border)',
+            fontSize: 'var(--font-size-sm)',
+            color: 'var(--text-secondary)',
+            flexShrink: 0,
+          }}
+        >
+          {t('servers.security_migration_error', { error: securityReport.error })}
+        </div>
+      )}
+      {securityReport?.notice_pending && (
+        <div
+          role="status"
+          style={{
+            padding: 'var(--space-sm) var(--space-2xl)',
+            borderBottom: '1px solid var(--surface-border)',
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 'var(--space-md)',
+            fontSize: 'var(--font-size-sm)',
+            color: 'var(--text-secondary)',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
+            {t('servers.security_migration_notice', {
+              count: String(securityReport.migrated),
+              backup: securityReport.backup_path ?? '—',
+            })}
+          </div>
+          <Button size="sm" variant="ghost" onClick={dismissSecurityNotice} style={{ flexShrink: 0 }}>
+            {t('common.dismiss')}
+          </Button>
+        </div>
+      )}
+
       {hasLoaded && loadError && (
         <div
           role="status"
@@ -527,6 +670,7 @@ export function ServersManager({ instanceName }: Props) {
                 </div>
                 <ServerStatusCell status={statuses[server.ip.trim()]} />
                 <div style={{ display: 'flex', gap: 2, flexShrink: 0, alignItems: 'center' }}>
+                  <PackModeBadge mode={packModeOf(server.accept_textures)} />
                   {renderPlayButton(server)}
                   <Tooltip content={t('servers.edit')}>
                     <Button className="btn--icon-only" size="sm" variant="ghost" aria-label={t('servers.edit')} onClick={() => openEdit(index, server)} disabled={instanceRunning}>
@@ -568,6 +712,7 @@ export function ServersManager({ instanceName }: Props) {
               </div>
               <ServerStatusCell status={statuses[server.ip.trim()]} />
               <div style={{ display: 'flex', gap: 2, justifyContent: 'flex-end', alignItems: 'center' }}>
+                <PackModeBadge mode={packModeOf(server.accept_textures)} />
                 {renderPlayButton(server)}
                 <Tooltip content={t('servers.edit')}>
                   <button disabled={instanceRunning} onClick={() => openEdit(index, server)} aria-label={t('servers.edit')} style={{ background: 'none', border: 'none', padding: 4, cursor: instanceRunning ? 'not-allowed' : 'pointer', opacity: instanceRunning ? 0.4 : 1, color: 'var(--text-tertiary)', borderRadius: 'var(--radius-sm)' }}><Pencil size={14} /></button>
@@ -609,6 +754,21 @@ export function ServersManager({ instanceName }: Props) {
             placeholder={t('servers.address_placeholder')}
             maxLength={255}
             onKeyDown={(e) => { if (e.key === 'Enter') handleSave(); }}
+          />
+        </div>
+        <div style={{ marginTop: 'var(--space-md)' }}>
+          <div style={{ fontSize: 'var(--font-size-sm)', fontWeight: 500, marginBottom: 'var(--space-xs)' }}>
+            {t('servers.resource_packs_label')}
+          </div>
+          <CustomSelect<PackMode>
+            value={packMode}
+            ariaLabel={t('servers.resource_packs_label')}
+            options={[
+              { value: 'prompt', label: t('servers.pack_mode_prompt'), description: t('servers.pack_mode_prompt_desc') },
+              { value: 'enabled', label: t('servers.pack_mode_enabled'), description: t('servers.pack_mode_enabled_desc') },
+              { value: 'disabled', label: t('servers.pack_mode_disabled'), description: t('servers.pack_mode_disabled_desc') },
+            ]}
+            onChange={setPackMode}
           />
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-sm)', marginTop: 'var(--space-lg)' }}>

@@ -8,6 +8,7 @@ import { Button } from '../ui/Button';
 import { ProgressBar } from '../ui/ProgressBar';
 import { addToast } from '../ui/Toast';
 import { useT, type MessageKey } from '../../lib/i18n';
+import { PackRepairReportView, type PackRepairReportData } from './PackRepairReportView';
 
 interface PackLock {
   provider: string;
@@ -39,13 +40,6 @@ interface PackUpdateReport {
   overrides_removed: number;
   overrides_skipped: number;
   new_version: string;
-}
-
-interface PackRepairReport {
-  checked: number;
-  restored: number;
-  skipped: number;
-  failed: string[];
 }
 
 interface ProgressPayload {
@@ -82,6 +76,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   const busyRef = useRef(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
+  const [repairReport, setRepairReport] = useState<PackRepairReportData | null>(null);
 
   const refresh = useCallback(async () => {
     setChecking(true);
@@ -109,6 +104,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   useEffect(() => {
     if (open) {
       setProgress(null);
+      setRepairReport(null);
       refresh();
     }
   }, [open, refresh]);
@@ -147,6 +143,7 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   };
 
   const handleUpdate = () => runBusy(async () => {
+    setRepairReport(null);
     const rep = await invoke<PackUpdateReport>('cmd_update_modpack', { instanceName });
     addToast(
       t('pack.update_summary', {
@@ -163,11 +160,26 @@ export function PackModal({ open, instanceName, onClose }: Props) {
   });
 
   const handleRepair = () => runBusy(async () => {
-    const rep = await invoke<PackRepairReport>('cmd_repair_modpack', { instanceName });
+    setRepairReport(null);
+    const rep = await invoke<PackRepairReportData>('cmd_repair_modpack', { instanceName });
+    setRepairReport(rep);
+    const unavailable = rep.unavailable ?? [];
     if (rep.failed.length > 0) {
       addToast(
         t('pack.repair_partial', { restored: rep.restored, checked: rep.checked, files: rep.failed.join(', ') }),
         'error',
+      );
+      if (unavailable.length > 0) {
+        addToast(t('pack.repair_unavailable', { files: unavailable.join(', ') }), 'warning');
+      }
+    } else if (unavailable.length > 0) {
+      addToast(
+        t('pack.repair_partial_unavailable', {
+          restored: rep.restored,
+          checked: rep.checked,
+          files: unavailable.join(', '),
+        }),
+        'warning',
       );
     } else {
       addToast(t('pack.repair_success', { restored: rep.restored, checked: rep.checked }), 'success');
@@ -285,6 +297,10 @@ export function PackModal({ open, instanceName, onClose }: Props) {
               <span>{t('pack.check_error', { error: checkError })}</span>
             </div>
           )}
+
+          {/* Last repair report. It stays in the dialog so unavailable files
+              are visible even when warning toasts are disabled in Settings. */}
+          {!busy && repairReport && <PackRepairReportView report={repairReport} />}
 
           {/* Live progress while update/repair runs */}
           {busy && stageLabel && (

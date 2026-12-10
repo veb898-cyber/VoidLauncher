@@ -75,6 +75,11 @@ interface RoomStore {
   clearError: () => void;
 }
 
+// The Rooms page polls `cmd_room_status`; a hung Tailscale CLI is bounded to
+// 15 s inside the backend, but overlapping polls would queue a long backlog on
+// the CLI mutex and make the UI stale for tens of seconds. Coalesce them.
+let statusRequestInFlight = false;
+
 export const useRoomStore = create<RoomStore>((set, get) => ({
   status: null,
   invitation: null,
@@ -84,6 +89,8 @@ export const useRoomStore = create<RoomStore>((set, get) => ({
   loaded: false,
 
   loadStatus: async () => {
+    if (statusRequestInFlight) return;
+    statusRequestInFlight = true;
     try {
       const status = await invoke<RoomStatus>('cmd_room_status');
       set((state) => ({
@@ -94,6 +101,8 @@ export const useRoomStore = create<RoomStore>((set, get) => ({
       }));
     } catch (e: any) {
       set({ loaded: true, error: e.toString() });
+    } finally {
+      statusRequestInFlight = false;
     }
   },
 

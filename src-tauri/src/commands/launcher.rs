@@ -922,18 +922,17 @@ pub(crate) fn acquire_launch_gate(
     Ok(reservation)
 }
 
-/// The account the launcher would use for a normal launch: the explicit
-/// default, or the first stored account as the existing fallback.
 fn should_bypass_elyby_skins(is_elyby: bool, enabled: bool, skip: bool) -> bool {
     skip && is_elyby && enabled
 }
 
+/// The account the launcher uses for a normal launch. Only an explicitly
+/// marked account is eligible: there is no fallback to the first stored
+/// account, so every launch path requires a deliberate **Make active**.
 fn active_account(data_dir: &std::path::Path) -> Option<accounts::AccountEntry> {
-    let list = accounts::list_accounts(data_dir);
-    list.iter()
+    accounts::list_accounts(data_dir)
+        .into_iter()
         .find(|a| a.default)
-        .or_else(|| list.first())
-        .cloned()
 }
 
 /// Result of the UI preflight. Expected preparation failures are returned as
@@ -1119,6 +1118,12 @@ pub async fn cmd_launch_game(
 ) -> Result<(), LaunchCommandError> {
     validate_instance_name(&instance_name)?;
 
+    if crate::java_download::managed_java_operation_in_progress() {
+        let msg = "A managed Java operation is in progress. Wait for it to finish before launching Minecraft.".to_string();
+        events::emit_log(&app, "warn", "launch", &msg);
+        return Err(msg.into());
+    }
+
     // Guard against launching the same instance twice concurrently — a
     // second click on a running instance must be a no-op, not a second copy.
     // The slot is reserved NOW (before the long download/prepare phase) and
@@ -1175,6 +1180,15 @@ pub async fn cmd_launch_game(
         }
     };
 
+    // Close the race with a Java update that started between the check above
+    // and the reservation: the reservation is released by Drop on this return.
+    if crate::java_download::managed_java_operation_in_progress() {
+        let msg = "A managed Java operation is in progress. Wait for it to finish before launching Minecraft."
+            .to_string();
+        events::emit_log(&app, "warn", "launch", &msg);
+        return Err(msg.into());
+    }
+
     // Create game log file early so all launch messages are captured in it.
     // The path is threaded through this launch explicitly (quick play log,
     // output readers) so concurrent games never write into each other's logs.
@@ -1191,8 +1205,7 @@ pub async fn cmd_launch_game(
     // Accounts page). Each account type resolves its own credentials;
     // Microsoft accounts use their per-account stored session.
     let Some(account) = active_account(&data_dir) else {
-        let msg =
-            "No account available to launch the game. Please add an account first.".to_string();
+        let msg = "No active account is selected. Open Accounts, add an account if needed, and choose Make active.".to_string();
         events::emit_log(&app, "error", "launch", &msg);
         return Err(msg.into());
     };
@@ -1293,6 +1306,53 @@ pub async fn cmd_launch_game(
     // already running session, and a new build with the same name gets a
     // different id, so their playtime can never merge.
     let instance_id = instance.id.clone();
+
+    // Before the game starts, move any legacy `acceptTextures = 1` entries to
+    // the prompt state. The reservation is held, so no launcher-side edit can
+    // race this rewrite; the migration itself also checks the file version
+    // again immediately before replacing it. A failure is logged but never
+    // blocks the launch: the user still gets the game, and the Servers tab
+    // will show the unresolved warning.
+    {
+        let instance_dir = instance.dir(&config.instances_dir());
+        let servers_path = instance
+            .minecraft_dir(&config.instances_dir())
+            .join("servers.dat");
+        match tokio::task::spawn_blocking(move || {
+            crate::servers_security::ensure_migrated(&instance_dir, &servers_path)
+        })
+        .await
+        {
+            Ok(Ok(report)) if report.performed && report.migrated > 0 => {
+                events::emit_log(
+                    &app,
+                    "info",
+                    "launch",
+                    &format!(
+                        "Server resource-pack safety: moved {} saved server(s) to the prompt mode.",
+                        report.migrated
+                    ),
+                );
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                events::emit_log(
+                    &app,
+                    "warn",
+                    "launch",
+                    &format!("Server resource-pack safety migration failed: {error}"),
+                );
+            }
+            Err(error) => {
+                events::emit_log(
+                    &app,
+                    "warn",
+                    "launch",
+                    &format!("Server resource-pack safety migration failed: {error}"),
+                );
+            }
+        }
+    }
 
     // Complete the schema-1 -> stable-id migration before the timer can write
     // a v2 ledger. This is a no-op for an already migrated file and keeps the
@@ -1436,6 +1496,31 @@ pub async fn cmd_launch_game(
             }
         }
     };
+
+    // Record the FreeType advisory status in the launch log. This is a
+    // warning, never a launch blocker: the game remains playable and the
+    // instance page shows the same result with the official advisory link.
+    if let Ok(security) = crate::instance_security::check_instance_freetype(&config, &instance_name)
+    {
+        if security.status == crate::instance_security::FreeTypeStatus::Vulnerable {
+            events::emit_log(
+                &app,
+                "warn",
+                "launch",
+                &format!(
+                    "FreeType security: {} (LWJGL {}) is affected by {}. Update Minecraft or avoid untrusted server resource packs.",
+                    security.freetype_version.as_deref().unwrap_or("unknown"),
+                    security.lwjgl_version.as_deref().unwrap_or("unknown"),
+                    security
+                        .advisories
+                        .iter()
+                        .map(|advisory| advisory.id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+    }
 
     // The id and asset-index name become directory/file names below.
     crate::import::check_safe_file_name(&version_info.id).map_err(|_| {
@@ -3016,6 +3101,48 @@ mod tests {
             data_dir: data_dir.to_path_buf(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn active_account_requires_an_explicit_default_and_never_promotes() {
+        let dir = std::env::temp_dir().join(format!("vl-active-account-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            active_account(&dir).is_none(),
+            "no accounts must not produce an account"
+        );
+
+        let first = accounts::AccountEntry::new_offline("First");
+        accounts::save_accounts(&dir, std::slice::from_ref(&first)).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "a single inactive account must not be selected"
+        );
+
+        let second = accounts::AccountEntry::new_offline("Second");
+        accounts::save_accounts(&dir, &[first.clone(), second.clone()]).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "several inactive accounts must not produce a fallback"
+        );
+
+        let mut active = first.clone();
+        active.default = true;
+        accounts::save_accounts(&dir, &[active.clone(), second]).unwrap();
+        assert_eq!(
+            active_account(&dir).map(|account| account.id),
+            Some(active.id.clone()),
+            "the explicitly active account must be selected"
+        );
+
+        accounts::remove_account(&dir, &active.id).unwrap();
+        assert!(
+            active_account(&dir).is_none(),
+            "removing the active account must not promote another one"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn mock_base(server: &MockServer) -> String {

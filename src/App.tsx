@@ -183,6 +183,14 @@ function App() {
     }
   }, [configLoaded, roomsEnabled, activePage]);
 
+  // Pages share one `.main-content` scroller. Without this, opening a page
+  // after scrolling Settings (for example the Liquid Glass section) starts the
+  // new page halfway down instead of at its title.
+  useEffect(() => {
+    const scroller = document.querySelector('.main-content');
+    if (scroller instanceof HTMLElement) scroller.scrollTop = 0;
+  }, [activePage]);
+
   const renderPage = () => {
     switch (activePage) {
       case 'home':

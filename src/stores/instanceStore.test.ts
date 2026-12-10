@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { useInstanceStore } from './instanceStore';
+import { useAccountsStore } from './accountsStore';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
@@ -82,6 +83,55 @@ describe('instance deletion selection', () => {
     useInstanceStore.setState({ selectedInstance: 'A' });
     await useInstanceStore.getState().deleteInstance('A');
     expect(useInstanceStore.getState().selectedInstance).toBeNull();
+  });
+});
+
+describe('active account requirement', () => {
+  beforeEach(() => {
+    resetStore();
+    invokeMock.mockReset();
+    useAccountsStore.setState({ accounts: [], isLoading: false });
+  });
+
+  afterEach(() => {
+    useAccountsStore.setState({ accounts: [], isLoading: false });
+  });
+
+  it('does not launch with one or several inactive accounts', async () => {
+    useAccountsStore.setState({
+      accounts: [
+        { id: 'one', name: 'One', account_type: 'Offline', default: false },
+        { id: 'two', name: 'Two', account_type: 'ElyBy', default: false },
+      ],
+      isLoading: false,
+    });
+
+    await expect(
+      useInstanceStore.getState().launchGame('Test', undefined, undefined, { silentError: true }),
+    ).resolves.toBe(false);
+
+    expect(invokeMock).not.toHaveBeenCalledWith('cmd_launch_game', expect.anything());
+    expect(useInstanceStore.getState().error).toContain('No active account');
+  });
+
+  it('launches when an account is explicitly active', async () => {
+    useAccountsStore.setState({
+      accounts: [
+        { id: 'one', name: 'One', account_type: 'Offline', default: true },
+      ],
+      isLoading: false,
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'cmd_prepare_elyby_skins') return { status: 'ready', version: '1.2.8' };
+      if (command === 'cmd_launch_game') return 'Launching...';
+      throw new Error(`unexpected command: ${command}`);
+    });
+
+    await expect(useInstanceStore.getState().launchGame('Test')).resolves.toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith(
+      'cmd_launch_game',
+      expect.objectContaining({ instanceName: 'Test' }),
+    );
   });
 });
 

@@ -866,6 +866,8 @@ mod cache_tests {
             .args(["/C", "mklink", "/J"])
             .arg(&junction)
             .arg(&sentinel)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if !matches!(status, Ok(s) if s.success()) {
             // Some locked-down test hosts disallow junction creation. Do not

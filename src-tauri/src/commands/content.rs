@@ -1792,6 +1792,8 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(&cache)
             .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if !status.is_ok_and(|status| status.success()) {
             eprintln!("skipping junction test: mklink /J failed");

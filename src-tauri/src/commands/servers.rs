@@ -3,6 +3,7 @@
 use crate::launch_state::{LaunchBusy, LaunchPhase, LaunchToken};
 use crate::running_state::IdentityProbe;
 use crate::servers::{self, ServerEntry};
+use crate::servers_security::{self, ServersSecurityReport};
 use crate::AppState;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -73,6 +74,52 @@ fn write_context(
         }
     })?;
     Ok((data_dir, path))
+}
+
+/// Three-position resource-pack mode used by the UI. `None` (absent from
+/// `servers.dat`) is the prompt state.
+fn parse_accept_textures_mode(mode: &str) -> Result<Option<bool>, ServerCommandError> {
+    match mode {
+        "prompt" => Ok(None),
+        "enabled" => Ok(Some(true)),
+        "disabled" => Ok(Some(false)),
+        other => Err(ServerCommandError::Message {
+            message: format!("Unknown server resource-pack mode: {other}"),
+        }),
+    }
+}
+
+/// Complete the safety migration before a write that can introduce an
+/// explicit mode. This prevents a later migration from resetting a server the
+/// user just configured, while still protecting pre-existing unsafe entries.
+fn instance_dir_for(path: &Path) -> Result<PathBuf, ServerCommandError> {
+    path.parent()
+        .and_then(|minecraft| minecraft.parent())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| ServerCommandError::Message {
+            message: "Invalid instance directory".to_string(),
+        })
+}
+
+fn migrate_before_write(path: &Path) -> Result<(), ServerCommandError> {
+    let instance_dir = instance_dir_for(path)?;
+    crate::servers_security::ensure_migrated(&instance_dir, path)
+        .map_err(|message| ServerCommandError::Message { message })
+        .and_then(|report| match report.error {
+            // Refuse to introduce an explicit mode when the durable marker
+            // could not be persisted: a later migration would otherwise reset
+            // the choice the user is making now.
+            Some(message) => Err(ServerCommandError::Message { message }),
+            None => Ok(()),
+        })
+}
+
+/// Protect an entry identity before the server file is written. If this fails,
+/// the caller aborts before creating a mode that a later migration might reset.
+fn protect_before_write(path: &Path, name: &str, ip: &str) -> Result<(), ServerCommandError> {
+    let instance_dir = instance_dir_for(path)?;
+    crate::servers_security::protect_entry(&instance_dir, path, name, ip)
+        .map_err(|message| ServerCommandError::Message { message })
 }
 
 /// A tracked game with this identity is definitely gone. `Unavailable` is
@@ -213,12 +260,22 @@ pub async fn cmd_add_server(
     instance_name: String,
     name: String,
     address: String,
+    accept_textures: Option<String>,
 ) -> Result<Vec<ServerEntry>, ServerCommandError> {
+    let accept_textures = accept_textures
+        .as_deref()
+        .map(parse_accept_textures_mode)
+        .transpose()?;
     let (data_dir, path) = write_context(&state, &instance_name)?;
     let game_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let _guard = begin_server_edit(state.inner(), &data_dir, &instance_name, &game_dir)?;
     tauri::async_runtime::spawn_blocking(move || {
-        servers::add(&path, &name, &address).map_err(ServerCommandError::from)
+        migrate_before_write(&path)?;
+        if accept_textures.is_some() {
+            protect_before_write(&path, &name, &address)?;
+        }
+        servers::add_with_accept_textures(&path, &name, &address, accept_textures.unwrap_or(None))
+            .map_err(ServerCommandError::from)
     })
     .await
     .map_err(|e| ServerCommandError::Message {
@@ -237,16 +294,78 @@ pub async fn cmd_update_server(
     expected_name: Option<String>,
     expected_ip: Option<String>,
     expected_fingerprint: Option<String>,
+    accept_textures: Option<String>,
 ) -> Result<Vec<ServerEntry>, ServerCommandError> {
+    let accept_textures = accept_textures
+        .as_deref()
+        .map(parse_accept_textures_mode)
+        .transpose()?;
     let (data_dir, path) = write_context(&state, &instance_name)?;
     let game_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let _guard = begin_server_edit(state.inner(), &data_dir, &instance_name, &game_dir)?;
     tauri::async_runtime::spawn_blocking(move || {
-        match (expected_fingerprint, expected_name, expected_ip) {
-            (Some(expected_fingerprint), _, _) => {
+        // Refuse a stale full-row identity before touching the marker or the
+        // migration. Otherwise a failed edit could protect an unsafe value the
+        // user never confirmed.
+        if let Some(expected) = expected_fingerprint.as_deref() {
+            let current = servers::list(&path).map_err(ServerCommandError::from)?;
+            let entry = current
+                .get(index)
+                .ok_or_else(|| ServerCommandError::Message {
+                    message: format!("Server #{} does not exist", index),
+                })?;
+            if entry.fingerprint != expected {
+                return Err(ServerCommandError::Conflict);
+            }
+        }
+        // Protect the row the user is editing before the migration pass, so an
+        // existing explicit mode does not change the fingerprint mid-edit.
+        if accept_textures.is_some() {
+            if let (Some(expected_name), Some(expected_ip)) =
+                (expected_name.as_deref(), expected_ip.as_deref())
+            {
+                protect_before_write(&path, expected_name, expected_ip)?;
+            }
+            protect_before_write(&path, &name, &address)?;
+        }
+        migrate_before_write(&path)?;
+        match (
+            expected_fingerprint,
+            expected_name,
+            expected_ip,
+            accept_textures,
+        ) {
+            (Some(expected_fingerprint), _, _, Some(mode)) => {
+                servers::update_fingerprint_with_accept_textures(
+                    &path,
+                    index,
+                    &expected_fingerprint,
+                    &name,
+                    &address,
+                    mode,
+                )
+            }
+            (Some(expected_fingerprint), _, _, None) => {
                 servers::update_fingerprint(&path, index, &expected_fingerprint, &name, &address)
             }
-            (None, Some(expected_name), Some(expected_ip)) => {
+            (None, Some(expected_name), Some(expected_ip), Some(mode)) => {
+                // Legacy caller without a full-row fingerprint: update the
+                // name/address first, then apply the mode to the returned row.
+                servers::update_checked(&path, index, &expected_name, &expected_ip, &name, &address)
+                    .and_then(|updated| {
+                        let fingerprint = updated
+                            .get(index)
+                            .map(|entry| entry.fingerprint.clone())
+                            .ok_or_else(|| {
+                                crate::error::LauncherError::Instance(format!(
+                                    "Server #{} does not exist",
+                                    index
+                                ))
+                            })?;
+                        servers::set_accept_textures_fingerprint(&path, index, &fingerprint, mode)
+                    })
+            }
+            (None, Some(expected_name), Some(expected_ip), None) => {
                 servers::update_checked(&path, index, &expected_name, &expected_ip, &name, &address)
             }
             // No row identity: refuse instead of modifying/deleting an index
@@ -256,6 +375,50 @@ pub async fn cmd_update_server(
             }
         }
         .map_err(ServerCommandError::from)
+    })
+    .await
+    .map_err(|e| ServerCommandError::Message {
+        message: e.to_string(),
+    })?
+}
+
+/// Change only the server resource-pack mode. The full-row fingerprint makes
+/// the update refuse a row that changed since the user saw it.
+#[tauri::command]
+pub async fn cmd_set_server_accept_textures(
+    state: State<'_, AppState>,
+    instance_name: String,
+    index: usize,
+    mode: String,
+    expected_fingerprint: String,
+) -> Result<Vec<ServerEntry>, ServerCommandError> {
+    let mode = parse_accept_textures_mode(&mode)?;
+    let (data_dir, path) = write_context(&state, &instance_name)?;
+    let game_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let _guard = begin_server_edit(state.inner(), &data_dir, &instance_name, &game_dir)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // Refuse a stale full-row identity before touching the marker or the
+        // migration, and protect exactly the row the user saw.
+        let current = servers::list(&path).map_err(ServerCommandError::from)?;
+        let entry = current
+            .get(index)
+            .ok_or_else(|| ServerCommandError::Message {
+                message: format!("Server #{} does not exist", index),
+            })?;
+        if entry.fingerprint != expected_fingerprint {
+            return Err(ServerCommandError::Conflict);
+        }
+        protect_before_write(&path, &entry.name, &entry.ip)?;
+        migrate_before_write(&path)?;
+        let current = servers::list(&path).map_err(ServerCommandError::from)?;
+        let entry = current
+            .get(index)
+            .ok_or_else(|| ServerCommandError::Message {
+                message: format!("Server #{} does not exist", index),
+            })?;
+        protect_before_write(&path, &entry.name, &entry.ip)?;
+        servers::set_accept_textures_fingerprint(&path, index, &expected_fingerprint, mode)
+            .map_err(ServerCommandError::from)
     })
     .await
     .map_err(|e| ServerCommandError::Message {
@@ -293,6 +456,71 @@ pub async fn cmd_delete_server(
     .map_err(|e| ServerCommandError::Message {
         message: e.to_string(),
     })?
+}
+
+/// Run the `acceptTextures` safety migration for this instance. Already seen
+/// and user-configured entries are preserved; new imported unsafe entries are
+/// moved to the prompt state once.
+///
+/// The migration is postponed (not failed) while the game or another edit owns
+/// the instance; the UI calls this again after the game exits.
+#[tauri::command]
+pub async fn cmd_migrate_servers_security(
+    state: State<'_, AppState>,
+    instance_name: String,
+) -> Result<ServersSecurityReport, ServerCommandError> {
+    let (data_dir, path) = write_context(&state, &instance_name)?;
+    let instance_dir = path
+        .parent()
+        .and_then(|minecraft| minecraft.parent())
+        .ok_or_else(|| ServerCommandError::Message {
+            message: "Invalid instance directory".to_string(),
+        })?
+        .to_path_buf();
+    let game_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+
+    let guard = match begin_server_edit(state.inner(), &data_dir, &instance_name, &game_dir) {
+        Ok(guard) => guard,
+        Err(_) => {
+            let existing = servers_security::existing_report(&instance_dir);
+            return Ok(ServersSecurityReport {
+                performed: false,
+                migrated: existing.as_ref().map(|r| r.migrated).unwrap_or(0),
+                backup_path: existing.as_ref().and_then(|r| r.backup_path.clone()),
+                notice_pending: existing.as_ref().map(|r| r.notice_pending).unwrap_or(false),
+                deferred: true,
+                error: None,
+            });
+        }
+    };
+    let _guard = guard;
+    tauri::async_runtime::spawn_blocking(move || {
+        servers_security::ensure_migrated(&instance_dir, &path)
+    })
+    .await
+    .map_err(|e| ServerCommandError::Message {
+        message: e.to_string(),
+    })?
+    .map_err(|message| ServerCommandError::Message { message })
+}
+
+/// Dismiss the migration explanation banner. The migration itself is never
+/// re-run, so a later explicit "Enabled" choice survives restarts.
+#[tauri::command]
+pub async fn cmd_ack_servers_security_notice(
+    state: State<'_, AppState>,
+    instance_name: String,
+) -> Result<(), ServerCommandError> {
+    let (_data_dir, servers_path) = write_context(&state, &instance_name)?;
+    let instance_dir = instance_dir_for(&servers_path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        servers_security::acknowledge(&instance_dir, &servers_path)
+    })
+    .await
+    .map_err(|e| ServerCommandError::Message {
+        message: e.to_string(),
+    })?
+    .map_err(|message| ServerCommandError::Message { message })
 }
 
 fn address_is_saved(path: &Path, address: &str) -> Result<bool, String> {

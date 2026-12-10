@@ -1018,6 +1018,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_rejects_malformed_json_response() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake host");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let body = b"not a json response";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let result =
+            query_host_status_for_test("127.0.0.1", addr.port(), "ABCD-1234", &test_secret()).await;
+        assert!(
+            result.is_err(),
+            "malformed JSON must be rejected, not panic"
+        );
+    }
+
+    #[tokio::test]
     async fn client_rejects_a_status_without_a_valid_host_proof() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await

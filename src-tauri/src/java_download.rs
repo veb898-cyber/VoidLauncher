@@ -2,6 +2,7 @@ use crate::error::{LauncherError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -39,9 +40,38 @@ pub struct AvailableJavaVersion {
     pub label: String,
 }
 
+/// Security baseline state of one managed Java runtime.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaSecurityStatus {
+    /// The installed version is the newest GA release of its branch.
+    UpToDate,
+    /// Adoptium publishes a newer GA release for this branch.
+    UpdateAvailable,
+    /// The installed version or the latest release could not be interpreted.
+    Unknown,
+    /// The Adoptium API could not be reached or returned unusable data.
+    Error,
+}
+
+/// UI-facing security status for a managed runtime. "Up to date" means only
+/// that Adoptium's current GA release is not newer; it is not a claim that the
+/// JVM has no undisclosed vulnerabilities.
+#[derive(Debug, Clone, Serialize)]
+pub struct ManagedJavaSecurity {
+    pub major_version: u32,
+    pub installed_version: String,
+    pub latest_version: Option<String>,
+    pub status: JavaSecurityStatus,
+    pub source: &'static str,
+    pub error: Option<String>,
+}
+
 /// Adoptium API response
 #[derive(Debug, Deserialize)]
 struct AdoptiumVersionData {
+    #[serde(default)]
+    release_name: String,
     binaries: Vec<AdoptiumBinary>,
 }
 
@@ -139,6 +169,59 @@ fn java_list_cache() -> &'static Mutex<Option<(Instant, Vec<AvailableJavaVersion
     JAVA_LIST_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Latest GA release per Java major, used by the settings security check.
+/// Cached briefly so reopening settings does not re-hit Adoptium.
+type LatestJavaCacheSlot = OnceLock<Mutex<HashMap<u32, (Instant, AdoptiumReleaseInfo)>>>;
+
+const LATEST_JAVA_CACHE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+struct AdoptiumReleaseInfo {
+    release_name: String,
+    latest_version: Vec<u64>,
+}
+
+static LATEST_JAVA_CACHE: LatestJavaCacheSlot = OnceLock::new();
+
+fn latest_java_cache() -> &'static Mutex<HashMap<u32, (Instant, AdoptiumReleaseInfo)>> {
+    LATEST_JAVA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// True while a managed Java runtime is being installed, updated or removed.
+/// Launches check this before reserving an instance and again after reserving
+/// it, so a game cannot start in the middle of a runtime mutation.
+///
+/// The two-phase protocol is intentional: the launch publishes `Starting`
+/// before its second check, and the mutation publishes this flag before its
+/// `Starting/Running` check. If a launch passes both checks, it holds a
+/// reservation that the mutation must observe; if a mutation passes its check,
+/// the later launch sees this flag and aborts. There is no window in which
+/// both sides can proceed with their critical section.
+static MANAGED_JAVA_OPERATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn managed_java_operation_in_progress() -> bool {
+    MANAGED_JAVA_OPERATION_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// RAII flag held for the whole install/update/remove operation. `None` means
+/// another managed-Java operation already owns the global slot.
+pub struct ManagedJavaOperationGuard;
+
+impl ManagedJavaOperationGuard {
+    pub fn try_acquire() -> Option<Self> {
+        MANAGED_JAVA_OPERATION_ACTIVE
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ManagedJavaOperationGuard {
+    fn drop(&mut self) {
+        MANAGED_JAVA_OPERATION_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Java versions actually used by Minecraft Java Edition:
 /// 8  - up to 1.16.5
 /// 16 - 1.17 .. 1.17.1
@@ -178,10 +261,19 @@ pub async fn list_available_java_versions() -> Result<Vec<AvailableJavaVersion>>
         .await;
         let releases = match result {
             Ok(Ok(resp)) if resp.status().is_success() => {
-                match resp.json::<AdoptiumReleasesInfo>().await {
-                    Ok(info) => Some(info.available_releases),
-                    Err(e) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    resp.json::<AdoptiumReleasesInfo>(),
+                )
+                .await
+                {
+                    Ok(Ok(info)) => Some(info.available_releases),
+                    Ok(Err(e)) => {
                         tracing::warn!(target: "launcher", "Failed to parse Adoptium releases info: {}", e);
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!(target: "launcher", "Timeout reading Adoptium releases info (15s)");
                         None
                     }
                 }
@@ -233,6 +325,262 @@ pub async fn list_available_java_versions() -> Result<Vec<AvailableJavaVersion>>
     Ok(versions)
 }
 
+// ==================== Java security baseline ====================
+
+fn leading_number(raw: &str) -> Option<u64> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Normalize the version formats Adoptium and `java -version` actually use:
+///
+/// * `21.0.13.1+2` (modern Temurin release name / `java.version`)
+/// * `jdk-17.0.21.1+2`
+/// * `8u514-b01` and `1.8.0_514` (Java 8)
+/// * `25-ea+12` (early access)
+///
+/// The result is `[major, minor, security, patch, build]`. Only the first four
+/// components are used for the security comparison: a different build number
+/// of the same security release is not a security update.
+fn parse_java_version_parts(raw: &str) -> Option<Vec<u64>> {
+    let mut text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix("jdk-") {
+        text = rest;
+    } else if let Some(rest) = text.strip_prefix("jdk") {
+        text = rest;
+    }
+    text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+
+    // Java 8 release names: 8u514-b01.
+    if let Some((major_text, after_u)) = text.split_once('u') {
+        let major = leading_number(major_text)?;
+        let (update_text, build_text) = after_u
+            .split_once('-')
+            .map(|(update, build)| (update, Some(build)))
+            .unwrap_or((after_u, None));
+        let update = leading_number(update_text)?;
+        let build = build_text
+            .and_then(|text| leading_number(text.trim_start_matches('b')))
+            .unwrap_or(0);
+        return Some(vec![major, 0, update, 0, build]);
+    }
+
+    // Legacy 1.8.0_442 form.
+    if let Some(rest) = text.strip_prefix("1.") {
+        let mut parts = rest.split(['.', '_', '-']);
+        let major = leading_number(parts.next()?)?;
+        let _minor = parts.next().and_then(leading_number).unwrap_or(0);
+        let update = parts.next().and_then(leading_number).unwrap_or(0);
+        return Some(vec![major, 0, update, 0, 0]);
+    }
+
+    // Modern form, optionally with an early-access suffix and a build.
+    let (base, build_text) = text
+        .split_once('+')
+        .map(|(base, build)| (base, Some(build)))
+        .unwrap_or((text, None));
+    let base = base.split('-').next().unwrap_or(base);
+    let mut numbers = base.split('.');
+    let major = leading_number(numbers.next()?)?;
+    let minor = numbers.next().and_then(leading_number).unwrap_or(0);
+    let security = numbers.next().and_then(leading_number).unwrap_or(0);
+    let patch = numbers.next().and_then(leading_number).unwrap_or(0);
+    let build = build_text.and_then(leading_number).unwrap_or(0);
+    Some(vec![major, minor, security, patch, build])
+}
+
+fn compare_java_security_versions(installed: &[u64], latest: &[u64]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for index in 0..4 {
+        let left = installed.get(index).copied().unwrap_or(0);
+        let right = latest.get(index).copied().unwrap_or(0);
+        match left.cmp(&right) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
+}
+
+/// Pure classification used by the command and its tests.
+#[cfg(test)]
+fn classify_java_security(installed: &str, latest: &str) -> (JavaSecurityStatus, Option<String>) {
+    let Some(latest_parts) = parse_java_version_parts(latest) else {
+        return (
+            JavaSecurityStatus::Error,
+            Some(format!("Unrecognized Adoptium release version: {latest}")),
+        );
+    };
+    classify_java_security_parsed(installed, latest, &latest_parts)
+}
+
+fn classify_java_security_parsed(
+    installed: &str,
+    latest_display: &str,
+    latest_parts: &[u64],
+) -> (JavaSecurityStatus, Option<String>) {
+    let Some(installed_parts) = parse_java_version_parts(installed) else {
+        return (
+            JavaSecurityStatus::Unknown,
+            Some(format!("Unrecognized installed Java version: {installed}")),
+        );
+    };
+    if installed_parts.first() != latest_parts.first() {
+        return (
+            JavaSecurityStatus::Unknown,
+            Some(format!(
+                "Installed Java {} does not match the queried branch (latest {latest_display})",
+                installed
+            )),
+        );
+    }
+    if compare_java_security_versions(&installed_parts, latest_parts) == std::cmp::Ordering::Less {
+        (JavaSecurityStatus::UpdateAvailable, None)
+    } else {
+        (JavaSecurityStatus::UpToDate, None)
+    }
+}
+
+async fn fetch_latest_java_release(major_version: u32) -> Result<AdoptiumReleaseInfo> {
+    // The per-request header timeout below is not enough: a stalled response
+    // body kept the settings page on "Checking the security update baseline…"
+    // indefinitely. Bound the whole probe (proxy resolution, headers, body and
+    // parsing) so an offline or throttled API always turns into a visible
+    // per-runtime error.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        fetch_latest_java_release_inner(major_version),
+    )
+    .await
+    .map_err(|_| {
+        LauncherError::Download(format!(
+            "Timeout while checking the latest Java {} release",
+            major_version
+        ))
+    })?
+}
+
+async fn fetch_latest_java_release_inner(major_version: u32) -> Result<AdoptiumReleaseInfo> {
+    crate::download::ensure_proxy_resolved().await;
+    let client = download_client()?;
+    let url = format!(
+        "{}/assets/feature_releases/{}/ga?architecture=x64&image_type=jdk&os=windows&vendor=eclipse&page_size=1",
+        ADOPTIUM_API, major_version
+    );
+    let response = crate::download::send_with_fallback(client.get(&url))
+        .await
+        .map_err(|e| {
+            LauncherError::Download(format!(
+                "Failed to check the latest Java {} release: {}",
+                major_version, e
+            ))
+        })?;
+    if !response.status().is_success() {
+        return Err(LauncherError::Download(format!(
+            "Adoptium returned HTTP {} for Java {}",
+            response.status(),
+            major_version
+        )));
+    }
+    let data: Vec<AdoptiumVersionData> = response.json().await.map_err(|e| {
+        LauncherError::Download(format!(
+            "Failed to parse the latest Java {} release: {}",
+            major_version, e
+        ))
+    })?;
+    let entry = data.into_iter().next().ok_or_else(|| {
+        LauncherError::Download(format!("No Java {} GA release found", major_version))
+    })?;
+    let release_name = entry.release_name.trim().to_string();
+    if release_name.is_empty() {
+        return Err(LauncherError::Download(format!(
+            "Adoptium returned no release name for Java {}",
+            major_version
+        )));
+    }
+    let latest_version = parse_java_version_parts(&release_name).ok_or_else(|| {
+        LauncherError::Download(format!(
+            "Adoptium returned an unrecognized Java {} version: {}",
+            major_version, release_name
+        ))
+    })?;
+    Ok(AdoptiumReleaseInfo {
+        release_name,
+        latest_version,
+    })
+}
+
+/// Compare every managed runtime with the current Adoptium GA release of its
+/// branch. Network and parsing failures are reported as `Error`/`Unknown`;
+/// they are never turned into "up to date".
+pub async fn check_managed_java_security(data_dir: &Path) -> Vec<ManagedJavaSecurity> {
+    let runtimes = list_managed_java(data_dir);
+    let mut results = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let cached = {
+            let cache = latest_java_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .get(&runtime.major_version)
+                .filter(|(at, _)| at.elapsed() < LATEST_JAVA_CACHE_TTL)
+                .map(|(_, release)| release.clone())
+        };
+        let release = match cached {
+            Some(release) => release,
+            None => match fetch_latest_java_release(runtime.major_version).await {
+                Ok(release) => {
+                    latest_java_cache()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(runtime.major_version, (Instant::now(), release.clone()));
+                    release
+                }
+                Err(error) => {
+                    results.push(ManagedJavaSecurity {
+                        major_version: runtime.major_version,
+                        installed_version: runtime.version,
+                        latest_version: None,
+                        status: JavaSecurityStatus::Error,
+                        source: "Adoptium API",
+                        error: Some(error.to_string()),
+                    });
+                    continue;
+                }
+            },
+        };
+        let (status, error) = classify_java_security_parsed(
+            &runtime.version,
+            &release.release_name,
+            &release.latest_version,
+        );
+        results.push(ManagedJavaSecurity {
+            major_version: runtime.major_version,
+            installed_version: runtime.version,
+            latest_version: Some(release.release_name),
+            status,
+            source: "Adoptium API",
+            error,
+        });
+    }
+    results.sort_by_key(|entry| entry.major_version);
+    results
+}
+
 /// Download and install a Java runtime by major version.
 ///
 /// Emits a terminal `"error"` progress event when it fails вЂ” the UI listens
@@ -243,12 +591,46 @@ pub async fn download_java_runtime(
     data_dir: &Path,
     app: &AppHandle,
 ) -> Result<ManagedJavaRuntime> {
+    download_java_runtime_with_policy(major_version, data_dir, app, false, None).await
+}
+
+/// Replace an installed managed runtime with the current Adoptium GA release.
+///
+/// The caller must hold `ManagedJavaOperationGuard` and pass a `before_publish` check
+/// that re-validates that no Minecraft process started during the download.
+/// The old runtime is renamed aside before the new one is published and put
+/// back if publication fails, so a failed update never leaves the user without
+/// a working Java.
+pub async fn update_java_runtime(
+    major_version: u32,
+    data_dir: &Path,
+    app: &AppHandle,
+    before_publish: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<ManagedJavaRuntime> {
+    download_java_runtime_with_policy(major_version, data_dir, app, true, Some(before_publish))
+        .await
+}
+
+async fn download_java_runtime_with_policy(
+    major_version: u32,
+    data_dir: &Path,
+    app: &AppHandle,
+    replace_existing: bool,
+    before_publish: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Result<ManagedJavaRuntime> {
     // Serialize only the same major. The guard is held across the whole
     // resolve/download/extract/publish sequence, so the second caller waits
     // and then reuses the published runtime instead of corrupting it.
     let lock = java_download_lock(major_version);
     let _guard = lock.lock().await;
-    let result = download_java_runtime_inner(major_version, data_dir, app).await;
+    let result = download_java_runtime_inner(
+        major_version,
+        data_dir,
+        app,
+        replace_existing,
+        before_publish.as_deref(),
+    )
+    .await;
     if let Err(e) = &result {
         let _ = app.emit(
             "java_download_progress",
@@ -289,23 +671,104 @@ impl Drop for RemoveDirOnDrop {
 
 /// Remove leftovers from a crashed run of this same Java major. Must be called
 /// with the per-major lock held, so any matching path is guaranteed dead.
-fn cleanup_stale_staging(java_dir: &Path, major_version: u32) {
+fn cleanup_stale_staging(java_dir: &Path, major_version: u32, runtime_present: bool) {
     let Ok(entries) = std::fs::read_dir(java_dir) else {
         return;
     };
     let dir_prefix = format!(".jdk-{}-", major_version);
+    let old_prefix = format!(".jdk-{}-old-", major_version);
     let file_prefix = format!(".java-{}-", major_version);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
         let is_staging_dir =
             name.starts_with(&dir_prefix) && name.ends_with(".tmp") && path.is_dir();
+        let is_old_dir = name.starts_with(&old_prefix) && path.is_dir();
         let is_archive = name.starts_with(&file_prefix) && name.ends_with(".zip") && path.is_file();
         if is_staging_dir {
             let _ = std::fs::remove_dir_all(&path);
+        } else if is_old_dir {
+            // If no published runtime exists, an old directory may be the only
+            // working installation after an interrupted publish. Keep it for
+            // `restore_orphaned_old_runtime`; never delete it in that state.
+            if runtime_present {
+                let _ = std::fs::remove_dir_all(&path);
+            }
         } else if is_archive {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// Atomically publish a fully verified staging directory. The previous runtime
+/// is moved aside first and restored if the final rename fails.
+fn publish_staged_runtime(
+    staging_dir: &Path,
+    runtime_dir: &Path,
+    java_dir: &Path,
+    major_version: u32,
+) -> Result<()> {
+    let old_runtime = if runtime_dir.exists() {
+        let old = java_dir.join(format!(
+            ".jdk-{}-old-{}",
+            major_version,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::rename(runtime_dir, &old).map_err(|e| {
+            LauncherError::Download(format!(
+                "Could not move the existing Java {} runtime aside (is a game using it?): {}",
+                major_version, e
+            ))
+        })?;
+        Some(old)
+    } else {
+        None
+    };
+
+    if let Err(error) = std::fs::rename(staging_dir, runtime_dir) {
+        if let Some(old) = &old_runtime {
+            let _ = std::fs::rename(old, runtime_dir);
+        }
+        return Err(LauncherError::Download(format!(
+            "Could not publish the Java {} runtime: {}",
+            major_version, error
+        )));
+    }
+
+    if let Some(old) = old_runtime {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(())
+}
+
+/// Recover the previous runtime if an earlier update crashed after moving it
+/// aside but before publishing the replacement. Without this, the retry's
+/// stale-directory cleanup would delete the only working installation.
+fn restore_orphaned_old_runtime(java_dir: &Path, major_version: u32, runtime_dir: &Path) {
+    if runtime_dir.exists() {
+        return;
+    }
+    let prefix = format!(".jdk-{}-old-", major_version);
+    let Ok(entries) = std::fs::read_dir(java_dir) else {
+        return;
+    };
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if !name.starts_with(&prefix) || !path.is_dir() {
+                return None;
+            }
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(modified, _)| *modified);
+    if let Some((_, newest)) = candidates.pop() {
+        let _ = std::fs::rename(newest, runtime_dir);
     }
 }
 
@@ -313,6 +776,8 @@ async fn download_java_runtime_inner(
     major_version: u32,
     data_dir: &Path,
     app: &AppHandle,
+    replace_existing: bool,
+    before_publish: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<ManagedJavaRuntime> {
     let java_dir = data_dir.join(MANAGED_JAVA_DIR);
     let runtime_dir = java_dir.join(format!("jdk-{}", major_version));
@@ -332,10 +797,22 @@ async fn download_java_runtime_inner(
 
     tracing::info!(target: "launcher", "Starting download of Java {} runtime", major_version);
 
+    // Recover a runtime moved aside by an interrupted publish *before* the
+    // early-return check: if the old install is still valid, a failed retry
+    // download must not take the user's working Java away.
+    restore_orphaned_old_runtime(&java_dir, major_version, &runtime_dir);
+    if java_dir.exists() {
+        // Clean staging/archives even when the published runtime is reused.
+        // Old runtime directories are kept while no published runtime exists:
+        // they may be the only recoverable installation.
+        cleanup_stale_staging(&java_dir, major_version, runtime_dir.exists());
+    }
+
     // If a usable runtime is already on disk, return it. Probe even when the
     // marker is missing: a crash between publish and marker write must not
-    // force a full re-download.
-    if runtime_dir.exists() {
+    // force a full re-download. An explicit update deliberately skips this
+    // path so the current GA release is downloaded and verified.
+    if runtime_dir.exists() && !replace_existing {
         if let Some(java_exe) = find_java_in_dir(&runtime_dir) {
             if let Some(install) = crate::java::probe_java_by_path(&java_exe) {
                 if !extract_marker.exists() {
@@ -357,10 +834,6 @@ async fn download_java_runtime_inner(
     }
 
     std::fs::create_dir_all(&java_dir)?;
-    // A crashed earlier attempt may have left same-major staging dirs or
-    // archives behind. The per-major lock means nothing can still be using
-    // them. Other Java majors are untouched.
-    cleanup_stale_staging(&java_dir, major_version);
     let staging_dir = java_dir.join(format!(
         ".jdk-{}-{}.tmp",
         major_version,
@@ -584,7 +1057,12 @@ async fn download_java_runtime_inner(
         }
     }
 
-    verify_archive_checksum(&archive_path, expected_checksum.as_deref()).inspect_err(|_| {
+    verify_archive_checksum_impl(
+        &archive_path,
+        expected_checksum.as_deref(),
+        replace_existing,
+    )
+    .inspect_err(|_| {
         let _ = std::fs::remove_file(&archive_path);
     })?;
 
@@ -607,25 +1085,28 @@ async fn download_java_runtime_inner(
         LauncherError::Download("Failed to verify extracted Java runtime".to_string())
     })?;
 
-    // Publish: the old runtime was already proven unusable (or absent), and
-    // the new one is fully extracted and probed. Only now remove/replace the
-    // public directory, then write the completion marker.
-    if runtime_dir.exists() {
-        std::fs::remove_dir_all(&runtime_dir).map_err(|e| {
-            LauncherError::Download(format!(
-                "Could not replace the existing Java {} runtime (is a game using it?): {}",
-                major_version, e
-            ))
-        })?;
+    // Re-validate the environment immediately before the swap. The update
+    // command blocks launches with `ManagedJavaOperationGuard`, but an externally
+    // started Minecraft could still have appeared while the archive was
+    // downloading; in that case keep the old runtime untouched.
+    if let Some(check) = before_publish {
+        if !check() {
+            return Err(LauncherError::Download(
+                "A Minecraft process started while Java was downloading; the existing Java runtime was kept."
+                    .into(),
+            ));
+        }
     }
-    std::fs::rename(&staging_dir, &runtime_dir).map_err(|e| {
-        LauncherError::Download(format!(
-            "Could not publish the Java {} runtime: {}",
-            major_version, e
-        ))
-    })?;
+
+    // Publish: the new runtime is fully extracted and probed. Rename the old
+    // one aside, publish the new one, and restore the old one if the second
+    // rename fails. The old directory is deleted only after the new runtime is
+    // live, so a failure at any point leaves a usable installation.
+    publish_staged_runtime(&staging_dir, &runtime_dir, &java_dir, major_version)?;
     staging_guard.keep = true;
-    std::fs::write(&extract_marker, b"1")?;
+    // The marker is an optimization, not the source of truth (Java is probed
+    // on every reuse). A failure here must not roll back a working install.
+    let _ = std::fs::write(&extract_marker, b"1");
 
     let java_exe = find_java_in_dir(&runtime_dir).ok_or_else(|| {
         LauncherError::Download(
@@ -658,14 +1139,39 @@ pub fn list_managed_java(data_dir: &Path) -> Vec<ManagedJavaRuntime> {
             if !path.is_dir() {
                 continue;
             }
+            // Only the published `jdk-<major>` directory. Hidden staging
+            // directories, update backups (`.jdk-21-old-*`) and unrelated
+            // folders must never be reported as a second runtime.
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(major) = name
+                .strip_prefix("jdk-")
+                .and_then(|suffix| suffix.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if name != format!("jdk-{major}") {
+                continue;
+            }
             let marker = path.join(".extracted");
             if !marker.exists() {
                 continue;
             }
             if let Some(java_exe) = find_java_in_dir(&path) {
                 if let Some(install) = crate::java::probe_java_by_path(&java_exe) {
+                    // A directory named jdk-21 that actually contains another
+                    // branch is a broken install, not a Java 21 runtime.
+                    if install.major_version != major {
+                        tracing::warn!(
+                            target: "launcher",
+                            "Managed Java directory {} contains Java {}, expected {}",
+                            path.display(),
+                            install.major_version,
+                            major
+                        );
+                        continue;
+                    }
                     runtimes.push(ManagedJavaRuntime {
-                        major_version: install.major_version,
+                        major_version: major,
                         path: java_exe,
                         version: install.version,
                         vendor: install.vendor,
@@ -679,16 +1185,56 @@ pub fn list_managed_java(data_dir: &Path) -> Vec<ManagedJavaRuntime> {
     runtimes
 }
 
-/// Remove a managed Java runtime
-pub fn remove_managed_java(major_version: u32, data_dir: &Path) -> Result<()> {
-    let dir = data_dir
-        .join(MANAGED_JAVA_DIR)
-        .join(format!("jdk-{}", major_version));
+/// Delete one managed runtime under the same per-major lock used by install and
+/// update. This prevents a removal from racing a publish of the same branch.
+pub async fn remove_managed_java(major_version: u32, data_dir: &Path) -> Result<()> {
+    let lock = java_download_lock(major_version);
+    let _guard = lock.lock().await;
+    // No await between acquiring the lock and finishing the deletion: a
+    // cancelled command must not detach a deletion that is still running.
+    remove_managed_java_files(major_version, data_dir)
+}
+
+fn remove_managed_java_files(major_version: u32, data_dir: &Path) -> Result<()> {
+    let java_dir = data_dir.join(MANAGED_JAVA_DIR);
+    let dir = java_dir.join(format!("jdk-{}", major_version));
     if dir.exists() {
         tracing::info!(target: "launcher", "Removing managed Java {} runtime", major_version);
         std::fs::remove_dir_all(&dir)?;
     }
-    Ok(())
+
+    // Remove launcher-owned leftovers for this branch too: a hidden old
+    // runtime would otherwise be restored by `restore_orphaned_old_runtime`
+    // on the next launch, resurrecting a runtime the user explicitly removed.
+    let staging_prefix = format!(".jdk-{}-", major_version);
+    let old_prefix = format!(".jdk-{}-old-", major_version);
+    let archive_prefix = format!(".java-{}-", major_version);
+    let mut cleanup_error = None;
+    if let Ok(entries) = std::fs::read_dir(&java_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let is_staging =
+                name.starts_with(&staging_prefix) && name.ends_with(".tmp") && path.is_dir();
+            let is_old = name.starts_with(&old_prefix) && path.is_dir();
+            let is_archive =
+                name.starts_with(&archive_prefix) && name.ends_with(".zip") && path.is_file();
+            let result = if is_staging || is_old {
+                std::fs::remove_dir_all(&path)
+            } else if is_archive {
+                std::fs::remove_file(&path)
+            } else {
+                continue;
+            };
+            if let Err(error) = result {
+                cleanup_error.get_or_insert(error);
+            }
+        }
+    }
+    match cleanup_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 fn find_java_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -783,13 +1329,22 @@ fn sha256_hex(path: &std::path::Path) -> Result<String> {
 
 /// Verify a downloaded archive against the checksum the Adoptium API returned.
 ///
-/// Adoptium publishes SHA-256 hex digests on the package object. A missing
-/// checksum or a value in an unexpected format is tolerated (TLS already
-/// protects the transport; failing hard would break installs if Adoptium
-/// changes their hash scheme). A present SHA-256 that does not match the file
-/// is a hard error and the caller must not extract the archive.
-fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
+/// Adoptium publishes SHA-256 hex digests on the package object. For a fresh
+/// install a missing checksum is tolerated (TLS still protects the transport).
+/// For a security update the caller requires it: replacing a working runtime
+/// with unverified bytes would be a downgrade of the integrity guarantee.
+fn verify_archive_checksum_impl(
+    path: &std::path::Path,
+    expected: Option<&str>,
+    require_checksum: bool,
+) -> Result<()> {
     let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        if require_checksum {
+            return Err(LauncherError::Download(
+                "Adoptium returned no SHA-256 checksum for the Java update; refusing to install it"
+                    .into(),
+            ));
+        }
         tracing::warn!(
             target: "launcher",
             "Adoptium returned no checksum for Java archive; skipping integrity verification"
@@ -797,6 +1352,12 @@ fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Re
         return Ok(());
     };
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if require_checksum {
+            return Err(LauncherError::Download(
+                "Adoptium returned an invalid SHA-256 checksum for the Java update; refusing to install it"
+                    .into(),
+            ));
+        }
         tracing::warn!(
             target: "launcher",
             "Unexpected checksum format from Adoptium; skipping integrity verification"
@@ -820,6 +1381,11 @@ fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Re
 
     tracing::info!(target: "launcher", "Java archive checksum verified (SHA-256)");
     Ok(())
+}
+
+#[cfg(test)]
+fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
+    verify_archive_checksum_impl(path, expected, false)
 }
 
 #[cfg(test)]
@@ -876,6 +1442,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn updates_require_a_valid_sha256_digest() {
+        let file = unique("require");
+        std::fs::write(&file, b"archive bytes").unwrap();
+        let expected = sha256_hex(&file).unwrap();
+
+        for missing in [None, Some(""), Some("   "), Some("deadbeef")] {
+            let result = verify_archive_checksum_impl(&file, missing, true);
+            assert!(
+                result.is_err(),
+                "a security update must reject missing/invalid digest {:?}",
+                missing
+            );
+        }
+        assert!(verify_archive_checksum_impl(&file, Some(&expected), true).is_ok());
+        std::fs::write(&file, b"changed archive bytes").unwrap();
+        assert!(verify_archive_checksum_impl(&file, Some(&expected), true).is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn corrupt_zip_and_missing_java_exe_are_reported() {
+        let dir = unique("corrupt-zip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("bad.zip");
+        std::fs::write(&archive, b"not a zip archive").unwrap();
+        let dest = dir.join("staging");
+        assert!(extract_archive(&archive, &dest).is_err());
+
+        // A structurally valid ZIP without bin/java.exe is extracted but not
+        // accepted as a runtime.
+        let valid = dir.join("empty.zip");
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&valid).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"no runtime here").unwrap();
+            writer.finish().unwrap();
+        }
+        let valid_dest = dir.join("valid-staging");
+        extract_archive(&valid, &valid_dest).unwrap();
+        assert!(find_java_in_dir(&valid_dest).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -979,11 +1593,18 @@ mod tests {
         let final_dir = dir.join("jdk-21");
         std::fs::create_dir_all(&final_dir).unwrap();
 
-        cleanup_stale_staging(&dir, 21);
+        cleanup_stale_staging(&dir, 21, true);
         assert!(!stale_dir.exists(), "same-major staging must be removed");
         assert!(!stale_zip.exists(), "same-major archive must be removed");
         assert!(other_dir.exists(), "another major's download must survive");
         assert!(final_dir.exists(), "the published runtime is never touched");
+        let orphan = dir.join(".jdk-21-old-keepme");
+        std::fs::create_dir_all(&orphan).unwrap();
+        cleanup_stale_staging(&dir, 21, false);
+        assert!(
+            orphan.exists(),
+            "an orphaned old runtime is kept while no published runtime exists"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1010,5 +1631,250 @@ mod tests {
         }
         assert!(!staging.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_version_parser_handles_adoptium_and_jvm_formats() {
+        assert_eq!(
+            parse_java_version_parts("jdk-21.0.13.1+2"),
+            Some(vec![21, 0, 13, 1, 2])
+        );
+        assert_eq!(
+            parse_java_version_parts("21.0.13.1"),
+            Some(vec![21, 0, 13, 1, 0])
+        );
+        assert_eq!(
+            parse_java_version_parts("jdk-17.0.21.1+2"),
+            Some(vec![17, 0, 21, 1, 2])
+        );
+        assert_eq!(
+            parse_java_version_parts("jdk8u514-b01"),
+            Some(vec![8, 0, 514, 0, 1])
+        );
+        assert_eq!(
+            parse_java_version_parts("1.8.0_514"),
+            Some(vec![8, 0, 514, 0, 0])
+        );
+        assert_eq!(
+            parse_java_version_parts("8.0.514+1"),
+            Some(vec![8, 0, 514, 0, 1])
+        );
+        assert_eq!(
+            parse_java_version_parts("25-ea+12"),
+            Some(vec![25, 0, 0, 0, 12])
+        );
+        assert_eq!(parse_java_version_parts(""), None);
+        assert_eq!(parse_java_version_parts("not-a-version"), None);
+    }
+
+    #[test]
+    fn java_security_comparison_is_numeric_not_lexicographic() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_java_security_versions(
+                &parse_java_version_parts("1.8.0_442").unwrap(),
+                &parse_java_version_parts("jdk8u514-b01").unwrap(),
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_java_security_versions(
+                &parse_java_version_parts("21.0.9").unwrap(),
+                &parse_java_version_parts("21.0.13.1+2").unwrap(),
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_java_security_versions(
+                &parse_java_version_parts("21.0.13.1").unwrap(),
+                &parse_java_version_parts("jdk-21.0.13.1+2").unwrap(),
+            ),
+            Ordering::Equal,
+            "a different build of the same security release is not a security update"
+        );
+    }
+
+    #[test]
+    fn managed_java_guard_is_exclusive_and_launch_states_block_operations() {
+        assert!(!managed_java_operation_in_progress());
+        let first = ManagedJavaOperationGuard::try_acquire().expect("first operation acquires");
+        assert!(managed_java_operation_in_progress());
+        assert!(
+            ManagedJavaOperationGuard::try_acquire().is_none(),
+            "a second managed-Java operation must be refused"
+        );
+        drop(first);
+        assert!(
+            !managed_java_operation_in_progress(),
+            "the guard must clear on drop"
+        );
+
+        let registry = crate::launch_state::LaunchRegistry::new();
+        assert!(!registry.any_running_or_starting());
+
+        let token = registry.begin_launch("Pack").expect("reserve launch");
+        assert!(
+            registry.any_running_or_starting(),
+            "Starting must block an update"
+        );
+        assert!(registry.release("Pack", token));
+        assert!(!registry.any_running_or_starting());
+
+        let token = registry.begin_launch("Pack").expect("reserve launch");
+        registry.mark_running("Pack", token, None);
+        assert!(
+            registry.any_running_or_starting(),
+            "Running must block an update"
+        );
+        registry.clear_running("Pack");
+        assert!(!registry.any_running_or_starting());
+
+        let second = ManagedJavaOperationGuard::try_acquire().expect("guard can be reacquired");
+        assert!(
+            managed_java_operation_in_progress(),
+            "launch-side check sees the guard"
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn removal_only_touches_the_requested_managed_major() {
+        let data = unique("remove-files");
+        let java = data.join("java");
+        std::fs::create_dir_all(java.join("jdk-21")).unwrap();
+        std::fs::create_dir_all(java.join("jdk-17")).unwrap();
+        std::fs::create_dir_all(java.join("custom-user-runtime")).unwrap();
+        std::fs::create_dir_all(java.join(".jdk-21-old-keep")).unwrap();
+        std::fs::create_dir_all(java.join(".jdk-21-staging.tmp")).unwrap();
+        std::fs::write(java.join(".java-21-archive.zip"), b"partial").unwrap();
+
+        remove_managed_java_files(21, &data).unwrap();
+        assert!(!java.join("jdk-21").exists());
+        assert!(!java.join(".jdk-21-old-keep").exists());
+        assert!(!java.join(".jdk-21-staging.tmp").exists());
+        assert!(!java.join(".java-21-archive.zip").exists());
+        assert!(java.join("jdk-17").exists());
+        assert!(java.join("custom-user-runtime").exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_the_same_major_lock() {
+        let data = unique("remove-lock");
+        std::fs::create_dir_all(data.join("java").join("jdk-21")).unwrap();
+        let lock = java_download_lock(21);
+        let guard = lock.lock().await;
+        let task = tokio::spawn({
+            let data = data.clone();
+            async move { remove_managed_java(21, &data).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "removal must wait for an in-flight same-major operation"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("removal resumes after the lock is released")
+            .unwrap()
+            .unwrap();
+        assert!(!data.join("java").join("jdk-21").exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn java_security_classification_never_turns_unknown_into_safe() {
+        assert_eq!(
+            classify_java_security("21.0.9", "jdk-21.0.13.1+2").0,
+            JavaSecurityStatus::UpdateAvailable
+        );
+        assert_eq!(
+            classify_java_security("21.0.13.1", "jdk-21.0.13.1+2").0,
+            JavaSecurityStatus::UpToDate
+        );
+        assert_eq!(
+            classify_java_security("garbage", "jdk-21.0.13.1+2").0,
+            JavaSecurityStatus::Unknown
+        );
+        assert_eq!(
+            classify_java_security("21.0.13.1", "garbage").0,
+            JavaSecurityStatus::Error
+        );
+    }
+
+    #[test]
+    fn publishing_a_runtime_keeps_the_old_one_until_the_new_one_is_live() {
+        let dir = unique("publish-ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("jdk-21");
+        let staging = dir.join(".jdk-21-test.tmp");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("old.txt"), b"old").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("new.txt"), b"new").unwrap();
+
+        publish_staged_runtime(&staging, &runtime, &dir, 21).unwrap();
+        assert!(runtime.join("new.txt").exists());
+        assert!(!runtime.join("old.txt").exists());
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("-old-"))
+            .count();
+        assert_eq!(leftovers, 0, "the replaced runtime is cleaned up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_publish_restores_the_previous_runtime() {
+        let dir = unique("publish-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("jdk-21");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("old.txt"), b"old").unwrap();
+        let missing_staging = dir.join(".jdk-21-missing.tmp");
+
+        assert!(publish_staged_runtime(&missing_staging, &runtime, &dir, 21).is_err());
+        assert!(runtime.join("old.txt").exists(), "old runtime is restored");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("-old-"))
+            .count();
+        assert_eq!(leftovers, 0, "no old backup is left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_update_restores_the_orphaned_previous_runtime() {
+        let dir = unique("publish-recover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("jdk-21");
+        let orphan = dir.join(".jdk-21-old-deadbeef");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("java.exe"), b"old").unwrap();
+
+        restore_orphaned_old_runtime(&dir, 21, &runtime);
+        assert!(runtime.join("java.exe").exists());
+        assert!(!orphan.exists(), "the orphan is moved, not copied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoptium_release_name_is_the_preferred_security_source() {
+        let json = r#"[
+          {
+            "release_name": "jdk-21.0.13.1+2",
+            "version_data": { "semver": "21.0.13+100000002.0.LTS" },
+            "binaries": []
+          }
+        ]"#;
+        let entries: Vec<AdoptiumVersionData> = serde_json::from_str(json).unwrap();
+        assert_eq!(entries[0].release_name, "jdk-21.0.13.1+2");
+        assert_eq!(
+            parse_java_version_parts(&entries[0].release_name),
+            Some(vec![21, 0, 13, 1, 2])
+        );
     }
 }

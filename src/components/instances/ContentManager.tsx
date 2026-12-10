@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef, useMemo, memo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Package, FolderOpen, Download, Search, Check, Trash2, ArrowRight, AlertTriangle, X, ChevronUp, ChevronDown, List } from 'lucide-react';
+import { Package, FolderOpen, Download, Search, Check, Trash2, ArrowRight, AlertTriangle, X, ChevronUp, ChevronDown, List, Info } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
@@ -121,6 +122,25 @@ interface ContentItem {
   authors?: string[];
   /** Jar-declared homepage; a fallback when there is no provider project id. */
   homepage?: string;
+}
+
+interface ContentProvenance {
+  filename: string;
+  content_type: string;
+  provider: string;
+  project_id: string | null;
+  version_id: string | null;
+  file_id: string | null;
+  project_name: string | null;
+  version_number: string | null;
+  source_url: string | null;
+  file_exists: boolean;
+  recorded_hash: string | null;
+  actual_hash: string | null;
+  integrity: 'verified' | 'mismatch' | 'not_recorded' | 'file_missing' | 'error';
+  publisher: 'not_verified' | 'local' | 'unknown';
+  content_safety: 'unknown';
+  notes: string[];
 }
 
 /** Match the backend's name ordering for disabled entries. */
@@ -434,6 +454,11 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
   // query doesn't shift the selection onto the wrong items. `Set<string>`
   // is also stable across `items` array reorders from re-loads.
   const [selectedFilenames, setSelectedFilenames] = useState<Set<string>>(new Set());
+  const [provenanceOpen, setProvenanceOpen] = useState(false);
+  const [provenance, setProvenance] = useState<ContentProvenance | null>(null);
+  const [provenanceAuthors, setProvenanceAuthors] = useState<string[]>([]);
+  const [provenanceLoading, setProvenanceLoading] = useState(false);
+  const [provenanceError, setProvenanceError] = useState<string | null>(null);
   const [removeTargets, setRemoveTargets] = useState<string[] | null>(null);
   const [removing, setRemoving] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; filename: string } | null>(null);
@@ -1583,6 +1608,26 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
 
   const selectedItems = useMemo(getSelectedItems, [items, selectedFilenames]);
   const hasSelection = selectedFilenames.size > 0;
+
+  const openProvenance = async (item: ContentItem) => {
+    setProvenanceOpen(true);
+    setProvenance(null);
+    setProvenanceAuthors(item.authors ?? []);
+    setProvenanceError(null);
+    setProvenanceLoading(true);
+    try {
+      const report = await invoke<ContentProvenance>('cmd_content_provenance', {
+        instanceName,
+        contentType,
+        filename: item.filename,
+      });
+      setProvenance(report);
+    } catch (e: any) {
+      setProvenanceError(String(e));
+    } finally {
+      setProvenanceLoading(false);
+    }
+  };
   const activeResourcePacks = useMemo(() => items.filter((it) => it.enabled), [items]);
   const selectedResourcePackPos =
     subfolder === 'resourcepacks' && selectedItems.length === 1 && selectedItems[0].enabled
@@ -1868,6 +1913,14 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
                   </div>
                 );
               })()}
+              <Button
+                size="sm"
+                variant="ghost"
+                style={{ marginTop: 4, paddingLeft: 0 }}
+                onClick={() => void openProvenance(selectedItems[0])}
+              >
+                <Info size={13} /> {t('manager.provenance_button')}
+              </Button>
             </div>
           </>
         )}
@@ -2120,6 +2173,63 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
             )}
           </div>
         )}
+      </Modal>
+
+      {/* Provenance: facts only. A matching hash is integrity, not a safety
+          verdict, and provider signatures are not invented when absent. */}
+      <Modal
+        open={provenanceOpen}
+        onClose={() => setProvenanceOpen(false)}
+        title={t('manager.provenance_title')}
+        maxWidth={640}
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <Button variant="ghost" onClick={() => setProvenanceOpen(false)}>{t('common.close')}</Button>
+          </div>
+        }
+      >
+        {provenanceLoading ? (
+          <div style={{ color: 'var(--text-secondary)' }}>{t('common.loading')}</div>
+        ) : provenanceError ? (
+          <div style={{ color: 'var(--color-danger)' }}>{t('manager.provenance_error', { error: provenanceError })}</div>
+        ) : provenance ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 'var(--font-size-sm)', lineHeight: 1.5 }}>
+            <div><strong>{t('manager.provenance_source')}</strong> {t(`manager.provenance_provider_${provenance.provider}` as any)}</div>
+            {provenance.project_name && (
+              <div><strong>{t('manager.provenance_project')}</strong> {provenance.project_name}{provenance.project_id ? ` · ${provenance.project_id}` : ''}</div>
+            )}
+            {provenanceAuthors.length > 0 && (
+              <div><strong>{t('manager.provenance_authors')}</strong> {provenanceAuthors.join(', ')}</div>
+            )}
+            {provenance.version_number && (
+              <div><strong>{t('manager.provenance_version')}</strong> {provenance.version_number}{provenance.version_id ? ` · ${provenance.version_id}` : ''}</div>
+            )}
+            {provenance.file_id && (
+              <div><strong>{t('manager.provenance_file_id')}</strong> {provenance.file_id}</div>
+            )}
+            {provenance.source_url && (
+              <div>
+                <strong>{t('manager.provenance_source_url')}</strong>{' '}
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  style={{ padding: 0, verticalAlign: 'baseline' }}
+                  onClick={() => { void openUrl(provenance.source_url!).catch(() => {}); }}
+                >
+                  {provenance.source_url}
+                </button>
+              </div>
+            )}
+            <div><strong>{t('manager.provenance_integrity')}</strong> {t(`manager.provenance_integrity_${provenance.integrity}` as any)}</div>
+            <div><strong>{t('manager.provenance_publisher')}</strong> {t(`manager.provenance_publisher_${provenance.publisher}` as any)}</div>
+            <div><strong>{t('manager.provenance_safety')}</strong> {t('manager.provenance_safety_unknown')}</div>
+            <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 2, color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)' }}>
+              {provenance.notes.map((note) => (
+                <div key={note}>{t(`manager.provenance_note_${note}` as any)}</div>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

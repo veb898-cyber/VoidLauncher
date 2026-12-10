@@ -15,7 +15,11 @@ const MEMORY_STEP_MB: u64 = 512;
 
 /// Current config schema/migration marker. Bump only together with a
 /// deterministic, non-ambiguous migration.
-pub const CONFIG_VERSION: u32 = 1;
+///
+/// Version 2 restores the bundled CurseForge identifier. Configs that the
+/// development build already marked as version 2 are handled by the
+/// unconditional empty-value restore in `migrate`, not by the version gate.
+pub const CONFIG_VERSION: u32 = 2;
 
 /// Tiered memory recommendation based on total system RAM (in MB).
 ///
@@ -248,6 +252,14 @@ fn default_after_launch_action() -> String {
     "do_nothing".to_string()
 }
 
+/// CurseForge API identifier bundled with the launcher. It is the public
+/// default published by Prism Launcher's open-source project (an identifier
+/// rather than a per-user credential) and lives in one place so fresh and
+/// migrated configs receive the same value.
+fn default_curseforge_api_key() -> &'static str {
+    "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC"
+}
+
 pub const AFTER_LAUNCH_ACTIONS: [&str; 3] = ["do_nothing", "minimize", "close"];
 
 impl Default for AppConfig {
@@ -311,8 +323,7 @@ impl Default for AppConfig {
             // CurseForge public API key taken from Prism Launcher's open-source
             // defaults — NOT a secret, safe to ship in the repo (CF treats it
             // as an identifier, not a credential).
-            curseforge_api_key: "$2a$10$wuAJuNZuted3NORVmpgUC.m8sI.pv1tOPKZyBgLFGjxFp/br0lZCC"
-                .into(),
+            curseforge_api_key: default_curseforge_api_key().into(),
             elyby_skins_in_game: true,
             // Experimental: opt-in only. The Rooms tab stays hidden until the
             // user enables it in Settings -> Experimental features.
@@ -360,6 +371,14 @@ impl AppConfig {
     /// Returns true when something changed (caller should persist).
     fn migrate(&mut self) -> bool {
         let mut changed = false;
+
+        // Restore the bundled CurseForge identifier for configs that the
+        // development build cleared. A user-supplied non-empty value is never
+        // overwritten.
+        if self.curseforge_api_key.trim().is_empty() {
+            self.curseforge_api_key = default_curseforge_api_key().to_string();
+            changed = true;
+        }
 
         // A hand-edited or corrupted config must never hand absurd heaps to
         // the JVM (0 MB aborts, multi-TB values make Windows refuse to start).
@@ -782,6 +801,61 @@ mod tests {
         assert_eq!(
             config.config_version, 0,
             "a config without the marker is a legacy config"
+        );
+    }
+
+    #[test]
+    fn empty_curseforge_identifier_is_restored_on_load() {
+        let mut config = base();
+        config.curseforge_api_key.clear();
+
+        assert!(config.migrate());
+        assert_eq!(
+            config.curseforge_api_key,
+            default_curseforge_api_key(),
+            "the bundled identifier must return for configs cleared by the development build"
+        );
+    }
+
+    #[test]
+    fn cleared_curseforge_identifier_is_restored_and_persisted_on_load() {
+        let dir =
+            std::env::temp_dir().join(format!("vl-config-curseforge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = base();
+        config.data_dir = dir.clone();
+        config.curseforge_api_key.clear();
+        // The development build wrote this version marker and an empty slot.
+        config.config_version = CONFIG_VERSION;
+        config.save().unwrap();
+
+        let loaded = AppConfig::load(&dir);
+        assert_eq!(
+            loaded.curseforge_api_key,
+            default_curseforge_api_key(),
+            "loading an already-migrated config must restore the bundled identifier"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw["curseforge_api_key"].as_str(),
+            Some(default_curseforge_api_key()),
+            "the restored identifier must be written back to disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_curseforge_identifier_is_preserved_on_load() {
+        let mut config = base();
+        config.curseforge_api_key = "custom-identifier".into();
+
+        assert!(!config.migrate());
+        assert_eq!(
+            config.curseforge_api_key, "custom-identifier",
+            "a non-empty user value must not be overwritten"
         );
     }
 

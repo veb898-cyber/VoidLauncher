@@ -5,6 +5,7 @@ import { t } from '../lib/i18n';
 import { friendlyErrorMessage } from '../lib/errors';
 import { createInstallId } from '../lib/installProgress';
 import { useEventStore } from '../hooks/useGameEvents';
+import { useAccountsStore } from './accountsStore';
 import { addToast } from '../components/ui/Toast';
 
 export type ElybySkinsChoice = 'retry' | 'bypass' | 'cancel';
@@ -230,6 +231,23 @@ export const useInstanceStore = create<InstanceState>((set) => ({
     options?: LaunchOptions,
   ) => {
     if (launchingInstances.has(instanceName)) return false;
+
+    // Every launch path funnels through here. If accounts are already loaded
+    // and none is explicitly active, fail with an actionable message instead
+    // of letting the backend pick the first account.
+    const accountState = useAccountsStore.getState();
+    if (
+      !accountState.isLoading
+      && accountState.accounts.length > 0
+      && !accountState.accounts.some((account) => account.default)
+    ) {
+      const message = t('errors.no_active_account');
+      reportInstanceError(message);
+      set({ launchStatus: null, error: message });
+      if (!options?.silentError) addToast(message, 'error');
+      return false;
+    }
+
     launchingInstances.add(instanceName);
 
     // Clear a stale error so callers can reliably tell this launch's outcome

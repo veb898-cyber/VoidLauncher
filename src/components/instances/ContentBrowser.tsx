@@ -33,6 +33,7 @@ import { batchImportToastType } from '../../lib/localImport';
 import { canInstallAfterCompatibilityReview } from '../../lib/installCompatibility';
 import { validateInstallCompatibility, type InstallCompatibility } from '../../lib/installCompatibilityContract';
 import { InstallCompatibilityResults } from './InstallCompatibilityResults';
+import { ProjectAuthor } from './ProjectAuthor';
 import { formatBytes } from '../../lib/format';
 import {
   fileProgressPercent,
@@ -1815,6 +1816,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                   <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', marginTop: 2 }}>
                     {hit.downloads != null && t('content.download_count', { n: formatDownloads(hit.downloads) })}
                   </div>
+                  <ProjectAuthor author={hit.author} block />
                 </div>
                 <Button size="sm" variant={installed ? 'ghost' : added ? 'ghost' : 'primary'} onClick={(e) => { e.stopPropagation(); installed ? undefined : added ? removeByProjectId(hit.project_id) : addLatest(hit); }} disabled={installed || addingId === hit.project_id} loading={addingId === hit.project_id} style={{ flexShrink: 0, alignSelf: 'center', color: installed ? 'var(--text-tertiary)' : added ? 'var(--color-danger)' : undefined }}>
                   {installed ? <><Check size={12} /> {t('content.already_installed')}</> : added ? <X size={12} /> : <><Download size={12} /> {t('content.add_btn')}</>}
@@ -1871,6 +1873,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                     {selected.downloads != null && (
                       <p style={{ margin: '4px 0 0', fontSize: 'var(--font-size-xs)', color: 'var(--text-tertiary)' }}>{t('content.download_count', { n: formatDownloads(selected.downloads) })}</p>
                     )}
+                    <ProjectAuthor author={selected.author} block />
                   </div>
                   <Button size="sm" variant={isInstalled(selected.project_id, selected.slug, selected.title) ? 'ghost' : isAdded(selected.project_id, selected.slug, selected.title) ? 'ghost' : 'primary'}
                     onClick={() => addLatest(selected)}

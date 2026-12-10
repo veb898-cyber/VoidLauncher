@@ -76,6 +76,16 @@ export interface ProviderProjectDetail {
   icon_url?: string | null;
 }
 
+/**
+ * Trim a provider author name. CurseForge sometimes omits the author and
+ * Modrinth does not populate the field at all; blank values must render
+ * nothing instead of an empty "by" label.
+ */
+export function projectAuthor(author?: string | null): string | null {
+  const name = author?.trim();
+  return name ? name : null;
+}
+
 export interface ProviderFile {
   url: string;
   filename: string;
