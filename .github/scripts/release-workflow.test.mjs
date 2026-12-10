@@ -7,6 +7,8 @@ const publish = readFileSync(
   "utf8",
 );
 const ci = readFileSync(new URL("../workflows/ci.yml", import.meta.url), "utf8");
+const e2e = readFileSync(new URL("../workflows/e2e.yml", import.meta.url), "utf8");
+const smoke = readFileSync(new URL("../workflows/smoke.yml", import.meta.url), "utf8");
 const publishScript = readFileSync(
   new URL("./publish-latest-json.mjs", import.meta.url),
   "utf8",
@@ -25,7 +27,10 @@ test("release workflow never pushes to main", () => {
 });
 
 test("release workflow uses the GitHub App token with minimal permissions", () => {
-  assert.match(publish, /actions\/create-github-app-token@v3/);
+  assert.match(
+    publish,
+    /actions\/create-github-app-token@[0-9a-f]{40} # v3\.3\.0/,
+  );
   assert.match(publish, /app-id:\s*\$\{\{\s*secrets\.RELEASE_APP_ID\s*\}\}/);
   assert.match(
     publish,
@@ -36,6 +41,21 @@ test("release workflow uses the GitHub App token with minimal permissions", () =
   assert.match(publish, /check-release-app-secrets\.mjs/);
   assert.match(publish, /publish-latest-json\.mjs/);
   assert.match(publish, /release\/latest-json-v/);
+});
+
+test("all external workflow actions are pinned to full commit SHAs", () => {
+  for (const [name, source] of [
+    ["publish", publish],
+    ["ci", ci],
+    ["e2e", e2e],
+    ["smoke", smoke],
+  ]) {
+    const refs = [...source.matchAll(/uses:\s*([^\s#]+)/g)].map((m) => m[1]);
+    assert.ok(refs.length > 0, `${name} must contain actions`);
+    for (const ref of refs) {
+      assert.match(ref, /@[0-9a-f]{40}$/, `${name} has a floating action: ${ref}`);
+    }
+  }
 });
 
 test("the token is created only after the installer was signed", () => {
