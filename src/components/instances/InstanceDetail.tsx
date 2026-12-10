@@ -14,6 +14,7 @@ import { InstanceEditor } from './InstanceEditor';
 import { ContentManager } from './ContentManager';
 import { WorldsManager } from './WorldsManager';
 import { ServersManager } from './ServersManager';
+import { InstanceSecurityBanner } from './InstanceSecurityBanner';
 import { ScreenshotsGallery } from './ScreenshotsGallery';
 import { BANNER_PRESETS, isGradientBanner, getGradientValue } from '../../lib/bannerPresets';
 import { useBrowserGuardStore } from '../../stores/browserGuardStore';
@@ -418,6 +419,10 @@ export function InstanceDetail({ onNavigate: _onNavigate }: InstanceDetailProps)
           </Tooltip>
         </div>
       </div>
+
+      {/* Read-only security status. Integrity and vulnerability status are
+          separate: a matching SHA-1 is never presented as "safe". */}
+      <InstanceSecurityBanner key={instance.name} instanceName={instance.name} />
 
       {/* Tabs: one frame slides between the buttons — the same motion the
           terminal filters and the modpack installers use. */}

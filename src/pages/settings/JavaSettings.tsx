@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
-import { Check, Download } from 'lucide-react';
+import { Check, Download, ShieldCheck, ShieldAlert, HelpCircle } from 'lucide-react';
 import { useSettingsStore, type AppConfig } from '../../stores/settingsStore';
 import { useJavaDownloadStore } from '../../stores/javaDownloadStore';
 import { Button } from '../../components/ui/Button';
@@ -33,6 +33,17 @@ interface ManagedJavaRuntime {
   is_64bit: boolean;
 }
 
+type JavaSecurityState = 'up_to_date' | 'update_available' | 'unknown' | 'error';
+
+interface ManagedJavaSecurity {
+  major_version: number;
+  installed_version: string;
+  latest_version: string | null;
+  status: JavaSecurityState;
+  source: string;
+  error: string | null;
+}
+
 interface JavaSettingsProps {
   config: AppConfig;
   updateConfig: UpdateConfig;
@@ -47,6 +58,12 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
 
   const [availableJava, setAvailableJava] = useState<AvailableJavaVersion[]>([]);
   const [managedJava, setManagedJava] = useState<ManagedJavaRuntime[]>([]);
+  const [managedError, setManagedError] = useState<string | null>(null);
+  const [javaSecurity, setJavaSecurity] = useState<Record<number, ManagedJavaSecurity>>({});
+  const [checkingSecurity, setCheckingSecurity] = useState(false);
+  const [securityError, setSecurityError] = useState<string | null>(null);
+  const [updatingJava, setUpdatingJava] = useState<number | null>(null);
+  const [removingJava, setRemovingJava] = useState<number | null>(null);
   const [checkingJava, setCheckingJava] = useState(false);
   const [javaError, setJavaError] = useState(false);
   const [javaRefreshing, setJavaRefreshing] = useState(false);
@@ -56,12 +73,8 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
     setCheckingJava(true);
     setJavaError(false);
     try {
-      const [available, managed] = await Promise.all([
-        invoke<AvailableJavaVersion[]>('cmd_list_available_java'),
-        invoke<ManagedJavaRuntime[]>('cmd_list_managed_java'),
-      ]);
+      const available = await invoke<AvailableJavaVersion[]>('cmd_list_available_java');
       setAvailableJava(available);
-      setManagedJava(managed);
       if (available.length === 0) {
         setJavaError(true);
       }
@@ -72,10 +85,40 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
     }
   }, []);
 
+  // Managed runtimes are a local disk read. A slow/failing Adoptium catalog
+  // must not hide the installed runtimes (and their update/remove actions)
+  // behind the remote availability request.
+  const loadManagedJava = useCallback(async () => {
+    try {
+      const managed = await invoke<ManagedJavaRuntime[]>('cmd_list_managed_java');
+      setManagedJava(managed);
+      setManagedError(null);
+    } catch (e: any) {
+      setManagedError(String(e));
+    }
+  }, []);
+
+  const loadJavaSecurity = useCallback(async () => {
+    setCheckingSecurity(true);
+    setSecurityError(null);
+    try {
+      const rows = await invoke<ManagedJavaSecurity[]>('cmd_check_managed_java_security');
+      const byMajor: Record<number, ManagedJavaSecurity> = {};
+      for (const row of rows) byMajor[row.major_version] = row;
+      setJavaSecurity(byMajor);
+    } catch (e: any) {
+      setSecurityError(String(e));
+    } finally {
+      setCheckingSecurity(false);
+    }
+  }, []);
+
   useEffect(() => {
     detectJava();
     loadJavaVersions();
-  }, [detectJava, loadJavaVersions]);
+    void loadManagedJava();
+    void loadJavaSecurity();
+  }, [detectJava, loadJavaVersions, loadManagedJava, loadJavaSecurity]);
 
   useEffect(() => {
     let cancelled = false;
@@ -112,6 +155,110 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
   const limitAboveSafe = safeMaxMb != null && storedLimitMb > safeMaxMb;
   const zgcBlocked = Math.min(config.default_memory_mb, uiLimitMb) < 8192;
   const formatGb = (mb: number) => (mb / 1024).toFixed(1).replace(/\.0$/, '');
+
+  const handleUpdateJava = async (major: number) => {
+    setUpdatingJava(major);
+    try {
+      await invoke('cmd_update_managed_java', { majorVersion: major });
+      addToast(t('settings.java_security_updated', { version: major.toString() }), 'success');
+      await loadManagedJava();
+      await loadJavaSecurity();
+    } catch (e: any) {
+      addToast(t('settings.java_security_update_error', { error: String(e) }), 'error');
+    } finally {
+      setUpdatingJava(null);
+    }
+  };
+
+  const handleRemoveJava = async (major: number) => {
+    setRemovingJava(major);
+    try {
+      await invoke('cmd_remove_managed_java', { majorVersion: major });
+      addToast(t('settings.java_remove_success', { version: major.toString() }), 'success');
+      await loadManagedJava();
+      await loadJavaSecurity();
+    } catch (e: any) {
+      addToast(t('settings.java_remove_error', { error: String(e) }), 'error');
+    } finally {
+      setRemovingJava(null);
+    }
+  };
+
+  const renderJavaSecurity = (runtime: ManagedJavaRuntime) => {
+    const security = javaSecurity[runtime.major_version];
+    if (!security) {
+      return checkingSecurity ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)', marginTop: 4 }}>
+          <SnakeSpinner size={12} />
+          {t('settings.java_security_checking')}
+        </div>
+      ) : securityError ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--color-danger)', fontSize: 'var(--font-size-xs)', marginTop: 4 }}>
+          <ShieldAlert size={13} />
+          {t('settings.java_security_error', { error: securityError })}
+          <Button size="sm" variant="ghost" onClick={() => void loadJavaSecurity()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      ) : null;
+    }
+
+    if (security.status === 'update_available') {
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--color-warning)', fontSize: 'var(--font-size-xs)', marginTop: 4, flexWrap: 'wrap' }}>
+          <ShieldAlert size={13} />
+          <span>
+            {t('settings.java_security_update_available', {
+              installed: security.installed_version,
+              latest: security.latest_version ?? '?',
+            })}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={updatingJava === runtime.major_version}
+            disabled={updatingJava !== null || removingJava !== null}
+            onClick={() => void handleUpdateJava(runtime.major_version)}
+          >
+            {t('settings.java_security_update_btn')}
+          </Button>
+        </div>
+      );
+    }
+
+    if (security.status === 'unknown') {
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)', marginTop: 4 }}>
+          <HelpCircle size={13} />
+          {t('settings.java_security_unknown')}
+          {security.error ? <span>· {security.error}</span> : null}
+        </div>
+      );
+    }
+
+    if (security.status === 'error') {
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--color-danger)', fontSize: 'var(--font-size-xs)', marginTop: 4, flexWrap: 'wrap' }}>
+          <ShieldAlert size={13} />
+          <span>{t('settings.java_security_error', { error: security.error ?? '' })}</span>
+          <Button size="sm" variant="ghost" onClick={() => void loadJavaSecurity()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      );
+    }
+
+    // Up to date: explicitly scoped to Adoptium's GA release, not a general
+    // security guarantee. The UI must not present this as a green "safe" badge.
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--text-secondary)', fontSize: 'var(--font-size-xs)', marginTop: 4 }}>
+        <ShieldCheck size={13} />
+        {t('settings.java_security_up_to_date', {
+          latest: security.latest_version ?? security.installed_version,
+        })}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -406,8 +553,8 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
                   <Button
                     size="sm"
                     variant={isInstalled ? 'secondary' : 'primary'}
-                    aria-label={`${t('settings.java_download_btn')} Java ${jv.major_version}`}
-                    disabled={isDownloading}
+                    aria-label={`${t(isInstalled ? 'settings.java_installed' : 'settings.java_download_btn')} Java ${jv.major_version}`}
+                    disabled={isInstalled || isDownloading || removingJava !== null || updatingJava !== null}
                     loading={isDownloading}
                     onClick={async () => {
                       if (isInstalled || isDownloading) return;
@@ -417,6 +564,7 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
                         addToast(t('settings.java_install_success', { version: jv.major_version.toString() }), 'success');
                         const managed = await invoke<ManagedJavaRuntime[]>('cmd_list_managed_java');
                         setManagedJava(managed);
+                        void loadJavaSecurity();
                       } catch (e) {
                         addToast(t('settings.java_install_error', { error: String(e) }), 'error');
                       } finally {
@@ -425,7 +573,7 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
                     }}
                   >
                     {isInstalled
-                      ? <><Check size={14} /> {t('settings.java_downloaded')}</>
+                      ? <><Check size={14} /> {t('settings.java_installed')}</>
                       : <><Download size={14} /> {t('settings.java_download_btn')}{isDownloading && javaDownload ? ` ${Math.round(javaDownload.percent)}%` : ''}</>}
                   </Button>
                 </div>
@@ -436,7 +584,19 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
 
         {/* Already downloaded */}
         <div className="settings-subsection__title" style={{ marginBottom: 'var(--space-md)' }}>{t('settings.java_downloaded')}</div>
-        {managedJava.length === 0 ? (
+        {managedError ? (
+          <div className="glass-card" style={{ padding: 'var(--space-lg)', textAlign: 'center' }}>
+            <div style={{ color: 'var(--text-secondary)', marginBottom: 'var(--space-sm)', fontSize: 'var(--font-size-sm)' }}>
+              {t('settings.java_managed_error', { error: managedError })}
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => {
+              void loadManagedJava();
+              void loadJavaSecurity();
+            }}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        ) : managedJava.length === 0 ? (
           <div className="glass-card" style={{ padding: 'var(--space-lg)', textAlign: 'center', color: 'var(--text-secondary)' }}>
             {t('settings.java_no_managed')}
           </div>
@@ -459,19 +619,13 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
                   <div style={{ fontSize: 'var(--font-size-sm)', color: 'var(--text-secondary)' }}>
                     {m.vendor} &bull; {m.is_64bit ? t('settings.java_64bit') : t('settings.java_32bit')}
                   </div>
+                  {renderJavaSecurity(m)}
                 </div>
                 <Button size="sm" variant="secondary"
                   aria-label={`${t('settings.java_remove_btn')} Java ${m.major_version}`}
-                  onClick={async () => {
-                  try {
-                    await invoke('cmd_remove_managed_java', { majorVersion: m.major_version });
-                    addToast(t('settings.java_remove_success', { version: m.major_version.toString() }), 'success');
-                    const managed = await invoke<ManagedJavaRuntime[]>('cmd_list_managed_java');
-                    setManagedJava(managed);
-                  } catch (e) {
-                    addToast(t('settings.java_remove_error', { error: String(e) }), 'error');
-                  }
-                }}>
+                  loading={removingJava === m.major_version}
+                  disabled={removingJava !== null || updatingJava !== null}
+                  onClick={() => void handleRemoveJava(m.major_version)}>
                   {t('settings.java_remove_btn')}
                 </Button>
               </div>
