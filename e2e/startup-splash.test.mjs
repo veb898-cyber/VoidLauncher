@@ -18,6 +18,7 @@ const SPLASH_PROBE = `(() => {
     splashBg: null,
     splashAccent: null,
     splashStart: null,
+    reducedMotion: null,
   };
   window.__splashProbe = probe;
   let timer = 0;
@@ -37,6 +38,9 @@ const SPLASH_PROBE = `(() => {
         probe.theme = root.getAttribute('data-theme') || 'standard';
         probe.splashBg = style.getPropertyValue('--sp-bg').trim();
         probe.splashAccent = style.getPropertyValue('--sp-a').trim();
+        probe.reducedMotion = root.dataset.reduceEffects === 'on'
+          || (typeof matchMedia === 'function'
+            && matchMedia('(prefers-reduced-motion: reduce)').matches);
       }
       if (probe.leavingAt === null && splash.classList.contains('is-leaving')) {
         probe.leavingAt = performance.now();
@@ -100,11 +104,19 @@ test('startup splash covers first paint and leaves only after readiness', { time
       const timing = JSON.stringify({
         startedAt: probe.startedAt,
         splashStart: probe.splashStart,
+        leavingAt: probe.leavingAt,
         removedAt: probe.removedAt,
+        reducedMotion: probe.reducedMotion,
       });
+      const minimumIntro = probe.reducedMotion ? 70 : 500;
+      assert.notEqual(probe.leavingAt, null, `the splash never entered its exit transition (${timing})`);
       assert.ok(
-        probe.removedAt - probe.splashStart >= 450,
-        `the splash left too early (${probe.removedAt - probe.splashStart}ms; ${timing})`,
+        probe.leavingAt - probe.splashStart >= minimumIntro,
+        `the splash intro was too short (${probe.leavingAt - probe.splashStart}ms; ${timing})`,
+      );
+      assert.ok(
+        probe.removedAt >= probe.leavingAt,
+        `the splash was removed before its exit transition (${timing})`,
       );
       assert.ok(
         probe.removedAt - probe.splashStart < 9000,
