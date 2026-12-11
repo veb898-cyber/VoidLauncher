@@ -94,6 +94,9 @@ function App() {
       isLaunchingRef.current = s.isLaunching;
       if (!s.isLaunching) {
         setJavaSetupVisible(false);
+        // The auto-update failure is a launch-time notice. Once that launch is
+        // over it must not be shown in the modal of a later launch.
+        useJavaDownloadStore.getState().clearStaleAutoUpdateErrors();
       }
     });
 

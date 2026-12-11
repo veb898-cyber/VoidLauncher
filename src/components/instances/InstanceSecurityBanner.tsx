@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import { useT, type MessageKey } from '../../lib/i18n';
 import {
+  advisoryAffectedVersionsKey,
   advisoryDescriptionKey,
   advisoryUrls,
   freeTypeNoticeKind,
@@ -156,38 +157,41 @@ export function InstanceSecurityBanner({ instanceName }: Props) {
               )}
             </dl>
 
-            {vulnerable && report.advisories.map((advisory) => (
-              <div
-                key={advisory.id}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 2,
-                  fontSize: 'var(--font-size-xs)',
-                }}
-              >
-                <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{advisory.id}</div>
-                <div>{t(advisoryDescriptionKey(advisory.id))}</div>
-                <div>
-                  <strong>{t('instance_security.freetype_affected_versions_label')}</strong>{' '}
-                  {advisory.affected_versions}
+            {vulnerable && report.advisories.map((advisory) => {
+              const affectedKey = advisoryAffectedVersionsKey(advisory.id);
+              return (
+                <div
+                  key={advisory.id}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                    fontSize: 'var(--font-size-xs)',
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{advisory.id}</div>
+                  <div>{t(advisoryDescriptionKey(advisory.id))}</div>
+                  <div>
+                    <strong>{t('instance_security.freetype_affected_versions_label')}</strong>{' '}
+                    {affectedKey ? t(affectedKey) : advisory.affected_versions}
+                  </div>
+                  <div>
+                    <strong>{t('instance_security.freetype_fixed_version_label')}</strong>{' '}
+                    {advisory.fixed_version}
+                  </div>
+                  {advisory.url && (
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--sm"
+                      style={{ padding: 0, alignSelf: 'flex-start' }}
+                      onClick={() => { void openUrl(advisory.url).catch(() => {}); }}
+                    >
+                      {t('instance_security.freetype_official_advisory')}
+                    </button>
+                  )}
                 </div>
-                <div>
-                  <strong>{t('instance_security.freetype_fixed_version_label')}</strong>{' '}
-                  {advisory.fixed_version}
-                </div>
-                {advisory.url && (
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--sm"
-                    style={{ padding: 0, alignSelf: 'flex-start' }}
-                    onClick={() => { void openUrl(advisory.url).catch(() => {}); }}
-                  >
-                    {t('instance_security.freetype_official_advisory')}
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
 
             {vulnerable && fixedVersion && (
               <div style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)' }}>

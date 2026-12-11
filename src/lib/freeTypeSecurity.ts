@@ -54,6 +54,23 @@ export function advisoryDescriptionKey(id: string): MessageKey {
   return `instance_security.${id.toLowerCase().replace(/-/g, '_')}` as MessageKey;
 }
 
+const LOCALIZED_AFFECTED_VERSIONS = new Set([
+  'CVE-2025-27363',
+  'CVE-2026-23865',
+]);
+
+/**
+ * Localized affected-version text for the advisories built into this UI.
+ *
+ * The backend string stays available for diagnostics and for newer advisories
+ * this frontend does not know yet. Known CVEs must not show an English range
+ * ("and earlier") inside the Russian interface.
+ */
+export function advisoryAffectedVersionsKey(id: string): MessageKey | null {
+  if (!LOCALIZED_AFFECTED_VERSIONS.has(id)) return null;
+  return `instance_security.freetype_affected_${id.toLowerCase().replace(/-/g, '_')}` as MessageKey;
+}
+
 /** Latest fixed release among all advisories affecting this version. */
 export function latestFixedVersion(report: FreeTypeReport): string | null {
   const versions = report.advisories

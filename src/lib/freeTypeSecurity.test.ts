@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  advisoryAffectedVersionsKey,
   advisoryDescriptionKey,
   advisoryUrls,
   freeTypeNoticeKind,
@@ -84,6 +85,19 @@ describe('FreeType advisory details', () => {
     expect(advisoryDescriptionKey('CVE-2025-27363')).toBe(
       'instance_security.cve_2025_27363',
     );
+  });
+
+  it('maps built-in advisories to localized affected-version text', () => {
+    expect(advisoryAffectedVersionsKey('CVE-2025-27363')).toBe(
+      'instance_security.freetype_affected_cve_2025_27363',
+    );
+    expect(advisoryAffectedVersionsKey('CVE-2026-23865')).toBe(
+      'instance_security.freetype_affected_cve_2026_23865',
+    );
+  });
+
+  it('falls back to the backend range for an advisory this UI does not know', () => {
+    expect(advisoryAffectedVersionsKey('CVE-2099-0001')).toBeNull();
   });
 
   it('uses numeric ordering when several fixes are present', () => {

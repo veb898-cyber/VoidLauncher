@@ -79,6 +79,8 @@ describe('FreeType security notice', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('CVE-2025-27363');
     expect(container.textContent).toContain('Затронутые версии:');
+    expect(container.textContent).toContain('2.13.0 и ниже');
+    expect(container.textContent).not.toContain('and earlier');
     expect(container.textContent).toContain('2.13.1');
     expect(container.textContent).toContain('Официальный бюллетень');
     root.unmount();

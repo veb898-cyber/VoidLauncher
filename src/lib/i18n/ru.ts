@@ -368,6 +368,8 @@ export const ru: Record<string, string> = {
   'instance_security.freetype_detected_version_label': 'Обнаруженная версия',
   'instance_security.freetype_integrity_label': 'Целостность',
   'instance_security.freetype_affected_versions_label': 'Затронутые версии:',
+  'instance_security.freetype_affected_cve_2025_27363': '2.13.0 и ниже',
+  'instance_security.freetype_affected_cve_2026_23865': '2.13.2–2.13.3 и 2.14.0–2.14.1',
   'instance_security.freetype_fixed_version_label': 'Исправлено в:',
   'instance_security.freetype_fix_recommendation': 'Обновите Minecraft до версии, в которой используется FreeType {fixed} или новее.',
   'instance_security.freetype_official_advisory': 'Официальный бюллетень',

@@ -167,7 +167,8 @@ The launcher can minimize or close itself after a successful game launch, depend
 | Settings section | What to check |
 |---|---|
 | **General** | The data directory path, **Open data folder**, game logs, **Clear Cache**, the action after game launch and notification preferences. |
-| **Java & performance** | **Memory Allocation**, the default GC preset, **Java Path**, detected Java installations and managed Java downloads. |
+| **Java & performance** | **Memory Allocation**, the default GC preset, **Java Path**, **Update Java before launch**, detected Java installations and managed Java downloads. |
+| **Content** | Independent compatibility checks for installing and updating mods. Both are on by default; checksums, metadata checks and archive safety remain active. |
 | **Appearance** | Language, theme, interface font and optional reduction of visual effects. Language changes apply immediately. |
 | **Network** | Proxy settings if your network requires a proxy for downloads, sign-in or updates. |
 | **Experimental** | Rooms is off by default. Leave it off unless you are testing the experimental feature. |

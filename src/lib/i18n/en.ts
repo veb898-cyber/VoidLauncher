@@ -365,6 +365,8 @@ export const en = {
   'instance_security.freetype_detected_version_label': 'Detected version',
   'instance_security.freetype_integrity_label': 'Integrity',
   'instance_security.freetype_affected_versions_label': 'Affected versions:',
+  'instance_security.freetype_affected_cve_2025_27363': '2.13.0 and earlier',
+  'instance_security.freetype_affected_cve_2026_23865': '2.13.2–2.13.3 and 2.14.0–2.14.1',
   'instance_security.freetype_fixed_version_label': 'Fixed in:',
   'instance_security.freetype_fix_recommendation': 'Update Minecraft to a version that includes FreeType {fixed} or newer.',
   'instance_security.freetype_official_advisory': 'Official advisory',
