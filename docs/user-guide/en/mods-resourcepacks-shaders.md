@@ -130,6 +130,15 @@ Compatibility checks have limits:
 - Changing the loader version or Minecraft version can invalidate a previous compatibility result.
 - The launcher does not launch the game to test the mod combination.
 
+### Compatibility check settings
+
+Open **Settings → Content** to choose the two compatibility reviews independently:
+
+- **Check compatibility when installing mods** — default on; applies to new catalog mods and their dependencies.
+- **Check compatibility when updating mods** — default on; applies when replacing an installed mod version.
+
+Turning one off does not turn off the other. Both settings apply immediately after saving. They only control compatibility findings: checksums, file integrity, safe archive extraction, path checks, metadata validation and transactional installation remain active. A metadata or checksum failure can still stop an install.
+
 Check the mod's project page and keep a backup before large changes.
 
 ### Export the mod list

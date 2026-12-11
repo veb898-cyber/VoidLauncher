@@ -34,7 +34,7 @@ If the in-app update cannot complete, use the official installer from the Releas
 
 A 64-bit Java runtime is required to run Minecraft, but you do not have to install one in advance. VoidLauncher can download and manage a compatible runtime for the instance.
 
-You can also select an existing 64-bit Java installation globally or per instance. See [Java problems](troubleshooting.md#java-problems).
+Managed Java can be updated to a newer maintenance release of the same major before launch. This is enabled by default in **Settings → Java & performance**. A custom Java path is never modified. You can also select an existing 64-bit Java installation globally or per instance. See [Java problems](troubleshooting.md#java-problems).
 
 ## Do I need a Microsoft account?
 

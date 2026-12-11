@@ -150,7 +150,7 @@ If creation is interrupted, the instance may remain in the list with **Setup inc
 
 1. Open **Home**.
 2. Select **PLAY** on the instance card, or select the main **PLAY** button. You can also open **Instances**, right-click the instance and choose **Play**.
-3. If no suitable Java runtime is installed, the launcher opens **Setting up Java** and downloads a managed 64-bit runtime. Wait for the download to finish.
+3. If no suitable Java runtime is installed, the launcher opens **Preparing Java** and downloads a managed 64-bit runtime. Wait for the download to finish.
 4. The launcher downloads any missing game files, assets or libraries.
 5. Minecraft starts.
 
