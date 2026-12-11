@@ -187,6 +187,76 @@ fn latest_java_cache() -> &'static Mutex<HashMap<u32, (Instant, AdoptiumReleaseI
     LATEST_JAVA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Launch-time checks must never block an offline game for the full 30-second
+/// metadata timeout again and again. A failed check backs off for five minutes
+/// while the installed runtime remains usable; a successful check is cached
+/// for the normal ten-minute TTL.
+const LAUNCH_JAVA_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const LAUNCH_JAVA_CHECK_BACKOFF: Duration = Duration::from_secs(300);
+
+type LaunchJavaBackoffSlot = OnceLock<Mutex<HashMap<u32, Instant>>>;
+
+static LAUNCH_JAVA_BACKOFF: LaunchJavaBackoffSlot = OnceLock::new();
+
+fn launch_java_backoff() -> &'static Mutex<HashMap<u32, Instant>> {
+    LAUNCH_JAVA_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn launch_java_check_backed_off(major_version: u32) -> bool {
+    let mut backoff = launch_java_backoff()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match backoff.get(&major_version) {
+        Some(at) if at.elapsed() < LAUNCH_JAVA_CHECK_BACKOFF => true,
+        Some(_) => {
+            backoff.remove(&major_version);
+            false
+        }
+        None => false,
+    }
+}
+
+fn mark_launch_java_check_failed(major_version: u32) {
+    launch_java_backoff()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(major_version, Instant::now());
+}
+
+fn clear_launch_java_check_failure(major_version: u32) {
+    launch_java_backoff()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&major_version);
+}
+
+/// The auto-update policy is deliberately small and pure: it only ever targets
+/// the exact managed Java branch required by the instance. It never upgrades a
+/// Java 21 requirement to Java 25, and never touches a user-supplied path.
+pub(crate) fn auto_update_target_major(
+    required_major: u32,
+    enabled: bool,
+    explicit_java_path: bool,
+    selected_managed_major: Option<u32>,
+) -> Option<u32> {
+    if !enabled || explicit_java_path {
+        return None;
+    }
+    selected_managed_major
+        .filter(|major| *major == required_major)
+        .map(|_| required_major)
+}
+
+/// Result of a launch-time update probe. A missing latest release is an error
+/// (the caller logs it and launches with the old runtime), while a successful
+/// probe that found no newer release is intentionally quiet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchJavaUpdateCheck {
+    pub update_available: bool,
+    pub latest_version: Option<String>,
+    pub error: Option<String>,
+}
+
 /// True while a managed Java runtime is being installed, updated or removed.
 /// Launches check this before reserving an instance and again after reserving
 /// it, so a game cannot start in the middle of a runtime mutation.
@@ -524,6 +594,27 @@ async fn fetch_latest_java_release_inner(major_version: u32) -> Result<AdoptiumR
     })
 }
 
+async fn latest_java_release_cached(major_version: u32) -> Result<AdoptiumReleaseInfo> {
+    let cached = {
+        let cache = latest_java_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&major_version)
+            .filter(|(at, _)| at.elapsed() < LATEST_JAVA_CACHE_TTL)
+            .map(|(_, release)| release.clone())
+    };
+    if let Some(release) = cached {
+        return Ok(release);
+    }
+    let release = fetch_latest_java_release(major_version).await?;
+    latest_java_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(major_version, (Instant::now(), release.clone()));
+    Ok(release)
+}
+
 /// Compare every managed runtime with the current Adoptium GA release of its
 /// branch. Network and parsing failures are reported as `Error`/`Unknown`;
 /// they are never turned into "up to date".
@@ -531,37 +622,19 @@ pub async fn check_managed_java_security(data_dir: &Path) -> Vec<ManagedJavaSecu
     let runtimes = list_managed_java(data_dir);
     let mut results = Vec::with_capacity(runtimes.len());
     for runtime in runtimes {
-        let cached = {
-            let cache = latest_java_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache
-                .get(&runtime.major_version)
-                .filter(|(at, _)| at.elapsed() < LATEST_JAVA_CACHE_TTL)
-                .map(|(_, release)| release.clone())
-        };
-        let release = match cached {
-            Some(release) => release,
-            None => match fetch_latest_java_release(runtime.major_version).await {
-                Ok(release) => {
-                    latest_java_cache()
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(runtime.major_version, (Instant::now(), release.clone()));
-                    release
-                }
-                Err(error) => {
-                    results.push(ManagedJavaSecurity {
-                        major_version: runtime.major_version,
-                        installed_version: runtime.version,
-                        latest_version: None,
-                        status: JavaSecurityStatus::Error,
-                        source: "Adoptium API",
-                        error: Some(error.to_string()),
-                    });
-                    continue;
-                }
-            },
+        let release = match latest_java_release_cached(runtime.major_version).await {
+            Ok(release) => release,
+            Err(error) => {
+                results.push(ManagedJavaSecurity {
+                    major_version: runtime.major_version,
+                    installed_version: runtime.version,
+                    latest_version: None,
+                    status: JavaSecurityStatus::Error,
+                    source: "Adoptium API",
+                    error: Some(error.to_string()),
+                });
+                continue;
+            }
         };
         let (status, error) = classify_java_security_parsed(
             &runtime.version,
@@ -579,6 +652,84 @@ pub async fn check_managed_java_security(data_dir: &Path) -> Vec<ManagedJavaSecu
     }
     results.sort_by_key(|entry| entry.major_version);
     results
+}
+
+/// Launch-time probe for one managed branch. It uses the shared ten-minute
+/// cache, a five-second cap for a stale entry, and a five-minute negative
+/// backoff so an offline launch does not retry the API on every Play click.
+pub(crate) async fn check_managed_java_update_for_launch(
+    major_version: u32,
+    installed_version: &str,
+) -> LaunchJavaUpdateCheck {
+    let cached = {
+        let cache = latest_java_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&major_version)
+            .filter(|(at, _)| at.elapsed() < LATEST_JAVA_CACHE_TTL)
+            .map(|(_, release)| release.clone())
+    };
+
+    let release = if let Some(release) = cached {
+        release
+    } else {
+        if launch_java_check_backed_off(major_version) {
+            return LaunchJavaUpdateCheck {
+                update_available: false,
+                latest_version: None,
+                error: Some(
+                    "The Java update server was unavailable recently; using the installed runtime."
+                        .to_string(),
+                ),
+            };
+        }
+        match tokio::time::timeout(
+            LAUNCH_JAVA_CHECK_TIMEOUT,
+            fetch_latest_java_release(major_version),
+        )
+        .await
+        {
+            Ok(Ok(release)) => {
+                latest_java_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(major_version, (Instant::now(), release.clone()));
+                clear_launch_java_check_failure(major_version);
+                release
+            }
+            Ok(Err(error)) => {
+                mark_launch_java_check_failed(major_version);
+                return LaunchJavaUpdateCheck {
+                    update_available: false,
+                    latest_version: None,
+                    error: Some(error.to_string()),
+                };
+            }
+            Err(_) => {
+                mark_launch_java_check_failed(major_version);
+                return LaunchJavaUpdateCheck {
+                    update_available: false,
+                    latest_version: None,
+                    error: Some(format!(
+                        "Timeout while checking the latest Java {} release; using the installed runtime.",
+                        major_version
+                    )),
+                };
+            }
+        }
+    };
+
+    let (status, error) = classify_java_security_parsed(
+        installed_version,
+        &release.release_name,
+        &release.latest_version,
+    );
+    LaunchJavaUpdateCheck {
+        update_available: status == JavaSecurityStatus::UpdateAvailable,
+        latest_version: Some(release.release_name),
+        error,
+    }
 }
 
 /// Download and install a Java runtime by major version.
@@ -609,6 +760,106 @@ pub async fn update_java_runtime(
 ) -> Result<ManagedJavaRuntime> {
     download_java_runtime_with_policy(major_version, data_dir, app, true, Some(before_publish))
         .await
+}
+
+/// Pre-launch auto-update for a managed runtime selected by the normal Java
+/// resolver. It never installs a new major: the caller passes the exact branch
+/// required by the instance. A network/check failure returns `Ok(None)` so the
+/// existing runtime can still be used offline; a real update failure returns an
+/// error after the existing safe publish/rollback path has kept the old runtime.
+pub(crate) async fn auto_update_managed_java_for_launch(
+    major_version: u32,
+    data_dir: &Path,
+    app: &AppHandle,
+    can_update: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<ManagedJavaRuntime>> {
+    let Some(runtime) = list_managed_java(data_dir)
+        .into_iter()
+        .find(|runtime| runtime.major_version == major_version)
+    else {
+        return Ok(None);
+    };
+    if !can_update() {
+        tracing::debug!(
+            target: "launcher",
+            "Java {} auto-update skipped: another Minecraft launch/process is active",
+            major_version
+        );
+        return Ok(None);
+    }
+
+    let check = check_managed_java_update_for_launch(major_version, &runtime.version).await;
+    if let Some(error) = check.error {
+        tracing::warn!(
+            target: "launcher",
+            "Java {} update check unavailable, keeping the installed runtime: {}",
+            major_version,
+            error
+        );
+        return Ok(None);
+    }
+    if !check.update_available {
+        tracing::debug!(
+            target: "launcher",
+            "Java {} is already up to date ({})",
+            major_version,
+            runtime.version
+        );
+        return Ok(None);
+    }
+
+    let _guard = ManagedJavaOperationGuard::try_acquire().ok_or_else(|| {
+        LauncherError::Download(
+            "Another managed Java operation is already running; try launching again.".to_string(),
+        )
+    })?;
+    if !can_update() {
+        return Ok(None);
+    }
+
+    let _ = app.emit(
+        "java_download_progress",
+        JavaDownloadProgress {
+            major_version,
+            percent: 0.0,
+            stage: "updating".to_string(),
+            message: format!(
+                "Installing the latest Java {} maintenance release",
+                major_version
+            ),
+        },
+    );
+    tracing::info!(
+        target: "launcher",
+        "Updating managed Java {} from {} to {} before launch",
+        major_version,
+        runtime.version,
+        check.latest_version.as_deref().unwrap_or("the latest GA release")
+    );
+    match update_java_runtime(major_version, data_dir, app, can_update).await {
+        Ok(updated) => Ok(Some(updated)),
+        Err(error) => {
+            tracing::warn!(
+                target: "launcher",
+                "Java {} auto-update failed; keeping the installed runtime: {}",
+                major_version,
+                error
+            );
+            let _ = app.emit(
+                "java_download_progress",
+                JavaDownloadProgress {
+                    major_version,
+                    percent: 0.0,
+                    stage: "auto_update_error".to_string(),
+                    message: format!(
+                        "The installed Java {} is still usable. {}",
+                        major_version, error
+                    ),
+                },
+            );
+            Ok(None)
+        }
+    }
 }
 
 async fn download_java_runtime_with_policy(
@@ -1123,6 +1374,17 @@ async fn download_java_runtime_inner(
         is_64bit: install.is_64bit,
         arch: install.arch,
     })
+}
+
+/// Whether a resolved executable belongs to the published managed runtime of
+/// exactly this major. Used by the launch-time updater to avoid a second JVM
+/// probe just to classify the already-selected installation.
+pub(crate) fn is_managed_runtime_path(data_dir: &Path, path: &Path, major_version: u32) -> bool {
+    path.starts_with(
+        data_dir
+            .join(MANAGED_JAVA_DIR)
+            .join(format!("jdk-{major_version}")),
+    )
 }
 
 /// List already-downloaded Java runtimes
@@ -1717,6 +1979,18 @@ mod tests {
             registry.any_running_or_starting(),
             "Starting must block an update"
         );
+        assert!(
+            !registry.any_other_running_or_starting(token),
+            "the current launch must not block its own Java update"
+        );
+        let other = registry
+            .begin_launch("Other")
+            .expect("reserve other launch");
+        assert!(
+            registry.any_other_running_or_starting(token),
+            "another Starting launch must block the update"
+        );
+        assert!(registry.release("Other", other));
         assert!(registry.release("Pack", token));
         assert!(!registry.any_running_or_starting());
 
@@ -1800,6 +2074,109 @@ mod tests {
         assert_eq!(
             classify_java_security("21.0.13.1", "garbage").0,
             JavaSecurityStatus::Error
+        );
+    }
+
+    #[test]
+    fn auto_update_targets_only_the_required_managed_branch() {
+        assert_eq!(
+            auto_update_target_major(25, true, false, Some(25)),
+            Some(25),
+            "Java 25 must stay on Java 25"
+        );
+        assert_eq!(
+            auto_update_target_major(21, true, false, Some(21)),
+            Some(21),
+            "Java 21 must stay on Java 21"
+        );
+        assert_eq!(
+            auto_update_target_major(21, true, false, Some(25)),
+            None,
+            "an existing Java 25 runtime must never be updated for a Java 21 instance"
+        );
+        assert_eq!(
+            auto_update_target_major(25, true, false, Some(26)),
+            None,
+            "Java 25 must not silently move to Java 26"
+        );
+        assert_eq!(
+            auto_update_target_major(21, false, false, Some(21)),
+            None,
+            "the user switch disables the check"
+        );
+        assert_eq!(
+            auto_update_target_major(21, true, false, None),
+            None,
+            "no managed runtime means no update"
+        );
+        assert_eq!(
+            auto_update_target_major(21, true, true, Some(21)),
+            None,
+            "an explicit user Java path is never modified"
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_update_check_is_targeted_and_uses_the_shared_cache() {
+        let major = 321;
+        latest_java_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                major,
+                (
+                    Instant::now(),
+                    AdoptiumReleaseInfo {
+                        release_name: "jdk-21.0.13.1+2".to_string(),
+                        latest_version: parse_java_version_parts("21.0.13.1").unwrap(),
+                    },
+                ),
+            );
+        let older = check_managed_java_update_for_launch(major, "21.0.9").await;
+        assert!(older.update_available);
+        assert_eq!(older.latest_version.as_deref(), Some("jdk-21.0.13.1+2"));
+        assert!(older.error.is_none());
+
+        let current = check_managed_java_update_for_launch(major, "21.0.13.1").await;
+        assert!(!current.update_available);
+        assert_eq!(current.latest_version.as_deref(), Some("jdk-21.0.13.1+2"));
+        assert!(current.error.is_none());
+    }
+
+    #[test]
+    fn managed_runtime_path_is_scoped_to_the_exact_major() {
+        let data = Path::new(r"C:\VoidLauncherData");
+        assert!(is_managed_runtime_path(
+            data,
+            Path::new(r"C:\VoidLauncherData\java\jdk-21\bin\java.exe"),
+            21
+        ));
+        assert!(!is_managed_runtime_path(
+            data,
+            Path::new(r"C:\VoidLauncherData\java\jdk-25\bin\java.exe"),
+            21
+        ));
+        assert!(!is_managed_runtime_path(
+            data,
+            Path::new(r"C:\Program Files\Java\jdk-21\bin\java.exe"),
+            21
+        ));
+    }
+
+    #[test]
+    fn failed_launch_checks_back_off_and_success_clears_the_backoff() {
+        let major = 250;
+        clear_launch_java_check_failure(major);
+        assert!(!launch_java_check_backed_off(major));
+        mark_launch_java_check_failed(major);
+        assert!(
+            launch_java_check_backed_off(major),
+            "an offline/failed probe must not hit the API on every Play"
+        );
+        clear_launch_java_check_failure(major);
+        assert!(
+            !launch_java_check_backed_off(major),
+            "a later successful check must restore normal probing"
         );
     }
 
