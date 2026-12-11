@@ -216,6 +216,7 @@ export async function connectCdp(port, timeoutMs = 30000, exitReason = null) {
   }
 
   return {
+    send,
     evaluate,
     waitFor,
     waitForSelector,

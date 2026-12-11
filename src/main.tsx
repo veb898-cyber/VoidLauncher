@@ -9,33 +9,27 @@ import "./index.css";
 // the old profile keys and applies the reduced-effects attribute.
 import "./stores/themeStore";
 import "./stores/performanceStore";
-import { useLanguageStore } from "./stores/languageStore";
+import { ensureInstallerLanguage } from "./lib/installerLanguage";
 
-// The installer asks for a language before its first page, and that choice
-// must be what the launcher boots with. The store persists every explicit
-// choice, so a missing persisted key is exactly the "never asked" first run:
-// read the installer's registry value once and seed the store from it —
-// before the first render, so no wrong-language frame ever flashes. Once the
-// user picks a language in Settings the key exists and this never runs again.
-async function applyInstallerLanguage() {
-  if (localStorage.getItem("voidlauncher.language")) return;
-  try {
-    const lang = await invoke<string | null>("cmd_get_installer_language");
-    if (lang === "en" || lang === "ru") {
-      useLanguageStore.setState({ language: lang });
-    }
-  } catch {
-    // Not running under Tauri (preview/dev page): keep the default language.
-  }
+// Kick off installer-language resolution immediately (also awaited by App's
+// startup splash readiness barrier before revealing the main UI).
+void ensureInstallerLanguage();
+
+// The main window starts hidden (`visible: false`) to prevent a Windows
+// WebView2 white flash before CSS/HTML paint. Wait two animation frames so
+// the dark branded splash is composited cleanly, then reveal the window.
+if (typeof requestAnimationFrame === "function") {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      invoke("cmd_show_main_window").catch(() => {});
+    });
+  });
+} else {
+  invoke("cmd_show_main_window").catch(() => {});
 }
 
-async function boot() {
-  await applyInstallerLanguage();
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>
-      <App />
-    </React.StrictMode>,
-  );
-}
-
-void boot();
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);

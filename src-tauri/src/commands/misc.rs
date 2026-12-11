@@ -6,9 +6,7 @@ use crate::config::AppConfig;
 use crate::events;
 use crate::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(feature = "e2e"))]
-use tauri::Manager;
-use tauri::{AppHandle, Runtime, State, Webview};
+use tauri::{AppHandle, Manager, Runtime, State, Webview};
 
 /// Metadata shape expected by the JS `Update` class from
 /// `@tauri-apps/plugin-updater`.
@@ -776,6 +774,18 @@ pub fn cmd_get_installer_language() -> Option<String> {
 #[tauri::command]
 pub fn cmd_get_installer_language() -> Option<String> {
     installer_language()
+}
+
+/// Reveal the main window once the initial dark splash HTML/CSS has painted,
+/// preventing a blank white WebView2 frame before first paint on Windows.
+#[tauri::command]
+pub fn cmd_show_main_window(app: tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
+        }
+        let _ = window.set_focus();
+    }
 }
 
 /// `Some("en" | "ru")` for any English/Russian LANGID (the installer offers
