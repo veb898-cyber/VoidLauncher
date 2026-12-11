@@ -32,6 +32,13 @@ async function withApp(scenario, run) {
       30000,
       'instance card',
     );
+    // The startup splash deliberately covers the first paint. Do not click a
+    // card while its fading overlay still owns pointer events.
+    await app.cdp.waitFor(
+      "document.getElementById('splash') === null",
+      10000,
+      'startup splash to clear',
+    );
     await run(app);
   } catch (error) {
     failure = error;
