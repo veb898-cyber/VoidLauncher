@@ -16,15 +16,15 @@ const invokeMock = vi.mocked(invoke);
 function report(overrides: Partial<FreeTypeReport> = {}): FreeTypeReport {
   return {
     status: 'no_known_advisory',
-    freetype_version: '2.13.0',
-    lwjgl_version: '3.3.2',
-    library_name: 'org.lwjgl:lwjgl-freetype:3.3.2',
+    freetype_version: '2.13.2',
+    lwjgl_version: '3.3.3',
+    library_name: 'org.lwjgl:lwjgl-freetype:3.3.3',
     integrity: 'verified',
     integrity_detail: null,
     advisories: [],
     recommendation: 'none',
-    mapping_source: 'lwjgl-release-notes',
-    source_url: null,
+    mapping_source: 'lwjgl_release_notes',
+    source_url: 'https://github.com/LWJGL/lwjgl3/releases/tag/3.3.3',
     reason: null,
     ...overrides,
   };
@@ -33,10 +33,16 @@ function report(overrides: Partial<FreeTypeReport> = {}): FreeTypeReport {
 const vulnerable = report({
   status: 'vulnerable',
   advisories: [{
-    id: 'CVE-2025-27363',
-    affected_versions: '2.13.0 and earlier',
-    fixed_version: '2.13.1',
-    url: 'https://nvd.nist.gov/vuln/detail/CVE-2025-27363',
+    id: 'CVE-2026-23865',
+    library: 'FreeType',
+    affected_versions: '2.13.2–2.13.3 and 2.14.0–2.14.1',
+    fixed_version: '2.14.2',
+    severity: 'medium',
+    confidence: 'confirmed',
+    sources: [
+      'https://github.com/advisories/GHSA-878v-mxg6-vj8f',
+      'https://nvd.nist.gov/vuln/detail/CVE-2026-23865',
+    ],
   }],
 });
 
@@ -50,44 +56,94 @@ async function render(instanceName = 'QA') {
   return { container, root };
 }
 
+async function openHelp(container: HTMLElement) {
+  const help = container.querySelector('.instance-security-notice__help') as HTMLButtonElement;
+  expect(help).toBeTruthy();
+  await act(async () => {
+    help.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  return document.querySelector('[role="dialog"]') as HTMLElement;
+}
+
+function closeByEscape() {
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+}
+
 describe('FreeType security notice', () => {
   beforeEach(() => {
     useLanguageStore.setState({ language: 'ru' });
     invokeMock.mockReset();
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    document.body.innerHTML = '';
   });
 
-  it('shows only the compact warning for a confirmed vulnerability', async () => {
+  it('shows only a compact warning, never the advisory details inline', async () => {
     invokeMock.mockResolvedValue(vulnerable);
     const { container, root } = await render();
-    expect(container.textContent).toContain('Обнаружена проблема безопасности');
-    expect(container.textContent).not.toContain('CVE-2025-27363');
+    expect(container.textContent).toContain('Обнаружена известная уязвимость библиотеки шрифтов');
+    expect(container.textContent).not.toContain('CVE-2026-23865');
     expect(container.textContent).not.toContain('LWJGL');
+    expect(container.textContent).not.toContain('Подробнее');
+    expect(container.querySelector('.instance-security-notice__help')).toBeTruthy();
+    expect(container.querySelector('[aria-expanded]')).toBeNull();
     root.unmount();
     container.remove();
   });
 
-  it('expands localized technical details on demand', async () => {
+  it('opens the localized explanation modal and closes it with Escape', async () => {
     invokeMock.mockResolvedValue(vulnerable);
     const { container, root } = await render();
-    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement;
-    expect(toggle).toBeTruthy();
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    const dialog = await openHelp(container);
+
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain('FreeType — библиотека обработки шрифтов');
+    expect(dialog.textContent).toContain('CVE-2026-23865');
+    expect(dialog.textContent).toContain('2.14.2');
+    expect(dialog.textContent).toContain('не удалённое выполнение кода');
+    expect(dialog.textContent).toContain('GitHub Advisory');
+    expect(dialog.textContent).toContain('NVD');
     await act(async () => {
-      toggle.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(container.textContent).toContain('CVE-2025-27363');
-    expect(container.textContent).toContain('Затронутые версии:');
-    expect(container.textContent).toContain('2.13.0 и ниже');
-    expect(container.textContent).not.toContain('and earlier');
-    expect(container.textContent).toContain('2.13.1');
-    expect(container.textContent).toContain('Официальный бюллетень');
+    expect(document.activeElement).toBe(dialog);
+
+    closeByEscape();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
     root.unmount();
     container.remove();
   });
 
-  it.each(['unknown', 'no_known_advisory'] as const)(
+  it('closes the modal with the footer button', async () => {
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+    const dialog = await openHelp(container);
+    const close = [...dialog.querySelectorAll('button')]
+      .find((button) => button.textContent?.trim() === 'Закрыть') as HTMLButtonElement;
+    expect(close).toBeTruthy();
+    await act(async () => {
+      close.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    root.unmount();
+    container.remove();
+  });
+
+  it('renders the same explanation in English', async () => {
+    useLanguageStore.setState({ language: 'en' });
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+    expect(container.textContent).toContain('A known font library vulnerability was found');
+    const dialog = await openHelp(container);
+    expect(dialog.textContent).toContain('FreeType is the font-processing library');
+    expect(dialog.textContent).toContain('Potential impact');
+    expect(dialog.textContent).toContain('When the risk applies');
+    root.unmount();
+    container.remove();
+  });
+
+  it.each(['unknown', 'no_known_advisory', 'not_used'] as const)(
     'does not show an unlisted/unknown %s state in the instance view',
     async (status) => {
       invokeMock.mockResolvedValue(report({ status }));
@@ -98,21 +154,40 @@ describe('FreeType security notice', () => {
     },
   );
 
-  it('uses theme variables instead of fixed colors, so both themes inherit it', async () => {
-    invokeMock.mockResolvedValue(vulnerable);
+  it('does not surface an unreadable hash as a vulnerability warning', async () => {
+    invokeMock.mockResolvedValue(report({ status: 'no_known_advisory', integrity: 'error' }));
     const { container, root } = await render();
-    expect(container.innerHTML).toContain('var(--color-warning)');
-    expect(container.innerHTML).toContain('var(--text-primary)');
+    expect(container.textContent).toBe('');
     root.unmount();
     container.remove();
   });
 
-  it('surfaces a real integrity mismatch without inventing a CVE', async () => {
-    invokeMock.mockResolvedValue(report({ integrity: 'mismatch' }));
+  it('keeps integrity and vulnerability as separate notices', async () => {
+    invokeMock.mockResolvedValue(report({
+      integrity: 'mismatch',
+      integrity_detail: 'native JAR does not match the publisher SHA-1',
+    }));
     const { container, root } = await render();
-    expect(container.textContent).toContain('Не пройдена проверка целостности библиотеки');
+    expect(container.textContent).toContain('Не пройдена проверка целостности библиотеки шрифтов');
     expect(container.textContent).not.toContain('CVE-');
+    const dialog = await openHelp(container);
+    expect(dialog.textContent).toContain('Что проверено?');
+    expect(dialog.textContent).toContain('SHA-1');
+    expect(dialog.textContent).not.toContain('CVE-');
+    expect(dialog.textContent).toContain('native JAR does not match');
     root.unmount();
     container.remove();
+  });
+
+  it('uses the shared theme classes for normal themes and Liquid Glass', async () => {
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+    expect(container.querySelector('.instance-security-notice')).toBeTruthy();
+    expect(container.querySelector('.instance-security-notice__help')).toBeTruthy();
+    root.unmount();
+    container.remove();
+    expect(
+      (document.body.innerHTML.includes('instance-security-notice')),
+    ).toBe(false);
   });
 });

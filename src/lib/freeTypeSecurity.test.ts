@@ -1,10 +1,19 @@
+// @ts-expect-error Node types are not part of the frontend TypeScript setup.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   advisoryAffectedVersionsKey,
+  advisoryConditionsKey,
+  advisoryConfidenceKey,
   advisoryDescriptionKey,
+  advisoryImpactKey,
+  advisorySeverityKey,
+  advisorySourceLabel,
   advisoryUrls,
   freeTypeNoticeKind,
+  integrityStatusKey,
   latestFixedVersion,
+  mappingSourceKey,
   type FreeTypeReport,
 } from './freeTypeSecurity';
 
@@ -18,7 +27,7 @@ function report(overrides: Partial<FreeTypeReport> = {}): FreeTypeReport {
     integrity_detail: null,
     advisories: [],
     recommendation: 'none',
-    mapping_source: 'lwjgl-release-notes',
+    mapping_source: 'lwjgl_release_notes',
     source_url: null,
     reason: null,
     ...overrides,
@@ -27,9 +36,15 @@ function report(overrides: Partial<FreeTypeReport> = {}): FreeTypeReport {
 
 const advisory = {
   id: 'CVE-2025-27363',
+  library: 'FreeType',
   affected_versions: '2.13.0 and earlier',
   fixed_version: '2.13.1',
-  url: 'https://nvd.nist.gov/vuln/detail/CVE-2025-27363',
+  severity: 'high' as const,
+  confidence: 'confirmed' as const,
+  sources: [
+    'https://www.facebook.com/security/advisories/cve-2025-27363',
+    'https://nvd.nist.gov/vuln/detail/CVE-2025-27363',
+  ],
 };
 
 describe('FreeType user-facing notice policy', () => {
@@ -81,9 +96,31 @@ describe('FreeType user-facing notice policy', () => {
 });
 
 describe('FreeType advisory details', () => {
-  it('maps CVEs to localized descriptions', () => {
+  it('maps CVEs to localized copy', () => {
     expect(advisoryDescriptionKey('CVE-2025-27363')).toBe(
       'instance_security.cve_2025_27363',
+    );
+    expect(advisoryImpactKey('CVE-2026-23865')).toBe(
+      'instance_security.freetype_impact_cve_2026_23865',
+    );
+    expect(advisoryConditionsKey('CVE-2026-23865')).toBe(
+      'instance_security.freetype_condition_cve_2026_23865',
+    );
+    expect(advisorySeverityKey('high')).toBe('instance_security.severity_high');
+    expect(advisoryConfidenceKey('confirmed')).toBe(
+      'instance_security.confidence_confirmed',
+    );
+    expect(mappingSourceKey('mojang_artifact')).toBe(
+      'instance_security.mapping_mojang',
+    );
+    expect(mappingSourceKey('lwjgl_release_notes')).toBe(
+      'instance_security.mapping_lwjgl',
+    );
+    expect(integrityStatusKey('mismatch')).toBe(
+      'instance_security.integrity_status_mismatch',
+    );
+    expect(integrityStatusKey('verified')).toBe(
+      'instance_security.integrity_status_verified',
     );
   });
 
@@ -111,12 +148,27 @@ describe('FreeType advisory details', () => {
     ).toBe('2.14.2');
   });
 
-  it('deduplicates official advisory URLs', () => {
+  it('deduplicates official advisory URLs and preserves source order', () => {
     expect(
       advisoryUrls(report({
         advisories: [advisory, { ...advisory }],
-        source_url: advisory.url,
+        source_url: advisory.sources[1],
       })),
-    ).toEqual([advisory.url]);
+    ).toEqual(advisory.sources);
+  });
+
+  it('keeps the compact notice theme-aware in normal themes and Liquid Glass', () => {
+    const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+    expect(css).toContain('.instance-security-notice');
+    expect(css).toContain('border-left: 3px solid var(--color-warning)');
+    expect(css).toContain("[data-theme='lg'] .instance-security-notice");
+    expect(css).toContain('background: var(--lg-well)');
+  });
+
+  it('labels diagnostic links without exposing raw hosts', () => {
+    expect(advisorySourceLabel('https://nvd.nist.gov/vuln/detail/CVE-2025-27363')).toBe('NVD');
+    expect(advisorySourceLabel('https://github.com/advisories/GHSA-878v-mxg6-vj8f')).toBe('GitHub Advisory');
+    expect(advisorySourceLabel('https://github.com/LWJGL/lwjgl3/releases/tag/3.3.3')).toBe('LWJGL release');
+    expect(advisorySourceLabel('https://gitlab.com/freetype/freetype/-/commit/abc')).toBe('FreeType commit');
   });
 });
