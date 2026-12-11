@@ -17,6 +17,7 @@ const SPLASH_PROBE = `(() => {
     theme: null,
     splashBg: null,
     splashAccent: null,
+    splashStart: null,
   };
   window.__splashProbe = probe;
   let timer = 0;
@@ -25,6 +26,11 @@ const SPLASH_PROBE = `(() => {
     const splash = document.getElementById('splash');
     if (splash) {
       probe.initial = true;
+      if (probe.splashStart === null) {
+        probe.splashStart = typeof window.__voidSplashStart === 'number'
+          ? window.__voidSplashStart
+          : performance.now();
+      }
       if (probe.theme === null) {
         const root = document.documentElement;
         const style = getComputedStyle(root);
@@ -91,13 +97,18 @@ test('startup splash covers first paint and leaves only after readiness', { time
       );
       const probe = await app.cdp.evaluate('window.__splashProbe');
       assert.equal(probe.initial, true, 'the splash must exist from the first document');
+      const timing = JSON.stringify({
+        startedAt: probe.startedAt,
+        splashStart: probe.splashStart,
+        removedAt: probe.removedAt,
+      });
       assert.ok(
-        probe.removedAt - probe.startedAt >= 450,
-        `the splash left too early (${probe.removedAt - probe.startedAt}ms)`,
+        probe.removedAt - probe.splashStart >= 450,
+        `the splash left too early (${probe.removedAt - probe.splashStart}ms; ${timing})`,
       );
       assert.ok(
-        probe.removedAt - probe.startedAt < 9000,
-        `the splash did not clear in time (${probe.removedAt - probe.startedAt}ms)`,
+        probe.removedAt - probe.splashStart < 9000,
+        `the splash did not clear in time (${probe.removedAt - probe.splashStart}ms; ${timing})`,
       );
       assert.equal(
         await app.cdp.evaluate("document.getElementById('splash') === null"),
