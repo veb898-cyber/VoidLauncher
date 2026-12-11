@@ -34,6 +34,10 @@ pub enum FreeTypeStatus {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FreeTypeAdvisory {
     pub id: &'static str,
+    /// Human-readable FreeType versions affected by this advisory. Kept next
+    /// to the machine range so the details panel never has to guess or derive
+    /// it from the launcher's local version list.
+    pub affected_versions: &'static str,
     /// FreeType release that contains the official fix.
     pub fixed_version: &'static str,
     pub url: &'static str,
@@ -131,6 +135,7 @@ fn advisories_for(version: &[u64]) -> Vec<FreeTypeAdvisory> {
     if version_less(version, CVE_2025_27363_FIXED) {
         advisories.push(FreeTypeAdvisory {
             id: "CVE-2025-27363",
+            affected_versions: "2.13.0 and earlier",
             fixed_version: "2.13.1",
             url: "https://nvd.nist.gov/vuln/detail/CVE-2025-27363",
         });
@@ -142,6 +147,7 @@ fn advisories_for(version: &[u64]) -> Vec<FreeTypeAdvisory> {
     {
         advisories.push(FreeTypeAdvisory {
             id: "CVE-2026-23865",
+            affected_versions: "2.13.2–2.13.3 and 2.14.0–2.14.1",
             fixed_version: "2.14.2",
             url: "https://nvd.nist.gov/vuln/detail/CVE-2026-23865",
         });
@@ -604,6 +610,14 @@ mod tests {
         assert!(ids(&[2, 13, 4]).is_empty());
         assert!(ids(&[2, 14, 2]).is_empty());
         assert!(ids(&[2, 15, 0, 3]).is_empty());
+
+        let first = advisories_for(&[2, 13, 0]);
+        assert_eq!(first[0].affected_versions, "2.13.0 and earlier");
+        let second = advisories_for(&[2, 14, 1]);
+        assert_eq!(
+            second[0].affected_versions,
+            "2.13.2–2.13.3 and 2.14.0–2.14.1"
+        );
     }
 
     #[test]
