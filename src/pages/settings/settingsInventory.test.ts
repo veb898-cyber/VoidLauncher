@@ -87,6 +87,9 @@ const config: AppConfig = {
   curseforge_api_key: '',
   elyby_skins_in_game: true,
   rooms_enabled: false,
+  check_mod_compatibility_on_install: true,
+  check_mod_compatibility_on_update: true,
+  auto_update_java: true,
 };
 
 function renderSettings(SettingsComponent: ComponentType): string {

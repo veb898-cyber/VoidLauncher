@@ -1018,6 +1018,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         instanceName,
         candidates,
         replacedFilenames: [],
+        purpose: 'install',
       });
       const validation = validateInstallCompatibility(payload);
       if (!validation.ok) throw new Error(validation.error);

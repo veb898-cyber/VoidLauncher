@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Coffee, FlaskConical, Globe, Info, Palette, ScanSearch, SlidersHorizontal } from 'lucide-react';
+import { Coffee, FlaskConical, Globe, Info, Package, Palette, ScanSearch, SlidersHorizontal } from 'lucide-react';
 import { useSettingsStore, type AppConfig } from '../stores/settingsStore';
 import { useBrowserGuardStore } from '../stores/browserGuardStore';
 import { useLanguageStore } from '../stores/languageStore';
@@ -14,6 +14,7 @@ import { useT } from '../lib/i18n';
 import { JavaSettings } from './settings/JavaSettings';
 import { AppearanceSettings } from './settings/AppearanceSettings';
 import { GeneralSettings } from './settings/GeneralSettings';
+import { ContentSettings } from './settings/ContentSettings';
 import { NetworkSettings } from './settings/NetworkSettings';
 import { DiagnosticsSettings } from './settings/DiagnosticsSettings';
 import { AboutSettings } from './settings/AboutSettings';
@@ -31,6 +32,7 @@ const CATEGORY_ICONS: Record<SettingsCategory, ReactNode> = {
   appearance: <Palette size={15} aria-hidden />,
   java: <Coffee size={15} aria-hidden />,
   network: <Globe size={15} aria-hidden />,
+  content: <Package size={15} aria-hidden />,
   experimental: <FlaskConical size={15} aria-hidden />,
   diagnostics: <ScanSearch size={15} aria-hidden />,
   about: <Info size={15} aria-hidden />,
@@ -176,6 +178,7 @@ export function Settings() {
     appearance: <AppearanceSettings />,
     java: <JavaSettings config={localConfig} updateConfig={updateConfig} />,
     network: <NetworkSettings config={localConfig} updateConfig={updateConfig} />,
+    content: <ContentSettings config={localConfig} updateConfig={updateConfig} />,
     experimental: <ExperimentalSettings config={localConfig} updateConfig={updateConfig} />,
     diagnostics: <DiagnosticsSettings />,
     about: <AboutSettings />,

@@ -125,6 +125,39 @@ fn remove_mod_enabled_disabled_twin(
     entries.remove(&twin);
 }
 
+/// Which user preference governs a compatibility review. The two switches are
+/// deliberately independent: an update must never inherit the install choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompatibilityPurpose {
+    Install,
+    Update,
+}
+
+pub(crate) fn parse_compatibility_purpose(
+    raw: Option<&str>,
+) -> Result<CompatibilityPurpose, String> {
+    match raw
+        .unwrap_or("install")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "install" => Ok(CompatibilityPurpose::Install),
+        "update" => Ok(CompatibilityPurpose::Update),
+        other => Err(format!("Unknown compatibility purpose: {other}")),
+    }
+}
+
+pub(crate) fn compatibility_check_enabled(
+    config: &AppConfig,
+    purpose: CompatibilityPurpose,
+) -> bool {
+    match purpose {
+        CompatibilityPurpose::Install => config.check_mod_compatibility_on_install,
+        CompatibilityPurpose::Update => config.check_mod_compatibility_on_update,
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallCompatibilityReport {
@@ -214,13 +247,16 @@ pub async fn cmd_analyze_install_compatibility(
     instance_name: String,
     candidates: Vec<content::PlanItem>,
     replaced_filenames: Vec<String>,
+    purpose: Option<String>,
 ) -> Result<InstallCompatibilityReport, String> {
     validate_instance_name(&instance_name)?;
     if candidates.is_empty() || candidates.len() > 128 {
         return Err("Invalid compatibility candidate batch size".to_string());
     }
     validate_replaced_filenames(&replaced_filenames)?;
+    let purpose = parse_compatibility_purpose(purpose.as_deref())?;
     let config = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let check_compatibility = compatibility_check_enabled(&config, purpose);
     let cache_dir = config.data_dir.join("compatibility-candidates");
     let cache_available = ensure_candidate_cache_dir(&config.data_dir, &cache_dir).is_ok();
     let curseforge_api_key = config.curseforge_api_key.clone();
@@ -234,7 +270,13 @@ pub async fn cmd_analyze_install_compatibility(
         materialized.push((candidate, usable_path));
     }
     tokio::task::spawn_blocking(move || {
-        analyze_install_candidates(&config, &instance_name, materialized, &replaced_filenames)
+        analyze_install_candidates_with_policy(
+            &config,
+            &instance_name,
+            materialized,
+            &replaced_filenames,
+            check_compatibility,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -496,11 +538,28 @@ fn publish_candidate_cache_file(
     Some(destination.to_path_buf())
 }
 
+#[cfg(test)]
 fn analyze_install_candidates(
     config: &AppConfig,
     instance_name: &str,
     candidates: Vec<(content::PlanItem, Result<PathBuf, CandidateMetadataIssue>)>,
     replaced_filenames: &[String],
+) -> Result<InstallCompatibilityReport, String> {
+    analyze_install_candidates_with_policy(
+        config,
+        instance_name,
+        candidates,
+        replaced_filenames,
+        true,
+    )
+}
+
+fn analyze_install_candidates_with_policy(
+    config: &AppConfig,
+    instance_name: &str,
+    candidates: Vec<(content::PlanItem, Result<PathBuf, CandidateMetadataIssue>)>,
+    replaced_filenames: &[String],
+    check_compatibility: bool,
 ) -> Result<InstallCompatibilityReport, String> {
     let instances_dir = config.instances_dir();
     let instance =
@@ -588,20 +647,32 @@ fn analyze_install_candidates(
             }),
         ));
     }
-    let report = analyze_planned_mods_replacing(
-        &instance,
-        &installed,
-        &installed_metadata,
-        &parsed,
-        &replaced,
-    );
-    let pre_install_findings = build_pre_install_findings(
-        &report,
-        &installed,
-        &installed_metadata,
-        &parsed,
-        &root_candidate_files,
-    );
+    let report = if check_compatibility {
+        analyze_planned_mods_replacing(
+            &instance,
+            &installed,
+            &installed_metadata,
+            &parsed,
+            &replaced,
+        )
+    } else {
+        CompatibilityReport {
+            complete: candidate_metadata_warnings.is_empty(),
+            files_analyzed: parsed.len(),
+            findings: Vec::new(),
+        }
+    };
+    let pre_install_findings = if check_compatibility {
+        build_pre_install_findings(
+            &report,
+            &installed,
+            &installed_metadata,
+            &parsed,
+            &root_candidate_files,
+        )
+    } else {
+        Vec::new()
+    };
     let after = mod_snapshot_fingerprint(&mods_dir)?;
     if before != after {
         return Err(
@@ -612,9 +683,10 @@ fn analyze_install_candidates(
     // old JAR without a readable descriptor). The review must only be
     // incomplete when something in the selected batch could not be checked.
     let pre_install_complete = candidate_metadata_warnings.is_empty()
-        && !pre_install_findings
-            .iter()
-            .any(|finding| finding.status == crate::compatibility::CompatibilityStatus::Unknown);
+        && (!check_compatibility
+            || !pre_install_findings.iter().any(|finding| {
+                finding.status == crate::compatibility::CompatibilityStatus::Unknown
+            }));
     Ok(InstallCompatibilityReport {
         report,
         snapshot_fingerprint: before,
@@ -2572,6 +2644,122 @@ mod tests {
             pinned_dependency_needs_fetch(None, "v-required"),
             "an unversioned installed file cannot satisfy a concrete pin"
         );
+    }
+
+    #[test]
+    fn compatibility_preferences_are_independent_and_defaults_are_safe() {
+        let mut config = AppConfig::default();
+        assert!(compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Install
+        ));
+        assert!(compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Update
+        ));
+
+        config.check_mod_compatibility_on_install = false;
+        assert!(!compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Install
+        ));
+        assert!(compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Update
+        ));
+
+        config.check_mod_compatibility_on_install = true;
+        config.check_mod_compatibility_on_update = false;
+        assert!(compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Install
+        ));
+        assert!(!compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Update
+        ));
+
+        config.check_mod_compatibility_on_install = false;
+        config.check_mod_compatibility_on_update = false;
+        assert!(!compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Install
+        ));
+        assert!(!compatibility_check_enabled(
+            &config,
+            CompatibilityPurpose::Update
+        ));
+    }
+
+    #[test]
+    fn compatibility_purpose_parser_rejects_unknown_values() {
+        assert_eq!(
+            parse_compatibility_purpose(Some("install")).unwrap(),
+            CompatibilityPurpose::Install
+        );
+        assert_eq!(
+            parse_compatibility_purpose(Some("UPDATE")).unwrap(),
+            CompatibilityPurpose::Update
+        );
+        assert_eq!(
+            parse_compatibility_purpose(None).unwrap(),
+            CompatibilityPurpose::Install,
+            "missing purpose preserves the historical install behavior"
+        );
+        assert!(parse_compatibility_purpose(Some("silent")).is_err());
+    }
+
+    #[test]
+    fn disabled_compatibility_keeps_snapshot_and_security_metadata() {
+        let (_temp, config, name, _mods) = compat_instance();
+        let jar = candidate_jar(
+            &config,
+            "compat-disabled.jar",
+            &fabric_mod_json("compat_disabled", "1.0", "Compatibility Disabled", "{}"),
+        );
+        let candidate = compat_candidate(
+            "compat_disabled",
+            "Compatibility Disabled",
+            "1.0",
+            jar,
+            true,
+        );
+        let result =
+            analyze_install_candidates_with_policy(&config, &name, vec![candidate], &[], false)
+                .expect("disabled review still produces a snapshot");
+        assert!(!result.snapshot_fingerprint.is_empty());
+        assert!(result.report.findings.is_empty());
+        assert!(result.pre_install_findings.is_empty());
+        assert!(result.pre_install_complete);
+        assert!(result.candidate_metadata_warnings.is_empty());
+    }
+
+    #[test]
+    fn disabled_compatibility_still_reports_candidate_metadata_safety_warnings() {
+        let (_temp, config, name, _mods) = compat_instance();
+        let jar = candidate_jar(
+            &config,
+            "compat-warning.jar",
+            &fabric_mod_json("compat_warning", "1.0", "Compatibility Warning", "{}"),
+        );
+        let (candidate, _) =
+            compat_candidate("compat_warning", "Compatibility Warning", "1.0", jar, true);
+        let result = analyze_install_candidates_with_policy(
+            &config,
+            &name,
+            vec![(candidate, Err(CandidateMetadataIssue::InvalidChecksum))],
+            &[],
+            false,
+        )
+        .expect("disabled compatibility still analyzes metadata");
+        assert!(!result.candidate_metadata_warnings.is_empty());
+        assert!(result.report.findings.is_empty());
+        assert!(result.pre_install_findings.is_empty());
+        assert!(
+            !result.pre_install_complete,
+            "metadata/checksum warnings must still block or require acknowledgement"
+        );
+        assert!(!result.snapshot_fingerprint.is_empty());
     }
 
     // --- Install review fixtures: real JARs analysed through the command path. ---

@@ -43,6 +43,25 @@ describe('withConfigDefaults', () => {
     ).toBe(true);
   });
 
+  it('keeps all three safety preferences enabled for a legacy payload', () => {
+    const config = withConfigDefaults(base);
+    expect(config.check_mod_compatibility_on_install).toBe(true);
+    expect(config.check_mod_compatibility_on_update).toBe(true);
+    expect(config.auto_update_java).toBe(true);
+  });
+
+  it('keeps explicit compatibility and auto-update opt-outs', () => {
+    const config = withConfigDefaults({
+      ...base,
+      check_mod_compatibility_on_install: false,
+      check_mod_compatibility_on_update: false,
+      auto_update_java: false,
+    });
+    expect(config.check_mod_compatibility_on_install).toBe(false);
+    expect(config.check_mod_compatibility_on_update).toBe(false);
+    expect(config.auto_update_java).toBe(false);
+  });
+
   it('enables proxy-only mode for a legacy config without the field', () => {
     expect(withConfigDefaults(base).proxy_only).toBe(true);
   });

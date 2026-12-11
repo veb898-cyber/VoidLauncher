@@ -1273,6 +1273,7 @@ function ContentManagerImpl({ instanceName, contentType, mcVersion, loader, onOp
         instanceName,
         candidates: request.candidates,
         replacedFilenames: request.replacedFilenames,
+        purpose: 'update',
       });
       const validation = validateInstallCompatibility(payload);
       if (!validation.ok) throw new Error(validation.error);

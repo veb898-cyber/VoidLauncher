@@ -32,6 +32,12 @@ export interface AppConfig {
   elyby_skins_in_game: boolean;
   /** Show the experimental Rooms (multiplayer over Tailscale) interface. */
   rooms_enabled: boolean;
+  /** Run the compatibility review when installing new mods. */
+  check_mod_compatibility_on_install: boolean;
+  /** Run the compatibility review when updating installed mods. */
+  check_mod_compatibility_on_update: boolean;
+  /** Update the managed Java branch before launching an instance. */
+  auto_update_java: boolean;
 }
 
 export interface JavaInstallation {

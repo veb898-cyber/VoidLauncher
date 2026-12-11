@@ -17,6 +17,7 @@ export const SETTINGS_CATEGORY_IDS = [
   'appearance',
   'java',
   'network',
+  'content',
   'experimental',
   'diagnostics',
   'about',
@@ -42,6 +43,7 @@ export const SETTINGS_CATEGORY_LABEL_KEYS: Record<SettingsCategory, MessageKey> 
   appearance: 'settings.section_appearance',
   java: 'settings.section_java_performance',
   network: 'settings.section_network',
+  content: 'settings.section_content',
   experimental: 'settings.section_experimental',
   diagnostics: 'settings.section_diagnostics',
   about: 'settings.section_about',
@@ -100,6 +102,12 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'java_path', category: 'java', kind: 'config' },
   { id: 'java_installations', category: 'java', kind: 'tool' },
   { id: 'java_downloads', category: 'java', kind: 'tool' },
+  { id: 'auto_update_java', category: 'java', kind: 'config' },
+
+  // Content — compatibility reviews for downloaded mods. These are ordinary
+  // saved preferences; they never disable checksum or archive safety checks.
+  { id: 'check_mod_compatibility_on_install', category: 'content', kind: 'config' },
+  { id: 'check_mod_compatibility_on_update', category: 'content', kind: 'config' },
 
   // Network — proxy only; Rooms networking stays experimental.
   { id: 'proxy_enabled', category: 'network', kind: 'config' },
@@ -132,6 +140,9 @@ export const SETTINGS_UI_CONFIG_KEYS = [
   'proxy_only',
   'elyby_skins_in_game',
   'rooms_enabled',
+  'check_mod_compatibility_on_install',
+  'check_mod_compatibility_on_update',
+  'auto_update_java',
 ] as const;
 
 /**
