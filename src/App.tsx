@@ -23,8 +23,13 @@ import { useBrowserGuardStore } from './stores/browserGuardStore';
 import { useJavaDownloadStore } from './stores/javaDownloadStore';
 import { useLanguageStore } from './stores/languageStore';
 import { useT } from './lib/i18n';
+import { ensureInstallerLanguage } from './lib/installerLanguage';
+import { coordinateStartupSplash } from './lib/startupSplash';
 
-const Home = lazy(() => import('./pages/Home').then(m => ({ default: m.Home })));
+const preloadHome = () => import('./pages/Home').then(m => ({ default: m.Home }));
+const homeModulePromise = preloadHome();
+
+const Home = lazy(() => homeModulePromise);
 const Login = lazy(() => import('./pages/Login').then(m => ({ default: m.Login })));
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })));
 const Terminal = lazy(() => import('./pages/Terminal').then(m => ({ default: m.Terminal })));
@@ -94,6 +99,9 @@ function App() {
       isLaunchingRef.current = s.isLaunching;
       if (!s.isLaunching) {
         setJavaSetupVisible(false);
+        // The auto-update failure is a launch-time notice. Once that launch is
+        // over it must not be shown in the modal of a later launch.
+        useJavaDownloadStore.getState().clearStaleAutoUpdateErrors();
       }
     });
 
@@ -141,14 +149,18 @@ function App() {
   }, [language]);
 
   useEffect(() => {
-    checkAuth();
-    loadConfig();
-    loadAccounts();
     const splash = document.getElementById('splash');
-    if (splash) {
-      splash.classList.add('fade-out');
-      setTimeout(() => splash.remove(), 500);
-    }
+    const readiness = Promise.allSettled([
+      homeModulePromise,
+      ensureInstallerLanguage(),
+      checkAuth(),
+      loadConfig(),
+      loadAccounts(),
+    ]);
+    return coordinateStartupSplash({
+      splashElement: splash,
+      readinessPromise: readiness,
+    });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

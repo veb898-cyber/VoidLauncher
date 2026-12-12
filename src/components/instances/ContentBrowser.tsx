@@ -1018,6 +1018,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
         instanceName,
         candidates,
         replacedFilenames: [],
+        purpose: 'install',
       });
       const validation = validateInstallCompatibility(payload);
       if (!validation.ok) throw new Error(validation.error);
@@ -1550,6 +1551,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}
               onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}
+              context="install"
             />}
           </div>
           {direct.length > 0 && (

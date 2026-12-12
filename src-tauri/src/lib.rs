@@ -448,6 +448,19 @@ pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
             events::set_app_handle(app.handle());
+            // Safety watchdog: the window starts hidden (`visible: false`) so
+            // WebView2 never flashes white before the first splash frame paints.
+            // If frontend reveal has not fired within 1.6s, show the window
+            // anyway so the app can never remain stuck invisible.
+            let show_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                if let Some(window) = show_handle.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(false) {
+                        let _ = window.show();
+                    }
+                }
+            });
             // A room persisted while Rooms was enabled must not keep a hidden
             // bridge or a temporary Tailscale hostname after the feature was
             // turned off. Tear it down in the background (Tailscale CLI calls
@@ -535,6 +548,7 @@ pub fn run() {
                 .min_inner_size(900.0, 600.0)
                 .decorations(false)
                 .center()
+                .visible(false)
                 .data_directory(webview_dir)
                 .additional_browser_args(E2E_BROWSER_ARGS)
                 .build()?;
@@ -608,6 +622,7 @@ pub fn run() {
             commands::instances::cmd_check_instance_installed,
             commands::misc::cmd_detect_system_ram,
             commands::misc::cmd_get_installer_language,
+            commands::misc::cmd_show_main_window,
             commands::heads::cmd_get_player_head,
             commands::heads::cmd_invalidate_player_head,
             commands::heads::cmd_get_player_capes,

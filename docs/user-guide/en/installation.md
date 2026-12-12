@@ -150,7 +150,7 @@ If creation is interrupted, the instance may remain in the list with **Setup inc
 
 1. Open **Home**.
 2. Select **PLAY** on the instance card, or select the main **PLAY** button. You can also open **Instances**, right-click the instance and choose **Play**.
-3. If no suitable Java runtime is installed, the launcher opens **Setting up Java** and downloads a managed 64-bit runtime. Wait for the download to finish.
+3. If no suitable Java runtime is installed, the launcher opens **Preparing Java** and downloads a managed 64-bit runtime. Wait for the download to finish.
 4. The launcher downloads any missing game files, assets or libraries.
 5. Minecraft starts.
 
@@ -166,8 +166,8 @@ The launcher can minimize or close itself after a successful game launch, depend
 
 | Settings section | What to check |
 |---|---|
-| **General** | The data directory path, **Open data folder**, game logs, **Clear Cache**, the action after game launch and notification preferences. |
-| **Java & performance** | **Memory Allocation**, the default GC preset, **Java Path**, detected Java installations and managed Java downloads. |
+| **General** | The data directory path, **Open data folder**, game logs, **Clear Cache**, the action after game launch, notification preferences and the independent mod compatibility checks for installing and updating. |
+| **Java & performance** | **Memory Allocation**, the default GC preset, **Java Path**, **Update Java before launch**, detected Java installations and managed Java downloads. |
 | **Appearance** | Language, theme, interface font and optional reduction of visual effects. Language changes apply immediately. |
 | **Network** | Proxy settings if your network requires a proxy for downloads, sign-in or updates. |
 | **Experimental** | Rooms is off by default. Leave it off unless you are testing the experimental feature. |

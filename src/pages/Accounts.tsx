@@ -504,11 +504,13 @@ export function Accounts() {
                       className={`cape-tile${!capes.some((c) => c.active) ? ' cape-tile--active' : ''}`}
                       onClick={() => handleSetCape(null)}
                       disabled={capeSaving || capesLoading}
-                      title={t('accounts.cape_none')}
+                      aria-label={t('accounts.cape_none')}
                     >
                       <span className="cape-thumb cape-thumb--none"><Ban size={18} /></span>
                       <span className="cape-alias">{t('accounts.cape_none')}</span>
                     </button>
+                    {/* Available cape names are not repeated as native title
+                        tooltips; the visible alias stays the accessible name. */}
                     {capes.map((c) => (
                       <button
                         key={c.id}
@@ -516,7 +518,7 @@ export function Accounts() {
                         className={`cape-tile${c.active ? ' cape-tile--active' : ''}`}
                         onClick={() => { if (!c.active) handleSetCape(c.id); }}
                         disabled={capeSaving || capesLoading}
-                        title={c.alias}
+                        aria-label={c.alias || t('accounts.capes_title')}
                       >
                         {c.png ? (
                           <span className="cape-thumb" style={{ backgroundImage: `url(${c.png})` }} />

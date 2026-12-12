@@ -1,7 +1,7 @@
 # Compatibility Review E2E
 
-Checked-in Windows UI tests for the ContentManager update flow and the
-Pre-update Compatibility Review.
+Checked-in Windows UI tests for the ContentManager update flow, the
+Pre-update Compatibility Review, and the startup splash lifecycle.
 
 ## Technology
 
@@ -96,6 +96,12 @@ The suite also verifies that the duplicate headline preview is hidden while the
 aggregate is expanded, and that technical details remain hidden until the second
 disclosure is opened.
 
+`e2e/startup-splash.test.mjs` reloads the real application with an instrumented
+document and verifies that the splash exists from the first document, stays for
+at least the short intro, disappears before the readiness timeout, and leaves
+the mounted UI without a splash overlay. It repeats the cycle with a normal
+theme and with Liquid Glass and checks the theme-specific splash colours.
+
 ## Local run
 
 From the repository root:
@@ -107,7 +113,7 @@ npm run test:e2e
 
 This builds `dist/`, builds the debug Tauri binary through `e2e/build.mjs`
 (with the `e2e` and `custom-protocol` features plus the empty-window config),
-and runs the Node test file.
+and runs both Node test files sequentially.
 
 To rerun after the binary is already built:
 
@@ -157,6 +163,10 @@ Success runs for scenario E also write `E1-collapsed.png`,
 ## Limitations
 
 - Windows/WebView2 only; no Linux/macOS E2E runtime is implemented.
+- The splash test verifies the DOM lifecycle inside WebView2. The native
+  window-reveal and first-frame background are verified manually against the
+  built production executable, because CDP cannot observe the OS window before
+  the page target exists.
 - The fixture provider replaces the external HTTP layer, not the analyzer,
   resolver, gate or transactional install.
 - Checksum failures retry through the production downloader, but the E2E build

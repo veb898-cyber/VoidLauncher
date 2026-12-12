@@ -120,6 +120,8 @@ The pre-install review checks the complete install plan for known dependencies, 
 - **Could not fully check compatibility** — information is missing; this does not mean the mods are incompatible;
 - **No known compatibility problems found** — the known checks passed, but this is not a runtime guarantee.
 
+Each problem is shown as a compact row with its type, the affected mods and a short description. Select the **?** button on a row to open a detailed explanation: what was found, which mods and versions are affected, why the analyzer reported it, and what can be done. Confirmed, possible and unverified results use different wording, and update reviews show the currently installed version separately from the new one. Warnings about a file that could not be verified are file problems, not confirmed mod conflicts.
+
 If a confirmed warning remains, the review offers **Continue installation despite this warning**. The warning states that the mod may fail to launch or work incorrectly. Use it only when you understand the risk.
 
 Compatibility checks have limits:
@@ -129,6 +131,15 @@ Compatibility checks have limits:
 - A mod can still conflict at runtime because of an interaction the metadata does not describe.
 - Changing the loader version or Minecraft version can invalidate a previous compatibility result.
 - The launcher does not launch the game to test the mod combination.
+
+### Compatibility check settings
+
+Open **Settings → General → Mods and compatibility** to choose the two compatibility reviews independently:
+
+- **Check compatibility when installing mods** — default on; applies to new catalog mods and their dependencies.
+- **Check compatibility when updating mods** — default on; applies when replacing an installed mod version.
+
+Turning one off does not turn off the other. Both settings apply immediately after saving. They only control compatibility findings: checksums, file integrity, safe archive extraction, path checks, metadata validation and transactional installation remain active. A metadata or checksum failure can still stop an install.
 
 Check the mod's project page and keep a backup before large changes.
 

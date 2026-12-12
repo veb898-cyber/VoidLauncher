@@ -230,6 +230,18 @@ pub struct AppConfig {
     /// normal Minecraft launches.
     #[serde(default)]
     pub rooms_enabled: bool,
+    /// Run the pre-install compatibility review for new mods. Defaults to true
+    /// for configs written before this field existed.
+    #[serde(default = "default_true")]
+    pub check_mod_compatibility_on_install: bool,
+    /// Run the pre-update compatibility review when replacing installed mods.
+    /// Independent from the install review; defaults to true.
+    #[serde(default = "default_true")]
+    pub check_mod_compatibility_on_update: bool,
+    /// Check and install the latest GA maintenance release of the managed Java
+    /// branch required by an instance before launching it. Defaults to true.
+    #[serde(default = "default_true")]
+    pub auto_update_java: bool,
 }
 
 fn default_client_id() -> String {
@@ -250,6 +262,10 @@ fn default_proxy_only() -> bool {
 
 fn default_after_launch_action() -> String {
     "do_nothing".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// CurseForge API identifier bundled with the launcher. It is the public
@@ -328,6 +344,11 @@ impl Default for AppConfig {
             // Experimental: opt-in only. The Rooms tab stays hidden until the
             // user enables it in Settings -> Experimental features.
             rooms_enabled: false,
+            // Safety checks are on for existing and fresh configs unless the
+            // user explicitly turns them off.
+            check_mod_compatibility_on_install: true,
+            check_mod_compatibility_on_update: true,
+            auto_update_java: true,
         }
     }
 }
@@ -866,6 +887,44 @@ mod tests {
             !config.rooms_enabled,
             "the experimental Rooms tab must not appear without an opt-in"
         );
+    }
+
+    #[test]
+    fn safety_preferences_default_to_true_for_legacy_configs() {
+        let legacy = serde_json::json!({
+            "data_dir": "C:\\VoidLauncher",
+            "default_memory_mb": 4096,
+            "max_memory_mb": 8192,
+            "default_jvm_args": [],
+            "java_path": null,
+            "show_snapshots": false,
+            "show_old_versions": false
+        });
+        let config: AppConfig = serde_json::from_value(legacy).expect("legacy config parses");
+        assert!(config.check_mod_compatibility_on_install);
+        assert!(config.check_mod_compatibility_on_update);
+        assert!(config.auto_update_java);
+    }
+
+    #[test]
+    fn safety_preferences_survive_save_and_load() {
+        let dir =
+            std::env::temp_dir().join(format!("vl-config-safety-prefs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = AppConfig {
+            data_dir: dir.clone(),
+            check_mod_compatibility_on_install: false,
+            check_mod_compatibility_on_update: false,
+            auto_update_java: false,
+            ..AppConfig::default()
+        };
+        config.save().unwrap();
+
+        let loaded = AppConfig::load(&dir);
+        assert!(!loaded.check_mod_compatibility_on_install);
+        assert!(!loaded.check_mod_compatibility_on_update);
+        assert!(!loaded.auto_update_java);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -31,12 +31,36 @@ pub enum FreeTypeStatus {
     NotUsed,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorySeverity {
+    High,
+    Medium,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisoryConfidence {
+    /// The range and fix are backed by a CVE/GHSA record and upstream sources.
+    Confirmed,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FreeTypeAdvisory {
     pub id: &'static str,
+    /// Library the advisory belongs to. Keeps the catalog honest if the same
+    /// checker later covers another native component.
+    pub library: &'static str,
+    /// Human-readable FreeType versions affected by this advisory. Kept next
+    /// to the machine range so the details panel never has to guess or derive
+    /// it from the launcher's local version list.
+    pub affected_versions: &'static str,
     /// FreeType release that contains the official fix.
     pub fixed_version: &'static str,
-    pub url: &'static str,
+    pub severity: AdvisorySeverity,
+    pub confidence: AdvisoryConfidence,
+    /// Primary advisory first, then supporting upstream records.
+    pub sources: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -131,8 +155,16 @@ fn advisories_for(version: &[u64]) -> Vec<FreeTypeAdvisory> {
     if version_less(version, CVE_2025_27363_FIXED) {
         advisories.push(FreeTypeAdvisory {
             id: "CVE-2025-27363",
+            library: "FreeType",
+            affected_versions: "2.13.0 and earlier",
             fixed_version: "2.13.1",
-            url: "https://nvd.nist.gov/vuln/detail/CVE-2025-27363",
+            severity: AdvisorySeverity::High,
+            confidence: AdvisoryConfidence::Confirmed,
+            sources: &[
+                "https://www.facebook.com/security/advisories/cve-2025-27363",
+                "https://nvd.nist.gov/vuln/detail/CVE-2025-27363",
+                "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
+            ],
         });
     }
     // Affected per the advisory: 2.13.2-2.13.3 and 2.14.0-2.14.1;
@@ -142,10 +174,27 @@ fn advisories_for(version: &[u64]) -> Vec<FreeTypeAdvisory> {
     {
         advisories.push(FreeTypeAdvisory {
             id: "CVE-2026-23865",
+            library: "FreeType",
+            affected_versions: "2.13.2–2.13.3 and 2.14.0–2.14.1",
             fixed_version: "2.14.2",
-            url: "https://nvd.nist.gov/vuln/detail/CVE-2026-23865",
+            severity: AdvisorySeverity::Medium,
+            confidence: AdvisoryConfidence::Confirmed,
+            sources: &[
+                "https://github.com/advisories/GHSA-878v-mxg6-vj8f",
+                "https://nvd.nist.gov/vuln/detail/CVE-2026-23865",
+                "https://www.openwall.com/lists/oss-security/2026/03/03/8",
+                "https://gitlab.com/freetype/freetype/-/commit/fc85a255849229c024c8e65f536fe1875d84841c",
+            ],
         });
     }
+    // Deliberately not in the active catalog:
+    // * CVE-2026-50811 is an out-of-bounds read in
+    //   FT_Get_Var_Design_Coordinates. No confirmed Minecraft renderer call
+    //   path to that API was found, so warning every player would overstate it.
+    // * Minecraft2Shell is a build-specific research exploit against a
+    //   Minecraft 26.3 native FreeType build, without an official Mojang/CVE
+    //   advisory. Its applicability to the supported 1.20.5-1.21.11 / 26.1-26.2
+    //   mappings is unconfirmed; only verified advisories belong here.
     advisories
 }
 
@@ -580,6 +629,10 @@ mod tests {
             freetype_for_mojang_artifact("3.4.1-mojang-2.15.0.3"),
             Some("2.15.0.3".to_string())
         );
+        assert_eq!(
+            freetype_for_mojang_artifact("3.4.3-mojang-2.15.0"),
+            Some("2.15.0".to_string())
+        );
         assert_eq!(freetype_for_mojang_artifact("3.3.3"), None);
         assert_eq!(
             freetype_for_mojang_artifact("3.4.1-mojang-not-a-version"),
@@ -604,6 +657,41 @@ mod tests {
         assert!(ids(&[2, 13, 4]).is_empty());
         assert!(ids(&[2, 14, 2]).is_empty());
         assert!(ids(&[2, 15, 0, 3]).is_empty());
+
+        let first = advisories_for(&[2, 13, 0]);
+        assert_eq!(first[0].affected_versions, "2.13.0 and earlier");
+        let second = advisories_for(&[2, 14, 1]);
+        assert_eq!(
+            second[0].affected_versions,
+            "2.13.2–2.13.3 and 2.14.0–2.14.1"
+        );
+    }
+
+    #[test]
+    fn advisory_catalog_records_provenance_and_confidence() {
+        let first = &advisories_for(&[2, 13, 0])[0];
+        assert_eq!(first.id, "CVE-2025-27363");
+        assert_eq!(first.library, "FreeType");
+        assert_eq!(first.severity, AdvisorySeverity::High);
+        assert_eq!(first.confidence, AdvisoryConfidence::Confirmed);
+        assert!(first
+            .sources
+            .iter()
+            .any(|url| url.contains("CVE-2025-27363")));
+
+        let serialized = serde_json::to_value(first).expect("advisory serializes");
+        assert_eq!(serialized["severity"], "high");
+        assert_eq!(serialized["confidence"], "confirmed");
+        assert_eq!(serialized["library"], "FreeType");
+
+        let second = &advisories_for(&[2, 13, 2])[0];
+        assert_eq!(second.id, "CVE-2026-23865");
+        assert_eq!(second.severity, AdvisorySeverity::Medium);
+        assert_eq!(second.confidence, AdvisoryConfidence::Confirmed);
+        assert!(second
+            .sources
+            .iter()
+            .any(|url| url.contains("GHSA-878v-mxg6-vj8f")));
     }
 
     #[test]
