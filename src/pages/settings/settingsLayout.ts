@@ -17,7 +17,6 @@ export const SETTINGS_CATEGORY_IDS = [
   'appearance',
   'java',
   'network',
-  'content',
   'experimental',
   'diagnostics',
   'about',
@@ -43,7 +42,6 @@ export const SETTINGS_CATEGORY_LABEL_KEYS: Record<SettingsCategory, MessageKey> 
   appearance: 'settings.section_appearance',
   java: 'settings.section_java_performance',
   network: 'settings.section_network',
-  content: 'settings.section_content',
   experimental: 'settings.section_experimental',
   diagnostics: 'settings.section_diagnostics',
   about: 'settings.section_about',
@@ -83,6 +81,8 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'data_dir', category: 'general', kind: 'action' },
   { id: 'game_logs', category: 'general', kind: 'action' },
   { id: 'clear_cache', category: 'general', kind: 'action' },
+  { id: 'check_mod_compatibility_on_install', category: 'general', kind: 'config' },
+  { id: 'check_mod_compatibility_on_update', category: 'general', kind: 'config' },
 
   // Appearance — visual identity, interface language/fonts, Liquid Glass,
   // and the optional reduction of interface effects.
@@ -103,11 +103,6 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'java_installations', category: 'java', kind: 'tool' },
   { id: 'java_downloads', category: 'java', kind: 'tool' },
   { id: 'auto_update_java', category: 'java', kind: 'config' },
-
-  // Content — compatibility reviews for downloaded mods. These are ordinary
-  // saved preferences; they never disable checksum or archive safety checks.
-  { id: 'check_mod_compatibility_on_install', category: 'content', kind: 'config' },
-  { id: 'check_mod_compatibility_on_update', category: 'content', kind: 'config' },
 
   // Network — proxy only; Rooms networking stays experimental.
   { id: 'proxy_enabled', category: 'network', kind: 'config' },

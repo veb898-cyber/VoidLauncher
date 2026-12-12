@@ -504,7 +504,7 @@ export function Accounts() {
                       className={`cape-tile${!capes.some((c) => c.active) ? ' cape-tile--active' : ''}`}
                       onClick={() => handleSetCape(null)}
                       disabled={capeSaving || capesLoading}
-                      title={t('accounts.cape_none')}
+                      aria-label={t('accounts.cape_none')}
                     >
                       <span className="cape-thumb cape-thumb--none"><Ban size={18} /></span>
                       <span className="cape-alias">{t('accounts.cape_none')}</span>

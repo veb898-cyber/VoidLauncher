@@ -411,7 +411,7 @@ export const en = {
   'instance_security.freetype_confidence_label': 'Confidence',
   'instance_security.freetype_risk_actions_title': 'What it means and how to reduce the risk',
   'instance_security.freetype_means_title': 'What does this mean for you?',
-  'instance_security.freetype_means_body': 'The affected library does not mean the computer is infected. Risk appears only when the game loads a crafted font; a normal launch without one does not trigger it. Not every resource pack is dangerous.',
+  'instance_security.freetype_means_body': 'For this vulnerability to be exploited, the program must process a specially crafted font. The presence of the affected library alone does not mean the computer is infected or that the vulnerability has already been used.',
   'instance_security.freetype_actions_title': 'How to reduce the risk',
   'instance_security.freetype_action_server_packs': 'Do not accept resource packs from unknown servers automatically; use "Ask each time" or "Always reject".',
   'instance_security.freetype_action_fonts': 'Do not install untrusted fonts or packs, and do not replace LWJGL or DLL files manually.',
@@ -628,7 +628,6 @@ export const en = {
   'settings.game_logs_open':           'Open logs folder',
 
   'settings.section_network':          'Network',
-  'settings.section_content':          'Content',
   'settings.group_content':            'Mods and compatibility',
   'settings.content_intro':            'Choose which compatibility reviews run before installing or updating mods. File integrity, checksums, archive safety and metadata checks always remain active.',
   'settings.mod_compat_install_title': 'Check compatibility when installing mods',

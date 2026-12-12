@@ -101,6 +101,9 @@ describe('FreeType security notice', () => {
     expect(dialog.textContent).toContain('FreeType — библиотека обработки шрифтов');
     expect(dialog.textContent).toContain('CVE-2026-23865');
     expect(dialog.textContent).toContain('2.14.2');
+    expect(dialog.textContent).toContain(
+      'Для эксплуатации этой уязвимости программе необходимо обработать специально подготовленный шрифт',
+    );
     expect(dialog.textContent).toContain('не удалённое выполнение кода');
     expect(dialog.textContent).toContain('GitHub Advisory');
     expect(dialog.textContent).toContain('NVD');
@@ -137,6 +140,9 @@ describe('FreeType security notice', () => {
     expect(container.textContent).toContain('A known font library vulnerability was found');
     const dialog = await openHelp(container);
     expect(dialog.textContent).toContain('FreeType is the font-processing library');
+    expect(dialog.textContent).toContain(
+      'For this vulnerability to be exploited, the program must process a specially crafted font',
+    );
     expect(dialog.textContent).toContain('Potential impact');
     expect(dialog.textContent).toContain('When the risk applies');
     root.unmount();

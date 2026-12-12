@@ -116,6 +116,16 @@ function renderSettings(SettingsComponent: ComponentType): string {
 describe('Settings inventory is backed by rendered controls', () => {
   beforeEach(() => installMinimalDom());
 
+  it('keeps mod compatibility in General and has no separate Content tab', () => {
+    expect(SETTINGS_CATEGORY_IDS).not.toContain('content');
+    for (const id of [
+      'check_mod_compatibility_on_install',
+      'check_mod_compatibility_on_update',
+    ]) {
+      expect(SETTINGS_INVENTORY.find((entry) => entry.id === id)?.category).toBe('general');
+    }
+  });
+
   it('renders every registered setting id exactly once', async () => {
     const { Settings } = await import('../Settings');
     const html = renderSettings(Settings);

@@ -414,7 +414,7 @@ export const ru: Record<string, string> = {
   'instance_security.freetype_confidence_label': 'Достоверность',
   'instance_security.freetype_risk_actions_title': 'Что это означает и как снизить риск',
   'instance_security.freetype_means_title': 'Что это означает для вас?',
-  'instance_security.freetype_means_body': 'Уязвимая библиотека не означает заражение. Риск — только если игра загрузит подготовленный шрифт; обычный запуск без него ошибку не вызывает. Не каждый ресурспак опасен.',
+  'instance_security.freetype_means_body': 'Для эксплуатации этой уязвимости программе необходимо обработать специально подготовленный шрифт. Само наличие уязвимой библиотеки не означает, что компьютер заражён или что уязвимость уже была использована.',
   'instance_security.freetype_actions_title': 'Как снизить риск',
   'instance_security.freetype_action_server_packs': 'Не принимайте ресурспаки незнакомых серверов автоматически — только «Спрашивать каждый раз» или «Отклонять всегда».',
   'instance_security.freetype_action_fonts': 'Не устанавливайте шрифты и паки из неизвестных источников; не заменяйте LWJGL/DLL вручную.',
@@ -631,7 +631,6 @@ export const ru: Record<string, string> = {
   'settings.game_logs_open':           'Открыть папку логов',
 
   'settings.section_network':          'Сеть',
-  'settings.section_content':          'Контент',
   'settings.group_content':            'Моды и совместимость',
   'settings.content_intro':            'Выберите, когда проверять совместимость модов при установке и обновлении. Проверка целостности файлов, контрольные суммы, безопасная распаковка и проверка метаданных продолжают работать всегда.',
   'settings.mod_compat_install_title': 'Проверять совместимость при установке модов',

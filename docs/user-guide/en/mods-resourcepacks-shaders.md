@@ -132,7 +132,7 @@ Compatibility checks have limits:
 
 ### Compatibility check settings
 
-Open **Settings → Content** to choose the two compatibility reviews independently:
+Open **Settings → General → Mods and compatibility** to choose the two compatibility reviews independently:
 
 - **Check compatibility when installing mods** — default on; applies to new catalog mods and their dependencies.
 - **Check compatibility when updating mods** — default on; applies when replacing an installed mod version.
