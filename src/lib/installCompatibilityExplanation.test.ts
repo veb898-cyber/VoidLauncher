@@ -55,6 +55,16 @@ function target(findingValue: PreInstallFinding): CompatibilityExplanationTarget
   return { type: 'finding', group: groupPreInstallFindings([findingValue])[0] };
 }
 
+function updateTarget(name: string, versions: string[]): CompatibilityExplanationTarget {
+  return target(finding({
+    kind: 'incompatibility',
+    reason: 'declared_incompatibility',
+    source: mod(name, 'candidate', versions),
+    related: [mod('Installed Blocker', 'installed', ['1.0'])],
+    requirement: null,
+  }));
+}
+
 function explain(
   targetValue: CompatibilityExplanationTarget,
   mode: 'install' | 'update' = 'install',
@@ -187,6 +197,57 @@ describe('compatibility explanation', () => {
     });
     expect(explanation.mods[1].roles).toEqual(['other installed mod']);
     expect(allText(explanation)).not.toContain('selected for installation');
+  });
+
+  it('matches the right update when different projects share a display name', () => {
+    const explanation = explain(
+      updateTarget('Sodium', ['0.9.4']),
+      'update',
+      [
+        { name: 'Sodium', oldVersion: '0.9.1', newVersion: '0.9.4' },
+        { name: 'Sodium', oldVersion: '0.8.0', newVersion: '0.9.5' },
+      ],
+    );
+
+    expect(explanation.mods[0]).toMatchObject({
+      name: 'Sodium',
+      versions: ['0.9.4'],
+      roles: ['new version'],
+      change: 'Currently installed: 0.9.1 → selected: 0.9.4',
+    });
+  });
+
+  it('hides the old/new pair when duplicate names and versions are ambiguous', () => {
+    const explanation = explain(
+      updateTarget('Sodium', ['0.9.4']),
+      'update',
+      [
+        { name: 'Sodium', oldVersion: '0.9.1', newVersion: '0.9.4' },
+        { name: 'Sodium', oldVersion: '0.8.0', newVersion: '0.9.4' },
+      ],
+    );
+
+    expect(explanation.mods[0].change).toBeNull();
+  });
+
+  it('hides the old/new pair when the candidate version does not match the update', () => {
+    const explanation = explain(
+      updateTarget('Sodium', ['0.9.4']),
+      'update',
+      [{ name: 'Sodium', oldVersion: '0.9.1', newVersion: '0.9.5' }],
+    );
+
+    expect(explanation.mods[0].change).toBeNull();
+  });
+
+  it('hides the old/new pair when the candidate has no known version', () => {
+    const explanation = explain(
+      updateTarget('Sodium', []),
+      'update',
+      [{ name: 'Sodium', oldVersion: '0.9.1', newVersion: '0.9.4' }],
+    );
+
+    expect(explanation.mods[0].change).toBeNull();
   });
 
   it('explains a missing dependency with a practical action', () => {

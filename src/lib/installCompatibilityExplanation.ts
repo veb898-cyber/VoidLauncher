@@ -225,13 +225,27 @@ export function metadataWarningShort(
   return t(`content.install_compat_metadata_${warning.issue}` as MessageKey);
 }
 
+/**
+ * Match a candidate to one reviewed update. The pre-install DTO exposes no
+ * project identity, so the strongest available key is the display name plus
+ * the candidate's version label (the update review passes `newVersion` as that
+ * label). If several updates share both, stay silent instead of showing a
+ * potentially wrong old/new pair.
+ */
 function findUpdate(
   name: string,
+  versions: readonly string[],
   context: CompatibilityReviewContext,
 ): CompatibilityReviewUpdate | null {
   if (context.mode !== 'update' || !context.updates) return null;
   const wanted = name.trim().toLocaleLowerCase();
-  return context.updates.find((update) => update.name.trim().toLocaleLowerCase() === wanted) ?? null;
+  if (!wanted) return null;
+  const knownVersions = new Set(versions.map((version) => version.trim()).filter(Boolean));
+  if (knownVersions.size === 0) return null;
+  const matches = context.updates.filter((update) =>
+    update.name.trim().toLocaleLowerCase() === wanted
+    && knownVersions.has(update.newVersion.trim()));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function roleLabel(
@@ -269,7 +283,7 @@ function buildMods(
 
   return [...merged.values()].map(({ name, role, versions }) => {
     const versionList = [...versions];
-    const update = role === 'candidate' ? findUpdate(name, context) : null;
+    const update = role === 'candidate' ? findUpdate(name, versionList, context) : null;
     return {
       key: JSON.stringify([role, name]),
       name,
