@@ -97,8 +97,10 @@ describe('UpdateCompatibilityReview', () => {
       }),
     });
     expect(html).toContain('A compatibility problem is possible');
-    expect(html).toContain('Sodium needs Fabric API');
-    expect(html).toContain('(0.92.0)');
+    expect(html).toContain('Compatibility with Fabric API needs checking');
+    expect(html).toContain('Sodium · Fabric API');
+    expect(html).toContain('Could not confirm that Fabric API version 0.92.0 fits.');
+    expect(html).toContain('Explain this issue: Compatibility with Fabric API needs checking');
   });
 
   it('groups repeated duplicate warnings inside the update review', () => {
@@ -125,10 +127,12 @@ describe('UpdateCompatibilityReview', () => {
       }),
     });
 
-    expect(html.match(/Internal identifier matches \(1\)/g)).toHaveLength(1);
+    expect(html.match(/>Internal identifier matches \(1\)</g)).toHaveLength(1);
+    expect(html).toContain('Explain this issue: Internal identifier matches (1)');
     expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
-    expect(html).toContain('Affected mods (3)');
-    expect(html).toContain('Technical details — 1 groups');
+    expect(html).toContain('Sodium · Mod A · Mod B');
+    expect(html).not.toContain('Technical details');
+    expect(html).not.toContain('<details');
     expect(html).not.toContain('shared_id');
     expect(html).toContain('data-status="potential"');
   });
@@ -151,7 +155,7 @@ describe('UpdateCompatibilityReview', () => {
     });
 
     expect(html).toContain('Could not fully check compatibility');
-    expect(html).not.toContain('content-compatibility-review__unknown');
+    expect(html).not.toContain('content-compatibility-review__group--unknown');
     expect(html).not.toContain('Could not verify compatibility with other mods');
   });
 

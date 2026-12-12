@@ -18,8 +18,9 @@ export interface UpdateCompatibilityReviewProps {
 
 /**
  * Update context around the shared pre-install compatibility card. The card
- * itself is reused unchanged; this header only explains which installed
- * versions are being replaced and by what.
+ * itself is reused unchanged; this header explains which installed versions are
+ * being replaced and by what, and the explicit `update` context makes the
+ * details dialog distinguish the current and new versions.
  */
 export function UpdateCompatibilityReview({
   updates,
@@ -66,6 +67,12 @@ export function UpdateCompatibilityReview({
         candidateMetadataWarnings={compatibility.candidateMetadataWarnings}
         allowConfirmedConflicts={allowConfirmedConflicts}
         onAllowConfirmedConflictsChange={onAllowConfirmedConflictsChange}
+        context="update"
+        updates={updates.map((update) => ({
+          name: update.name,
+          oldVersion: update.oldVersion,
+          newVersion: update.newVersion,
+        }))}
       />}
     </div>
 

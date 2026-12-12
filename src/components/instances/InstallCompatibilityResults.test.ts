@@ -48,24 +48,11 @@ function duplicate(
   };
 }
 
-function affectedModsBlock(html: string): string {
-  const start = html.indexOf('data-testid="duplicates-mods"');
-  if (start === -1) return '';
-  const end = html.indexOf('data-testid="duplicates-technical"', start);
-  return html.slice(start, end === -1 ? undefined : end);
-}
-
-function technicalDetailsBlock(html: string): string {
-  const start = html.indexOf('data-testid="duplicates-technical"');
-  if (start === -1) return '';
-  const end = html.indexOf('</details>', start);
-  return html.slice(start, end === -1 ? undefined : end + '</details>'.length);
-}
-
 function renderResult(
   preInstallFindings: PreInstallFinding[] = [],
   preInstallComplete = true,
   includeMetadataWarning = false,
+  context: 'install' | 'update' = 'install',
 ): string {
   useLanguageStore.setState({ language: 'en' });
   return renderToStaticMarkup(createElement(InstallCompatibilityResults, {
@@ -76,7 +63,14 @@ function renderResult(
       : [],
     allowConfirmedConflicts: false,
     onAllowConfirmedConflictsChange: () => {},
+    context,
   }));
+}
+
+function rowCount(html: string, kind?: string): number {
+  return kind
+    ? (html.match(new RegExp(`data-kind="${kind}"`, 'g')) ?? []).length
+    : (html.match(/data-testid="compat-issue"/g) ?? []).length;
 }
 
 describe('InstallCompatibilityResults', () => {
@@ -144,6 +138,7 @@ describe('InstallCompatibilityResults', () => {
       'content.install_compat_unverified_candidates',
       'content.install_compat_action_update',
       'content.install_compat_action_selected',
+      'content.install_compat_explain_issue',
     ] as const;
 
     for (const key of keys) {
@@ -170,32 +165,31 @@ describe('InstallCompatibilityResults', () => {
       }),
     ]);
 
-    expect(html.match(/data-kind="dependency"/g)).toHaveLength(1);
-    expect(html.match(/Compatibility with Mod Menu needs checking/g)).toHaveLength(1);
-    expect(html).toContain('Mod A needs Mod Menu');
-    expect(html).toContain('Mod B needs Mod Menu');
+    expect(rowCount(html)).toBe(1);
+    expect(rowCount(html, 'dependency')).toBe(1);
+    expect(html).toContain('Compatibility with Mod Menu needs checking');
+    expect(html).toContain('Mod A · Mod B · Mod Menu');
+    expect(html).toContain('Could not confirm that Mod Menu version 11.0.5 fits.');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('keeps a confirmed dependency on one compact row and keeps the override', () => {
+  it('keeps a confirmed dependency on one compact row with a single help action', () => {
     const html = renderResult([pre()]);
 
     expect(html).toContain('Incompatibility found');
     expect(html).toContain('Update Installed Library');
+    expect(html).toContain('Example Mod · Installed Library');
     expect(html).toContain('Installed Library: required &gt;= 2.0, found 2.0.');
-    expect(html.match(/Example Mod requires Installed Library/g)).toHaveLength(1);
-    expect(html.match(/Update Installed Library or choose a different version of Example Mod\./g)).toHaveLength(1);
+    expect(rowCount(html)).toBe(1);
+    expect(html.match(/data-testid="compat-details-open"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Explain this issue: Update Installed Library"');
+    expect(html).not.toContain('<details');
+    expect(html).not.toContain('example_internal_id');
+    expect(html).not.toContain('dependency_version_mismatch');
+    expect(html).not.toContain('sensitive-snapshot-hash');
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('Continue installation despite this warning');
-
-    // One collapsed row; the full explanation lives in its details.
-    expect(html.match(/data-kind="dependency"/g)).toHaveLength(1);
-    expect(html).toContain('<details class="content-compatibility-review__issue content-compatibility-review__issue--confirmed"');
-    expect(html).not.toContain('content-compatibility-review__issue--confirmed" open');
-    expect(html).not.toContain('example_internal_id');
-    expect(html).not.toContain('dependency_requirement_mismatch');
-    expect(html).not.toContain('sensitive-snapshot-hash');
   });
 
   it('does not drag unrelated participants into a dependency row', () => {
@@ -216,8 +210,8 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('A compatibility problem is possible');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
+    expect(html).toContain('Compatibility with Installed Library needs checking');
     expect(html).toContain('Could not confirm that Installed Library version 2.0 fits.');
-    expect(html).toContain('We could not confirm whether the installed version (2.0) will work.');
     expect(html).not.toContain('but 2.0 is installed');
     expect(html).not.toContain('Update Installed Library');
   });
@@ -225,12 +219,13 @@ describe('InstallCompatibilityResults', () => {
   it('keeps a clean result empty apart from the status', () => {
     const html = renderResult();
     expect(html).toContain('No known compatibility problems found');
-    expect(html).not.toContain('content-compatibility-review__issue');
-    expect(html).not.toContain('content-compatibility-review__unknown');
+    expect(html).not.toContain('content-compatibility-review__row');
+    expect(html).not.toContain('content-compatibility-review__group');
+    expect(html).not.toContain('compat-details-open');
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('aggregates repeated duplicate-ID findings into one compact entry', () => {
+  it('aggregates repeated duplicate-ID findings into one compact row', () => {
     const veinminer = mod('VeinMiner');
     const plasmo = mod('Plasmo Voice', 'installed', ['2.0']);
     const async = mod('Async', 'installed', ['1.0']);
@@ -239,73 +234,46 @@ describe('InstallCompatibilityResults', () => {
       duplicate([async, veinminer, plasmo], ['shared_id']),
       duplicate([veinminer, plasmo], ['shared_id']),
     ]);
-    const affected = affectedModsBlock(html);
-    const technical = technicalDetailsBlock(html);
 
-    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
-    expect(html.match(/Internal identifier matches \(1\)/g)).toHaveLength(1);
+    expect(html.match(/data-testid="duplicates"/g)).toHaveLength(1);
+    expect(html).toContain('Internal identifier matches (1)');
     expect(html).toContain('VeinMiner · Plasmo Voice · Async');
-    expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
-    expect(html).toContain('Affected mods (3)');
-    expect(affected.match(/VeinMiner/g)).toHaveLength(1);
-    expect(affected.match(/Plasmo Voice/g)).toHaveLength(1);
-    expect(affected.match(/Async/g)).toHaveLength(1);
-    expect(html).toContain('Technical details — 1 groups');
-    expect(technical).toContain('Group 1 · 3 mods');
-    expect(technical).toContain('VeinMiner (1.0) — selected');
-    expect(technical).toContain('Plasmo Voice (2.0) — installed');
+    expect(html).toContain('Several mods use the same internal identifiers. Launch conflicts are possible.');
+    expect(html.match(/data-testid="compat-details-open"/g)).toHaveLength(1);
+    expect(html).not.toContain('data-kind="duplicate"');
     expect(html).not.toContain('duplicate_mod_id');
     expect(html).not.toContain('shared_id');
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('keeps different duplicate identifiers as separate groups inside technical details', () => {
+  it('keeps different duplicate identifiers inside one aggregate explanation', () => {
     const html = renderResult([
       duplicate([mod('Mod A'), mod('Installed One', 'installed')], ['id_one']),
       duplicate([mod('Mod B'), mod('Installed Two', 'installed')], ['id_two']),
     ]);
-    const affected = affectedModsBlock(html);
-    const technical = technicalDetailsBlock(html);
 
-    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
-    expect(html.match(/data-kind="duplicate"/g)).toBeNull();
-    expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
-    expect(html).toContain('Affected mods (4)');
-    expect(affected).toContain('Mod A');
-    expect(affected).toContain('Installed One');
-    expect(affected).toContain('Mod B');
-    expect(affected).toContain('Installed Two');
-    expect(html).toContain('Technical details — 2 groups');
-    expect(technical).toContain('Group 1 · 2 mods');
-    expect(technical).toContain('Group 2 · 2 mods');
+    expect(html.match(/data-testid="duplicates"/g)).toHaveLength(1);
+    expect(html).toContain('Internal identifier matches (2)');
+    expect(html).toContain('Mod A · Installed One · Mod B +1');
     expect(html).not.toContain('id_one');
     expect(html).not.toContain('id_two');
   });
 
-  it('renders ten duplicate groups as one summary with all groups in technical details', () => {
+  it('renders ten duplicate groups as one summary without losing the count', () => {
     const groups = Array.from({ length: 10 }, (_, index) => duplicate([
       mod(`Mod ${index}`),
       mod(`Installed ${index}`, 'installed'),
     ], [`internal_${index}`]));
     const html = renderResult(groups);
-    const affected = affectedModsBlock(html);
-    const technical = technicalDetailsBlock(html);
 
-    expect(html.match(/data-kind="duplicate-aggregate"/g)).toHaveLength(1);
-    expect(html.match(/Internal identifier matches \(10\)/g)).toHaveLength(1);
-    expect(html).toContain('Affected mods (20)');
-    expect(html).toContain('Technical details — 10 groups');
-    expect(technical.match(/Group \d+ · 2 mods/g)).toHaveLength(10);
+    expect(html.match(/data-testid="duplicates"/g)).toHaveLength(1);
+    expect(html).toContain('Internal identifier matches (10)');
+    expect(html).toContain('+17');
     expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
     for (let index = 0; index < 10; index += 1) {
-      expect(affected).toContain(`Mod ${index}`);
-      expect(affected).toContain(`Installed ${index}`);
-      expect(technical).toContain(`Mod ${index}`);
-      expect(technical).toContain(`Installed ${index}`);
       expect(html).not.toContain(`internal_${index}`);
     }
-    expect(html).toContain('+17');
   });
 
   it('does not count repeated copies of the same duplicate group twice', () => {
@@ -316,105 +284,10 @@ describe('InstallCompatibilityResults', () => {
       duplicate(shared, ['same_id']),
       duplicate([mod('Mod C'), mod('Mod D', 'installed')], ['other_id']),
     ]);
-    const technical = technicalDetailsBlock(html);
 
-    expect(html.match(/Internal identifier matches \(2\)/g)).toHaveLength(1);
-    expect(html).toContain('Technical details — 2 groups');
-    expect(technical.match(/Group \d+ · 2 mods/g)).toHaveLength(2);
+    expect(html).toContain('Internal identifier matches (2)');
     expect(html).not.toContain('same_id');
     expect(html).not.toContain('other_id');
-  });
-
-  it('lists every participant once in the aggregate summary', () => {
-    const html = renderResult([
-      duplicate([mod('Fabric API'), mod('Sodium')], ['id_one']),
-      duplicate([mod('Fabric API'), mod('Mod Menu')], ['id_two']),
-    ]);
-    const summary = html.match(/content-compatibility-review__duplicates-summary">([\s\S]*?)<\/summary>/)?.[1] ?? '';
-
-    expect(summary.match(/Fabric API/g)).toHaveLength(1);
-    expect(summary).toContain('Fabric API · Sodium · Mod Menu');
-  });
-
-  it('lists six affected mods once even when they repeat across six groups', () => {
-    const names = ['Mod Menu', 'Fabric API', 'Sodium', 'Iris Shaders', 'ViaFabricPlus', 'Text Placeholder API'];
-    const groups = [
-      [0, 1, 2], [0, 1], [0, 1, 3], [0, 1], [0, 1, 4], [0, 1, 5],
-    ].map((indexes, groupIndex) => duplicate(
-      indexes.map((index) => mod(names[index], index === 0 ? 'candidate' : 'installed')),
-      [`internal_${groupIndex}`],
-    ));
-    const html = renderResult(groups);
-    const affected = affectedModsBlock(html);
-    const technical = technicalDetailsBlock(html);
-
-    expect(html.match(/Internal identifier matches \(6\)/g)).toHaveLength(1);
-    expect(html).toContain('Affected mods (6)');
-    for (const name of names) {
-      expect(affected.match(new RegExp(name, 'g'))).toHaveLength(1);
-    }
-    expect(html).toContain('Technical details — 6 groups');
-    expect(technical.match(/Group \d+ · \d+ mods/g)).toHaveLength(6);
-    for (const name of names) expect(technical).toContain(name);
-    expect(technical).toContain('selected');
-    expect(technical).toContain('installed');
-    expect(html.match(/Several mods use the same internal identifiers\. Launch conflicts are possible\./g)).toHaveLength(1);
-    for (let index = 0; index < 6; index += 1) expect(html).not.toContain(`internal_${index}`);
-  });
-
-  it('merges roles and versions for a mod reused in several groups', () => {
-    const html = renderResult([
-      duplicate([mod('Mod Menu', 'candidate', ['11.0.5']), mod('Fabric API')], ['first']),
-      duplicate([mod('Mod Menu', 'installed', ['11.0.4']), mod('Fabric API')], ['second']),
-    ]);
-    const affected = affectedModsBlock(html);
-
-    expect(affected).toContain('Mod Menu (11.0.5, 11.0.4) — selected, installed');
-    expect(affected.match(/Mod Menu/g)).toHaveLength(1);
-  });
-
-  it('keeps the aggregate and technical details closed by default and groups nested', () => {
-    const html = renderResult([
-      duplicate([mod('Mod A'), mod('Mod B')], ['id_one']),
-      duplicate([mod('Mod C'), mod('Mod D')], ['id_two']),
-    ]);
-    const outerStart = html.indexOf('<details class="content-compatibility-review__duplicates"');
-    const outerTag = html.slice(outerStart, html.indexOf('>', outerStart) + 1);
-    const technicalStart = html.indexOf('<details class="content-compatibility-review__duplicates-technical"');
-    const technicalTag = html.slice(technicalStart, html.indexOf('>', technicalStart) + 1);
-    const affected = affectedModsBlock(html);
-    const technical = technicalDetailsBlock(html);
-
-    expect(outerTag).not.toContain(' open');
-    expect(technicalTag).not.toContain(' open');
-    expect(affected).not.toContain('Group 1');
-    expect(technical).toContain('Group 1 · 2 mods');
-    expect(technical).toContain('Group 2 · 2 mods');
-  });
-
-  it('hides the headline name preview when the duplicate aggregate is open', () => {
-    const css = readFileSync(new URL('../../index.css', import.meta.url), 'utf8');
-    expect(css).toContain(
-      '.content-compatibility-review__duplicates[open] .content-compatibility-review__duplicates-summary .content-compatibility-review__issue-mods',
-    );
-  });
-
-  it('compacts a long participant list but keeps every name in details', () => {
-    const html = renderResult([
-      duplicate([
-        mod('Mod A'), mod('Mod B'), mod('Mod C'), mod('Mod D'), mod('Installed One', 'installed'),
-      ], ['shared']),
-    ]);
-    const affected = affectedModsBlock(html);
-
-    expect(html).toContain('Mod A · Mod B · Mod C +2');
-    expect(affected).toContain('Affected mods (5)');
-    for (const name of ['Mod A', 'Mod B', 'Mod C', 'Mod D', 'Installed One']) {
-      expect(affected.match(new RegExp(name, 'g'))).toHaveLength(1);
-    }
-    expect(html).toContain('Group 1 · 5 mods');
-    expect(html).toContain('Mod D (1.0) — selected');
-    expect(html).toContain('Installed One (1.0) — installed');
   });
 
   it('does not treat a duplicate identifier as a confirmed incompatibility', () => {
@@ -426,7 +299,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('type="checkbox"');
   });
 
-  it('keeps explicit declared incompatibilities compact but fully explained', () => {
+  it('keeps an explicit declared incompatibility compact with help and override', () => {
     const html = renderResult([pre({
       kind: 'incompatibility',
       reason: 'declared_incompatibility',
@@ -436,9 +309,12 @@ describe('InstallCompatibilityResults', () => {
     })]);
 
     expect(html).toContain('Incompatible with Mod B');
+    expect(html).toContain('Mod A · Mod B');
     expect(html).toContain('Mod A is marked as incompatible with Mod B.');
-    expect(html).toContain('Both Mod A and Mod B are selected for installation and are marked as incompatible.');
+    expect(rowCount(html, 'incompatibility')).toBe(1);
+    expect(html).toContain('aria-label="Explain this issue: Incompatible with Mod B"');
     expect(html).toContain('type="checkbox"');
+    expect(html.indexOf('Mod A · Mod B')).toBeLessThan(html.indexOf('type="checkbox"'));
   });
 
   it('shows every incompatibility target in the title and short text', () => {
@@ -452,8 +328,8 @@ describe('InstallCompatibilityResults', () => {
     })]);
 
     expect(html).toContain('Incompatible with several mods');
-    expect(html).toContain('More Culling is marked as incompatible with Sodium, Voxy.');
     expect(html).toContain('More Culling · Sodium · Voxy');
+    expect(html).toContain('More Culling is marked as incompatible with Sodium, Voxy.');
     expect(html).not.toContain('Incompatible with Sodium');
   });
 
@@ -482,8 +358,8 @@ describe('InstallCompatibilityResults', () => {
     })]);
 
     expect(html).toContain('A compatibility problem is possible');
+    expect(html).toContain('Possible incompatibility with Mod B');
     expect(html).toContain('A conflict is possible, but not confirmed.');
-    expect(html).toContain('may not work together, but this could not be confirmed');
     expect(html).not.toContain('marked as incompatible');
     expect(html).not.toContain('type="checkbox"');
   });
@@ -499,6 +375,7 @@ describe('InstallCompatibilityResults', () => {
     })]);
 
     expect(html).toContain('Loader compatibility needs checking');
+    expect(html).toContain('Selected Mod');
     expect(html).toContain('Loader support could not be confirmed.');
     expect(html).not.toContain('declares');
     expect(html).not.toContain('Fabric');
@@ -517,7 +394,6 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('Dependency information');
     expect(html).toContain('Could not determine the required dependency');
     expect(html).toContain('AsyncParticles: the mod data does not identify the required dependency.');
-    expect(html).toContain('The update stays paused until this can be resolved.');
     expect(html).not.toContain('A required mod is missing');
     expect(html).not.toContain('its name is missing');
     expect(html).not.toContain('Update ');
@@ -557,12 +433,12 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('Could not fully check compatibility');
     expect(html).not.toContain('Sodium');
-    expect(html).not.toContain('content-compatibility-review__unknown');
+    expect(html).not.toContain('content-compatibility-review__group--unknown');
     expect(html).not.toContain('>=21');
     expect(html).not.toContain('environment_version_unknown');
   });
 
-  it('shows one compact unverified summary for real cross-mod checks', () => {
+  it('shows one compact unknown row per real cross-mod check', () => {
     const html = renderResult([
       {
         status: 'unknown', kind: 'dependency', reason: 'dependency_version_unverified',
@@ -578,26 +454,33 @@ describe('InstallCompatibilityResults', () => {
       },
     ], false);
 
-    expect(html.match(/content-compatibility-review__unknown"/g)).toHaveLength(1);
+    expect(html.match(/content-compatibility-review__group--unknown/g)).toHaveLength(1);
     expect(html.match(/Could not verify compatibility with other mods/g)).toHaveLength(1);
     expect(html).toContain('Some checks could not be completed. This does not mean the mods are incompatible.');
-    expect(html.match(/Sodium/g)).toHaveLength(1); // unique affected mods
-    expect(html).toContain('Could not verify a dependency version requirement.');
+    expect(rowCount(html, 'dependency')).toBe(2);
+    expect(html).toContain('Could not check [EMF] Entity Model Features compatibility');
+    expect(html).toContain('Could not check [ETF] Entity Texture Features compatibility');
+    expect(html).toContain('The launcher could not verify whether the available version meets this requirement.');
     expect(html).not.toContain('some-range');
     expect(html).not.toContain('dependency_version_unverified');
   });
 
-  it('shows candidate file verification warnings inside collapsed additional details', () => {
+  it('shows candidate file verification warnings as metadata rows, not conflicts', () => {
     const html = renderResult([], true, true);
 
     expect(html).toContain('Could not fully check compatibility');
     expect(html).toContain('Files we could not verify (1)');
-    expect(html).toContain('Example Mod (1.0)');
+    expect(html).toContain('These are file verification problems, not confirmed conflicts between mods.');
+    expect(html).toContain('Could not verify Example Mod (1.0)');
     expect(html).toContain('Could not download and verify this file.');
+    expect(html.match(/data-testid="compat-metadata-warning"/g)).toHaveLength(1);
+    expect(html).toContain('data-status="metadata"');
     expect(html).not.toContain('No known compatibility problems found');
+    expect(html).not.toContain('Incompatibility found');
+    expect(html).not.toContain('type="checkbox"');
   });
 
-  it('shows a confirmed loader problem with the override before any details', () => {
+  it('shows a confirmed loader problem before the override', () => {
     const html = renderResult([pre({
       kind: 'loader',
       reason: 'loader_dependency_mismatch',
@@ -654,6 +537,7 @@ describe('InstallCompatibilityResults', () => {
     expect(html).not.toContain('Incompatibility found');
     expect(html).not.toContain('type="checkbox"');
     expect(html).toContain('Could not verify compatibility with other mods');
+    expect(html).toContain('Could not check [EMF] Entity Model Features compatibility');
     expect(html).not.toContain('not-a-range');
   });
 
@@ -672,9 +556,9 @@ describe('InstallCompatibilityResults', () => {
 
     expect(html).toContain('A compatibility problem is possible');
     expect(html).toContain('Internal identifier matches (1)');
-    expect(html).not.toContain('content-compatibility-review__unknown');
+    expect(html).not.toContain('content-compatibility-review__group--unknown');
     expect(html).not.toContain('Could not verify compatibility with other mods');
-    expect(html.match(/Not Enough Animations/g)).toHaveLength(3); // summary + affected list + technical group
+    expect(html.match(/Not Enough Animations/g)).toHaveLength(1);
     expect(html).not.toContain('Incompatibility found');
   });
 
@@ -699,12 +583,13 @@ describe('InstallCompatibilityResults', () => {
       }),
     ]);
 
-    expect(html).toContain('Mod A requires Mod B');
-    expect(html).toContain('Mod C needs Mod D');
-    expect(html).toContain('Choose compatible versions of both mods.');
+    expect(html).toContain('Update Mod B');
+    expect(html).toContain('Incompatible dependency version');
+    expect(html).toContain('Mod B: required &gt;= 3, found 2.');
+    expect(html).toContain('Mod D: required &gt;= 4, selected 2.');
     expect(html).not.toContain('Mod A requires Mod D');
     expect(html).not.toContain('Mod C requires Mod B');
-    expect(html.match(/data-kind="dependency"/g)).toHaveLength(2);
+    expect(rowCount(html, 'dependency')).toBe(2);
   });
 
   it('keeps confirmed and unknown checks side by side without promoting the unknown result', () => {
@@ -723,5 +608,26 @@ describe('InstallCompatibilityResults', () => {
     expect(html).toContain('Could not verify compatibility with other mods');
     expect(html).toContain('[EMF] Entity Model Features');
     expect(html).not.toContain('dependency_version_unverified');
+  });
+
+  it('uses one shared modal instance and no inline disclosure rows', () => {
+    const source = readFileSync(new URL('./InstallCompatibilityResults.tsx', import.meta.url), 'utf8');
+    expect(source.match(/<CompatibilityFindingModal/g)).toHaveLength(1);
+    expect(source).not.toContain('<details');
+    expect(source).not.toContain('IssueDetails');
+  });
+
+  it('marks update reviews with the explicit update context', () => {
+    const html = renderResult([pre({
+      kind: 'incompatibility',
+      reason: 'declared_incompatibility',
+      source: mod('Mod A'),
+      related: [mod('Mod B')],
+      requirement: null,
+    })], true, false, 'update');
+
+    expect(html).toContain('Incompatibility found');
+    expect(html).toContain('aria-label="Explain this issue: Incompatible with Mod B"');
+    expect(html).toContain('data-status="confirmed"');
   });
 });

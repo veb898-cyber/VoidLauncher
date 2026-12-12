@@ -2,7 +2,7 @@ import type { PreInstallFinding, PreInstallMod } from './installCompatibilityCon
 import { getInstallFindingPolicy } from './installCompatibilityPolicy';
 
 export interface PresentedCompatibilityFinding {
-  /** Stable presentation key; also keeps `<details>` open state across renders. */
+  /** Stable presentation key; keeps one compact row tied to the same problem across renders. */
   id: string;
   presentationStatus: PreInstallFinding['status'];
   kind: PreInstallFinding['kind'];

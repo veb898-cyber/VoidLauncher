@@ -1551,6 +1551,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               candidateMetadataWarnings={installCompatibility.candidateMetadataWarnings}
               allowConfirmedConflicts={allowConfirmedConflicts}
               onAllowConfirmedConflictsChange={setAllowConfirmedConflicts}
+              context="install"
             />}
           </div>
           {direct.length > 0 && (

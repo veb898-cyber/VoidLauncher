@@ -120,6 +120,8 @@ The pre-install review checks the complete install plan for known dependencies, 
 - **Could not fully check compatibility** — information is missing; this does not mean the mods are incompatible;
 - **No known compatibility problems found** — the known checks passed, but this is not a runtime guarantee.
 
+Each problem is shown as a compact row with its type, the affected mods and a short description. Select the **?** button on a row to open a detailed explanation: what was found, which mods and versions are affected, why the analyzer reported it, and what can be done. Confirmed, possible and unverified results use different wording, and update reviews show the currently installed version separately from the new one. Warnings about a file that could not be verified are file problems, not confirmed mod conflicts.
+
 If a confirmed warning remains, the review offers **Continue installation despite this warning**. The warning states that the mod may fail to launch or work incorrectly. Use it only when you understand the risk.
 
 Compatibility checks have limits:

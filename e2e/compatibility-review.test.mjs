@@ -98,6 +98,72 @@ function assertNoStaging(modsDir) {
   assert.ok(!readdirSync(modsDir).some((name) => name.endsWith('.part')));
 }
 
+async function openFirstFindingDetails(cdp) {
+  await cdp.clickTestId('compat-details-open');
+  await cdp.waitForTestId('compatibility-finding-modal', 10000);
+  await cdp.waitFor(
+    `(() => {
+      const el = document.querySelector('[data-testid="compatibility-finding-modal"]')?.closest('.modal');
+      return !!el && getComputedStyle(el).opacity === '1';
+    })()`,
+    5000,
+    'compatibility details animation to settle',
+  );
+  return cdp.evaluate(
+    `(() => {
+      const dialogs = [...document.querySelectorAll('[role="dialog"][aria-modal="true"]')];
+      return dialogs[dialogs.length - 1]?.innerText ?? '';
+    })()`,
+  );
+}
+
+async function pressEscape(cdp) {
+  const event = {
+    key: 'Escape',
+    code: 'Escape',
+    windowsVirtualKeyCode: 27,
+    nativeVirtualKeyCode: 27,
+  };
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...event });
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+}
+
+async function waitForFindingModalClosed(cdp) {
+  await cdp.waitFor(
+    `!document.querySelector('[data-testid="compatibility-finding-modal"]')`,
+    10000,
+    'compatibility details to close',
+  );
+}
+
+async function setInputValue(cdp, selector, value) {
+  return cdp.evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    if (!input) return null;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return input.value;
+  })()`);
+}
+
+async function setPreviewTheme(cdp, theme) {
+  await cdp.evaluate(`(() => {
+    document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)});
+    document.documentElement.setAttribute('data-lg-realistic', '1');
+  })()`);
+  // Let the theme transition settle before the screenshot.
+  await cdp.evaluate(`new Promise((resolve) => setTimeout(() => resolve(true), 250))`);
+}
+
+async function captureThemeScreenshots(cdp, artifactDir, stem) {
+  for (const theme of ['ember', 'lg']) {
+    await setPreviewTheme(cdp, theme);
+    await cdp.screenshot(join(artifactDir, `${stem}-${theme}.png`));
+  }
+  await setPreviewTheme(cdp, 'standard');
+}
+
 test('A: compatible update replaces the old jar and sidecar', { timeout: 120000 }, async () => {
   const scenario = await createScenario({ name: 'E2E A Compatible', artifactName: 'A-compatible' });
   const oldBytes = fabricJar(modDescriptor({ id: 'e2e_a', version: '1.0.0', name: 'E2E A' }));
@@ -186,6 +252,26 @@ test('B: confirmed conflict blocks update until override', { timeout: 120000 }, 
     );
     const issueText = await cdp.text('[data-testid="compat-issue"]');
     assert.match(issueText, /E2E Blocker/);
+    const details = await openFirstFindingDetails(cdp);
+    assert.match(details, /What was found\?/);
+    assert.match(details, /Which mods are affected\?/);
+    assert.match(details, /Why did this happen\?/);
+    assert.match(details, /What can be done\?/);
+    assert.match(details, /Update review/);
+    assert.match(details, /E2E Blocker/);
+    assert.match(details, /E2E B/);
+    assert.match(details, /Currently installed: 1\.0\.0 → selected: 2\.0\.0/);
+    assert.match(details, /new version/);
+    assert.match(details, /other installed mod/);
+    await cdp.screenshot(join(scenario.artifactDir, 'B1-details.png'));
+    await captureThemeScreenshots(cdp, scenario.artifactDir, 'B1-details');
+    await pressEscape(cdp);
+    await waitForFindingModalClosed(cdp);
+    assert.equal(
+      await cdp.evaluate(`!!document.querySelector('[data-testid="compat-override"]')`),
+      true,
+      'override stays available after closing the explanation',
+    );
     const applyDisabled = await cdp.evaluate(
       `document.querySelector('[data-testid="update-review-apply"]')?.disabled`,
     );
@@ -393,7 +479,7 @@ test('D: stale snapshot stops the batch and preserves the old mod', { timeout: 1
   });
 });
 
-test('E: six duplicate-ID groups aggregate into one disclosure', { timeout: 120000 }, async () => {
+test('E: six duplicate-ID groups aggregate into one explanation', { timeout: 120000 }, async () => {
   const scenario = await createScenario({ name: 'E2E E Duplicates', artifactName: 'E-duplicates' });
   const oldRoot = fabricJar(modDescriptor({ id: 'e2e_dup_root', version: '1.0.0', name: 'E2E Duplicate Root' }));
   const nested = Array.from({ length: 6 }, (_, index) => ({
@@ -437,59 +523,40 @@ test('E: six duplicate-ID groups aggregate into one disclosure', { timeout: 1200
       1,
       'one duplicate-ID aggregate',
     );
-    await cdp.waitFor(
-      `document.querySelector('[data-testid="duplicates"]')?.open === false`,
-      5000,
-      'duplicates collapsed',
-    );
-    const summaryText = await cdp.text('[data-testid="duplicates-summary"]');
-    assert.match(summaryText, /\(6\)/);
+    const reviewText = await cdp.text('[data-testid="duplicates"]');
+    assert.match(reviewText, /\(6\)/);
+    assert.match(reviewText, /E2E Duplicate Root/);
+    assert.doesNotMatch(reviewText, /E2E Dup 4/);
     assert.equal(await cdp.evaluate(
       `document.querySelectorAll('[data-testid="compat-issue"][data-kind="duplicate"]').length`,
     ), 0);
-    const groupCount = await cdp.evaluate(
-      `document.querySelectorAll('[data-testid="duplicate-group"]').length`,
-    );
-    assert.equal(groupCount, 6);
-    assert.equal(await cdp.visible('[data-testid="duplicate-group"]'), false);
-    assert.equal(await cdp.visible('[data-testid="duplicates-technical"] .content-compatibility-review__duplicates-groups'), false);
-    await cdp.screenshot(join(scenario.artifactDir, 'E1-collapsed.png'));
+    await cdp.screenshot(join(scenario.artifactDir, 'E1-review.png'));
 
-    await cdp.clickTestId('duplicates-summary');
-    await cdp.waitFor(`document.querySelector('[data-testid="duplicates"]')?.open === true`, 5000, 'duplicates expanded');
-    assert.equal(await cdp.visible('[data-testid="duplicates-mods"]'), true);
-    assert.equal(await cdp.visible('[data-testid="duplicate-group"]'), false);
-    const summaryNames = await cdp.evaluate(
-      `(() => { const el = document.querySelector('[data-testid="duplicates-summary"] .content-compatibility-review__issue-mods'); return el ? getComputedStyle(el).display : null; })()`,
-    );
-    assert.equal(summaryNames, 'none', 'headline names hidden after expansion');
-    const affectedText = await cdp.text('[data-testid="duplicates-mods"]');
+    const details = await openFirstFindingDetails(cdp);
+    assert.match(details, /Internal identifier matches \(6\)/);
+    assert.match(details, /What was found\?/);
+    assert.match(details, /Which mods are affected\?/);
+    assert.match(details, /Why did this happen\?/);
+    assert.match(details, /What can be done\?/);
+    assert.match(details, /The selected or installed mods declare the same internal identifier/);
+    assert.match(details, /This explanation combines 6 groups of matching identifiers/);
+    assert.match(details, /new version/);
+    assert.match(details, /other installed mod/);
+    assert.match(details, /1\.0\.0/);
+    assert.match(details, /2\.0\.0/);
     for (const name of ['E2E Duplicate Root', 'E2E Dup 1', 'E2E Dup 2', 'E2E Dup 3', 'E2E Dup 4', 'E2E Dup 5', 'E2E Dup 6']) {
-      assert.equal((affectedText.match(new RegExp(name, 'g')) ?? []).length, 1, `${name} once`);
+      assert.equal((details.match(new RegExp(name, 'g')) ?? []).length, 1, `${name} once`);
     }
-    assert.equal(await cdp.visible('[data-testid="duplicates-technical"] .content-compatibility-review__duplicates-groups'), false);
-    await cdp.screenshot(join(scenario.artifactDir, 'E2-collapsed-technical.png'));
+    assert.doesNotMatch(details, /dup_[1-6]/);
+    await cdp.screenshot(join(scenario.artifactDir, 'E2-details.png'));
 
-    await cdp.clickSelector('[data-testid="duplicates-technical"] > summary');
-    await cdp.waitFor(
-      `document.querySelector('[data-testid="duplicates-technical"]')?.open === true`,
-      5000,
-      'technical details expanded',
-    );
-    assert.equal(await cdp.visible('[data-testid="duplicate-group"]'), true);
-    const technicalText = await cdp.text('[data-testid="duplicates-technical"]');
-    for (let n = 1; n <= 6; n += 1) {
-      assert.match(technicalText, new RegExp(`E2E Dup ${n}`));
-    }
-    assert.match(technicalText, /selected/);
-    assert.match(technicalText, /installed/);
-    assert.match(technicalText, /1\.0\.0/);
-    assert.doesNotMatch(technicalText, /dup_[1-6]/);
-    await cdp.screenshot(join(scenario.artifactDir, 'E3-technical.png'));
+    await cdp.clickTestId('compatibility-finding-close');
+    await waitForFindingModalClosed(cdp);
     assert.equal(await cdp.evaluate(`!!document.querySelector('[data-testid="compat-override"]')`), false);
     assert.equal(await cdp.evaluate(
       `document.querySelector('[data-testid="compatibility-review"]')?.dataset.status`,
     ), 'potential');
+    await cdp.screenshot(join(scenario.artifactDir, 'E3-review-closed.png'));
     await cdp.clickTestId('update-review-cancel');
     await cdp.waitFor(`!document.querySelector('[data-testid="update-review"]')`, 10000, 'review closed');
   });
@@ -636,5 +703,126 @@ test('G2: sidecar publication failure rolls back the old jar and metadata', { ti
       'old sidecar unchanged',
     );
     assertNoStaging(instance.modsDir);
+  });
+});
+
+test('H: install review opens the shared explanation for a confirmed conflict', { timeout: 150000 }, async () => {
+  const scenario = await createScenario({ name: 'E2E H Install', artifactName: 'H-install' });
+  const blockerBytes = fabricJar(modDescriptor({
+    id: 'e2e_h_blocker', version: '1.0.0', name: 'E2E H Blocker',
+    breaks: { e2e_h_new: '*' },
+  }));
+  const candidateBytes = fabricJar(modDescriptor({
+    id: 'e2e_h_new', version: '2.0.0', name: 'E2E H New',
+  }));
+  const candidateFile = scenario.provider.addFile('e2e-h-new-2.0.0.jar', candidateBytes);
+  scenario.provider.version({
+    id: 'e2e_h_new_2',
+    projectId: 'e2e_h_new',
+    name: 'E2E H New',
+    versionNumber: '2.0.0',
+    file: candidateFile,
+  });
+  writeInstance(scenario.dataDir, {
+    name: scenario.instanceName,
+    mods: [{
+      filename: 'e2e-h-blocker-1.0.0.jar',
+      bytes: blockerBytes,
+      projectId: 'e2e_h_blocker',
+      projectName: 'E2E H Blocker',
+      versionId: 'e2e_h_blocker_1',
+      versionNumber: '1.0.0',
+    }],
+  });
+
+  await withApp(scenario, async (app) => {
+    const { cdp } = app;
+    await openInstance(cdp, scenario.instanceName);
+    await cdp.clickByText('button', 'Download mods');
+    await cdp.waitForSelector('input[aria-label="Search mods..."]', 15000);
+    await setInputValue(cdp, 'input[aria-label="Search mods..."]', 'E2E H New');
+    await cdp.clickByText('button', 'Find');
+    await cdp.waitFor(
+      `document.body.innerText.includes('E2E H New')`,
+      20000,
+      'install search result',
+    );
+    await cdp.clickByText('.content-list-row button', 'Add');
+    await cdp.waitForSelector('.selection-bar', 10000);
+    await cdp.waitFor(
+      `document.querySelector('.selection-bar button:last-child')?.disabled === false`,
+      15000,
+      'install confirm to become available',
+    );
+    await cdp.clickByText('.selection-bar button', 'Confirm');
+    await cdp.waitFor(
+      `document.querySelector('[data-testid="compatibility-review"]')?.dataset.status === 'confirmed'`,
+      60000,
+      'confirmed install conflict',
+    );
+    const review = await cdp.text('[data-testid="compatibility-review"]');
+    assert.match(review, /E2E H Blocker/);
+    assert.match(review, /E2E H New/);
+    assert.match(review, /Incompatibility found/);
+    await cdp.screenshot(join(scenario.artifactDir, 'H1-review.png'));
+
+    const details = await openFirstFindingDetails(cdp);
+    assert.match(details, /Installation review/);
+    assert.match(details, /What was found\?/);
+    assert.match(details, /Which mods are affected\?/);
+    assert.match(details, /Why did this happen\?/);
+    assert.match(details, /What can be done\?/);
+    assert.match(details, /E2E H Blocker/);
+    assert.match(details, /E2E H New/);
+    assert.match(details, /installed in the instance/);
+    assert.match(details, /selected for installation/);
+    assert.match(details, /1\.0\.0/);
+    await cdp.screenshot(join(scenario.artifactDir, 'H2-details.png'));
+    await captureThemeScreenshots(cdp, scenario.artifactDir, 'H2-details');
+
+    // Focus trap: Tab from the dialog root moves to the close button and stays
+    // inside the topmost dialog.
+    const tabEvent = {
+      key: 'Tab',
+      code: 'Tab',
+      windowsVirtualKeyCode: 9,
+      nativeVirtualKeyCode: 9,
+    };
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...tabEvent });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...tabEvent });
+    assert.equal(
+      await cdp.evaluate(`(() => {
+        const dialogs = [...document.querySelectorAll('[role="dialog"][aria-modal="true"]')];
+        return dialogs[dialogs.length - 1]?.contains(document.activeElement) ?? false;
+      })()`),
+      true,
+      'keyboard focus stays inside the details dialog',
+    );
+
+    await cdp.clickTestId('compatibility-finding-close');
+    await waitForFindingModalClosed(cdp);
+    assert.equal(
+      await cdp.evaluate(`document.activeElement?.getAttribute('data-testid')`),
+      'compat-details-open',
+      'focus returns to the details button',
+    );
+    assert.equal(
+      await cdp.evaluate(`!!document.querySelector('[data-testid="compat-override"]')`),
+      true,
+      'install override remains available',
+    );
+    assert.equal(
+      await cdp.evaluate(
+        `document.querySelector('[data-testid="compatibility-review"]')?.dataset.status`,
+      ),
+      'confirmed',
+    );
+    await cdp.screenshot(join(scenario.artifactDir, 'H3-review-closed.png'));
+    await cdp.clickByText('.content-confirm button', 'Back');
+    await cdp.waitFor(
+      `!document.querySelector('[data-testid="compatibility-review"]')`,
+      10000,
+      'install review to close',
+    );
   });
 });
