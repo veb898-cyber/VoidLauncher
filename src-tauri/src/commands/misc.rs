@@ -381,10 +381,16 @@ fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
 /// link-local / unspecified / broadcast / multicast / reserved address is
 /// rejected — this is the SSRF hard-line predicate.
 ///
-/// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`) and IPv4-compatible
-/// forms (`::127.0.0.1`) are unwrapped to their embedded IPv4 and judged by
-/// IPv4 rules, so a private IPv4 smuggled through the IPv6 namespace cannot
-/// bypass the guard. The well-known NAT64 prefix is decoded the same way.
+/// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`), legacy IPv4-compatible
+/// forms (`::127.0.0.1`) and the well-known NAT64 prefix are unwrapped to their
+/// embedded IPv4 and judged by IPv4 rules, so a private IPv4 smuggled through
+/// the IPv6 namespace cannot bypass the guard. Those representations are
+/// handled before the Global Unicast check because they intentionally live
+/// outside `2000::/3`.
+///
+/// Every remaining IPv6 destination must belong to the IANA Global Unicast
+/// block `2000::/3`. The special-purpose denylist is still applied inside that
+/// block: membership in Global Unicast alone is not a safety guarantee.
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     if let std::net::IpAddr::V6(v6) = ip {
         // IPv4-mapped addresses (`::ffff:0:0/96`) and the legacy
@@ -405,6 +411,12 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
         }
         if let Some(v4) = nat64_well_known_ipv4(&v6) {
             return is_public_ip(std::net::IpAddr::V4(v4));
+        }
+        // Ordinary IPv6 destinations must be inside the IANA Global Unicast
+        // block `2000::/3`. IPv4-mapped, IPv4-compatible and NAT64 forms were
+        // handled above because they intentionally fall outside this range.
+        if !ipv6_in(&v6, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
+            return false;
         }
         if is_v6_reserved(&v6) {
             return false;
@@ -770,6 +782,10 @@ mod page_asset_tests {
             validate_page_asset_addrs(&[public_v6(), "64:ff9b::a9fe:a9fe".parse().unwrap(),])
                 .is_err()
         );
+        // A public IPv4 answer must not make a forbidden IPv6 answer usable.
+        assert!(validate_page_asset_addrs(&[public_v4(), "1::1".parse().unwrap()]).is_err());
+        // IPv6 answers outside Global Unicast poison the whole validated set.
+        assert!(validate_page_asset_addrs(&[public_v6(), "fe00::1".parse().unwrap()]).is_err());
     }
 
     #[test]
@@ -1733,6 +1749,39 @@ mod ssrf_tests {
     }
 
     #[test]
+    fn ipv6_only_global_unicast_range_is_allowed() {
+        // Outside `2000::/3`, even when no special-purpose entry matches.
+        // `::1` is additionally an IPv4-compatible form handled earlier.
+        assert!(!is_public_ip(v6("::1")));
+        assert!(!is_public_ip(v6("1::1")));
+        assert!(!is_public_ip(v6("1000::1")));
+        assert!(!is_public_ip(v6("1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("4000::1")));
+        assert!(!is_public_ip(v6("5fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("6000::1")));
+        assert!(!is_public_ip(v6("5f00::1")));
+        assert!(!is_public_ip(v6("fe00::1")));
+        assert!(!is_public_ip(v6("fec0::1")));
+
+        // Inside `2000::/3`, but still subject to every special-purpose and
+        // local-address check below.
+        assert!(is_public_ip(v6("2000::1"))); // start of Global Unicast
+        assert!(is_public_ip(v6("2606:4700:4700::1111")));
+        assert!(is_public_ip(v6("2a00:1450:4001:812::200e")));
+        assert!(is_public_ip(v6("2001:4860:4860::8888")));
+        assert!(is_public_ip(v6("2620:4f:8000::1"))); // AS112
+
+        // Last address before 4000::/3, outside the 3fff::/20 documentation
+        // block. It is allowed by the denylist, not merely by Global Unicast.
+        assert!(is_public_ip(v6("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+
+        // Denylist entries inside Global Unicast stay refused.
+        assert!(!is_public_ip(v6("2001:db8::1")));
+        assert!(!is_public_ip(v6("2002::1")));
+        assert!(!is_public_ip(v6("3fff::1")));
+    }
+
+    #[test]
     fn ipv6_translation_prefixes_follow_ipv4_policy() {
         // Well-known NAT64 prefix carries an IPv4 destination. Private,
         // loopback and reserved IPv4 must not become public via NAT64.
@@ -1749,8 +1798,8 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("64:ff9b:1:ffff:ffff:ffff:ffff:ffff")));
         assert!(!is_public_ip(v6("64:ff9b:0:1::1")));
         assert!(!is_public_ip(v6("64:ff9b:2::1")));
-        // Not the well-known translation space.
-        assert!(is_public_ip(v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Not the well-known translation space and outside Global Unicast.
+        assert!(!is_public_ip(v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff")));
     }
 
     #[test]
@@ -1759,8 +1808,9 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("100::ffff:ffff:ffff:ffff")));
         assert!(!is_public_ip(v6("100:0:0:1::1")));
         assert!(!is_public_ip(v6("100:0:0:1:ffff:ffff:ffff:ffff")));
-        // 100:0:0:2::/64 is not the discard or dummy prefix.
-        assert!(is_public_ip(v6("100:0:0:2::1")));
+        // 100:0:0:2::/64 is not the discard or dummy prefix, but it is
+        // outside Global Unicast and is still refused.
+        assert!(!is_public_ip(v6("100:0:0:2::1")));
     }
 
     #[test]
@@ -1803,10 +1853,12 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(is_public_ip(v6("3fff:1000::1")));
 
-        assert!(is_public_ip(v6("5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // 5f00::/16 is a special-purpose SRv6 block. Its neighbours are
+        // outside Global Unicast and are refused by the positive range check.
+        assert!(!is_public_ip(v6("5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(!is_public_ip(v6("5f00::1")));
         assert!(!is_public_ip(v6("5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
-        assert!(is_public_ip(v6("5f01::1")));
+        assert!(!is_public_ip(v6("5f01::1")));
     }
 
     // ==================== IPv4-mapped / IPv4-compatible IPv6 ====================
