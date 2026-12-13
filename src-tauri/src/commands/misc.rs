@@ -273,11 +273,13 @@ fn validate_page_asset_url_object(url: &reqwest::Url) -> Result<(), String> {
 }
 
 fn validate_page_asset_url(raw: &str) -> Result<reqwest::Url, String> {
+    // Check the raw input, not the trimmed form: a control character at
+    // either edge is still an ambiguous URL source.
+    reject_ambiguous_url_text(raw)?;
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("URL is empty".to_string());
     }
-    reject_ambiguous_url_text(raw)?;
     let url = reqwest::Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
     validate_page_asset_url_object(&url)?;
     Ok(url)
@@ -426,11 +428,11 @@ async fn resolve_page_asset_target(
 /// joining so a backslash/control character cannot be normalised away by the
 /// URL crate before it reaches the request.
 fn page_asset_redirect(current: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    reject_ambiguous_url_text(location)?;
     let location = location.trim();
     if location.is_empty() {
         return Err("Empty redirect location".to_string());
     }
-    reject_ambiguous_url_text(location)?;
     let next = current
         .join(location)
         .map_err(|_| "Invalid redirect location".to_string())?;
