@@ -377,6 +377,84 @@ fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
         || ipv6_in(v6, [0x5f00, 0, 0, 0, 0, 0, 0, 0], 16) // SRv6 SIDs
 }
 
+/// IANA IPv6 Global Unicast Address Space allocations with status `ALLOCATED`.
+///
+/// Source: <https://www.iana.org/assignments/ipv6-unicast-address-assignments/>
+/// Registry last updated: 2025-10-10.
+///
+/// The table lists blocks allocated to the RIRs and IETF/IANA. It does not mean
+/// that every individual address inside a block is assigned to an end host,
+/// routable or safe. This list is used only to reject address space that IANA
+/// has not allocated and keeps reserved for future allocation.
+///
+/// Update this list only after re-checking the CSV:
+/// <https://www.iana.org/assignments/ipv6-unicast-address-assignments/ipv6-unicast-address-assignments.csv>
+/// Include rows with `Status = ALLOCATED` only; `RESERVED` rows must stay out.
+/// The special-purpose denylist in [`is_v6_reserved`] still applies on top.
+const IANA_ALLOCATED_GLOBAL_UNICAST_V6: &[([u16; 8], u8)] = &[
+    // 2001::/16
+    ([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 23), // 2001::/23
+    ([0x2001, 0x0200, 0, 0, 0, 0, 0, 0], 23), // 2001:200::/23
+    ([0x2001, 0x0400, 0, 0, 0, 0, 0, 0], 23), // 2001:400::/23
+    ([0x2001, 0x0600, 0, 0, 0, 0, 0, 0], 23), // 2001:600::/23
+    ([0x2001, 0x0800, 0, 0, 0, 0, 0, 0], 22), // 2001:800::/22
+    ([0x2001, 0x0c00, 0, 0, 0, 0, 0, 0], 23), // 2001:c00::/23
+    ([0x2001, 0x0e00, 0, 0, 0, 0, 0, 0], 23), // 2001:e00::/23
+    ([0x2001, 0x1200, 0, 0, 0, 0, 0, 0], 23), // 2001:1200::/23
+    ([0x2001, 0x1400, 0, 0, 0, 0, 0, 0], 22), // 2001:1400::/22
+    ([0x2001, 0x1800, 0, 0, 0, 0, 0, 0], 23), // 2001:1800::/23
+    ([0x2001, 0x1a00, 0, 0, 0, 0, 0, 0], 23), // 2001:1a00::/23
+    ([0x2001, 0x1c00, 0, 0, 0, 0, 0, 0], 22), // 2001:1c00::/22
+    ([0x2001, 0x2000, 0, 0, 0, 0, 0, 0], 19), // 2001:2000::/19
+    ([0x2001, 0x4000, 0, 0, 0, 0, 0, 0], 23), // 2001:4000::/23
+    ([0x2001, 0x4200, 0, 0, 0, 0, 0, 0], 23), // 2001:4200::/23
+    ([0x2001, 0x4400, 0, 0, 0, 0, 0, 0], 23), // 2001:4400::/23
+    ([0x2001, 0x4600, 0, 0, 0, 0, 0, 0], 23), // 2001:4600::/23
+    ([0x2001, 0x4800, 0, 0, 0, 0, 0, 0], 23), // 2001:4800::/23
+    ([0x2001, 0x4a00, 0, 0, 0, 0, 0, 0], 23), // 2001:4a00::/23
+    ([0x2001, 0x4c00, 0, 0, 0, 0, 0, 0], 23), // 2001:4c00::/23
+    ([0x2001, 0x5000, 0, 0, 0, 0, 0, 0], 20), // 2001:5000::/20
+    ([0x2001, 0x8000, 0, 0, 0, 0, 0, 0], 19), // 2001:8000::/19
+    ([0x2001, 0xa000, 0, 0, 0, 0, 0, 0], 20), // 2001:a000::/20
+    ([0x2001, 0xb000, 0, 0, 0, 0, 0, 0], 20), // 2001:b000::/20
+    // 2002::/16 and 2003::/16
+    ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16), // 2002::/16 (6to4, still denylisted)
+    ([0x2003, 0, 0, 0, 0, 0, 0, 0], 18), // 2003::/18
+    // 2400::/12 .. 2c00::/12
+    ([0x2400, 0, 0, 0, 0, 0, 0, 0], 12), // 2400::/12
+    ([0x2410, 0, 0, 0, 0, 0, 0, 0], 12), // 2410::/12
+    ([0x2600, 0, 0, 0, 0, 0, 0, 0], 12), // 2600::/12
+    ([0x2610, 0, 0, 0, 0, 0, 0, 0], 23), // 2610::/23
+    ([0x2620, 0, 0, 0, 0, 0, 0, 0], 23), // 2620::/23
+    ([0x2630, 0, 0, 0, 0, 0, 0, 0], 12), // 2630::/12
+    ([0x2800, 0, 0, 0, 0, 0, 0, 0], 12), // 2800::/12
+    ([0x2a00, 0, 0, 0, 0, 0, 0, 0], 12), // 2a00::/12
+    ([0x2a10, 0, 0, 0, 0, 0, 0, 0], 12), // 2a10::/12
+    ([0x2c00, 0, 0, 0, 0, 0, 0, 0], 12), // 2c00::/12
+];
+
+/// AS112 direct-delegation block `2620:4f:8000::/48`.
+///
+/// This is an IANA special-purpose globally reachable allocation, not a row in
+/// the RIR allocation table above (`2620::/23` ends at `2620:1ff:...`). The
+/// existing page-asset policy allowed it, so it is kept as a narrow explicit
+/// exception. Update only after re-checking the special-purpose registry.
+const IANA_AS112_GLOBAL_UNICAST_V6: ([u16; 8], u8) = ([0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0], 48);
+
+/// True when `v6` belongs to an IANA Global Unicast allocation with status
+/// `ALLOCATED`, or to the previously allowed AS112 special-purpose block.
+///
+/// `ALLOCATED` means the block has been assigned to an RIR/IETF; it does not
+/// prove that an individual address is registered, routable or safe. Callers
+/// must still apply [`is_v6_reserved`].
+fn is_iana_allocated_global_unicast(v6: &std::net::Ipv6Addr) -> bool {
+    let (as112_network, as112_prefix) = IANA_AS112_GLOBAL_UNICAST_V6;
+    ipv6_in(v6, as112_network, as112_prefix)
+        || IANA_ALLOCATED_GLOBAL_UNICAST_V6
+            .iter()
+            .any(|(network, prefix)| ipv6_in(v6, *network, *prefix))
+}
+
 /// True when `ip` is a routable public address. Every private / loopback /
 /// link-local / unspecified / broadcast / multicast / reserved address is
 /// rejected — this is the SSRF hard-line predicate.
@@ -389,8 +467,10 @@ fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
 /// outside `2000::/3`.
 ///
 /// Every remaining IPv6 destination must belong to the IANA Global Unicast
-/// block `2000::/3`. The special-purpose denylist is still applied inside that
-/// block: membership in Global Unicast alone is not a safety guarantee.
+/// block `2000::/3` and to at least one `ALLOCATED` range. Unlisted space is
+/// reserved by IANA for future allocation. The special-purpose denylist is
+/// still applied inside allocated space: neither membership test is a safety
+/// guarantee.
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     if let std::net::IpAddr::V6(v6) = ip {
         // IPv4-mapped addresses (`::ffff:0:0/96`) and the legacy
@@ -416,6 +496,12 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
         // block `2000::/3`. IPv4-mapped, IPv4-compatible and NAT64 forms were
         // handled above because they intentionally fall outside this range.
         if !ipv6_in(&v6, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
+            return false;
+        }
+        // `2000::/3` contains large ranges that IANA has not allocated and
+        // keeps reserved. Only blocks listed as ALLOCATED are ordinary public
+        // destinations; the denylist is applied afterwards.
+        if !is_iana_allocated_global_unicast(&v6) {
             return false;
         }
         if is_v6_reserved(&v6) {
@@ -786,6 +872,18 @@ mod page_asset_tests {
         assert!(validate_page_asset_addrs(&[public_v4(), "1::1".parse().unwrap()]).is_err());
         // IPv6 answers outside Global Unicast poison the whole validated set.
         assert!(validate_page_asset_addrs(&[public_v6(), "fe00::1".parse().unwrap()]).is_err());
+        // Global Unicast but IANA-unallocated space is also refused.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2000::1".parse().unwrap()]).is_err());
+        assert!(validate_page_asset_addrs(&[
+            public_v6(),
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+        ])
+        .is_err());
+        // An ALLOCATED range that the special-purpose denylist blocks is
+        // still refused as part of a DNS answer set.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2001:db8::1".parse().unwrap()]).is_err());
+        // A fully valid allocated mix remains accepted.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2001:200::1".parse().unwrap(),]).is_ok());
     }
 
     #[test]
@@ -1560,13 +1658,16 @@ mod open_folder_tests {
 
 #[cfg(test)]
 mod ssrf_tests {
-    use super::is_public_ip;
+    use super::{is_iana_allocated_global_unicast, is_public_ip};
     use std::net::IpAddr;
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
     }
     fn v6(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+    fn v6_addr(s: &str) -> std::net::Ipv6Addr {
         s.parse().unwrap()
     }
 
@@ -1749,7 +1850,7 @@ mod ssrf_tests {
     }
 
     #[test]
-    fn ipv6_only_global_unicast_range_is_allowed() {
+    fn ipv6_outside_global_unicast_is_refused() {
         // Outside `2000::/3`, even when no special-purpose entry matches.
         // `::1` is additionally an IPv4-compatible form handled earlier.
         assert!(!is_public_ip(v6("::1")));
@@ -1763,22 +1864,240 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("fe00::1")));
         assert!(!is_public_ip(v6("fec0::1")));
 
-        // Inside `2000::/3`, but still subject to every special-purpose and
-        // local-address check below.
-        assert!(is_public_ip(v6("2000::1"))); // start of Global Unicast
-        assert!(is_public_ip(v6("2606:4700:4700::1111")));
-        assert!(is_public_ip(v6("2a00:1450:4001:812::200e")));
-        assert!(is_public_ip(v6("2001:4860:4860::8888")));
-        assert!(is_public_ip(v6("2620:4f:8000::1"))); // AS112
+        // Global Unicast membership alone is not sufficient: IANA-unallocated
+        // space inside 2000::/3 is reserved for future allocation.
+        assert!(!is_public_ip(v6("2000::1")));
+        assert!(!is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("3ffe::1")));
+        assert!(!is_public_ip(v6("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+    }
 
-        // Last address before 4000::/3, outside the 3fff::/20 documentation
-        // block. It is allowed by the denylist, not merely by Global Unicast.
-        assert!(is_public_ip(v6("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+    #[test]
+    fn ipv6_iana_allocated_range_is_required() {
+        // IANA RESERVED rows and gaps between ALLOCATED rows.
+        for rejected in [
+            "2d00::1",
+            "2e00::1",
+            "3000::1",
+            "3e00::1",
+            "3f00::1",
+            "2000::1",
+            "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3ffe::1",
+            "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff::1",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:1000::1", // between 2001:e00::/23 and 2001:1200::/23
+            "2001:4e00::1", // between 2001:4c00::/23 and 2001:5000::/20
+            "2003:4000::1", // after 2003::/18
+            "2610:200::1",  // after 2610::/23, before 2620::/23
+            "2a20::1",      // after 2a10::/12
+            "2c10::1",      // after 2c00::/12
+        ] {
+            assert!(
+                !is_public_ip(v6(rejected)),
+                "{rejected} must not be treated as public"
+            );
+        }
 
-        // Denylist entries inside Global Unicast stay refused.
-        assert!(!is_public_ip(v6("2001:db8::1")));
-        assert!(!is_public_ip(v6("2002::1")));
-        assert!(!is_public_ip(v6("3fff::1")));
+        // Representative addresses from real ALLOCATED rows that also pass
+        // the special-purpose denylist.
+        for allowed in [
+            "2001:200::1",
+            "2001:400::1",
+            "2001:600::1",
+            "2001:800::1",
+            "2003::1",
+            "2400::1",
+            "2410::1",
+            "2600::1",
+            "2610::1",
+            "2620::1",
+            "2630::1",
+            "2800::1",
+            "2a00::1",
+            "2a10::1",
+            "2c00::1",
+        ] {
+            assert!(
+                is_public_ip(v6(allowed)),
+                "{allowed} must be treated as public"
+            );
+        }
+
+        // ALLOCATED rows that the existing denylist still refuses.
+        assert!(!is_public_ip(v6("2001::1"))); // 2001::/23
+        assert!(!is_public_ip(v6("2001:db8::1"))); // documentation in 2001:c00::/23
+        assert!(!is_public_ip(v6("2002::1"))); // 6to4
+
+        // AS112 is an IANA special-purpose allocation and stays allowed.
+        assert!(is_public_ip(v6("2620:4f:8000::1")));
+    }
+
+    #[test]
+    fn iana_allocated_global_unicast_matches_registry() {
+        // One representative address for every ALLOCATED row in the
+        // 2025-10-10 IANA CSV (36 rows, including 2001::/23 and 2002::/16).
+        for allowed in [
+            "2001::1",
+            "2001:200::1",
+            "2001:400::1",
+            "2001:600::1",
+            "2001:800::1",
+            "2001:c00::1",
+            "2001:e00::1",
+            "2001:1200::1",
+            "2001:1400::1",
+            "2001:1800::1",
+            "2001:1a00::1",
+            "2001:1c00::1",
+            "2001:2000::1",
+            "2001:4000::1",
+            "2001:4200::1",
+            "2001:4400::1",
+            "2001:4600::1",
+            "2001:4800::1",
+            "2001:4a00::1",
+            "2001:4c00::1",
+            "2001:5000::1",
+            "2001:8000::1",
+            "2001:a000::1",
+            "2001:b000::1",
+            "2002::1",
+            "2003::1",
+            "2400::1",
+            "2410::1",
+            "2600::1",
+            "2610::1",
+            "2620::1",
+            "2630::1",
+            "2800::1",
+            "2a00::1",
+            "2a10::1",
+            "2c00::1",
+        ] {
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(allowed)),
+                "{allowed} must match an IANA ALLOCATED prefix"
+            );
+        }
+
+        // RESERVED rows and unlisted space are not allocated.
+        for rejected in [
+            "2000::1",
+            "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:1000::1",
+            "2001:4e00::1",
+            "2003:4000::1",
+            "23ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2610:200::1",
+            "2640::1",
+            "2810::1",
+            "2a20::1",
+            "2c10::1",
+            "2d00::1",
+            "2e00::1",
+            "3000::1",
+            "3800::1",
+            "3c00::1",
+            "3e00::1",
+            "3f00::1",
+            "3f80::1",
+            "3fc0::1",
+            "3fe0::1",
+            "3ff0::1",
+            "3ff8::1",
+            "3ffc::1",
+            "3ffe::1",
+            "3fff::1",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(
+                !is_iana_allocated_global_unicast(&v6_addr(rejected)),
+                "{rejected} must not match an IANA ALLOCATED prefix"
+            );
+        }
+
+        // The narrow special-purpose exception is documented separately.
+        assert!(is_iana_allocated_global_unicast(&v6_addr(
+            "2620:4f:8000::1"
+        )));
+    }
+
+    #[test]
+    fn iana_allocated_prefix_boundaries_are_exact() {
+        // (first, last, before, after, before_allocated, after_allocated).
+        // Neighbours are checked against the whole table: a neighbour may
+        // belong to another ALLOCATED row.
+        for (first, last, before, after, before_allocated, after_allocated) in [
+            (
+                "2001:200::",
+                "2001:3ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2001:400::",
+                true,
+                true,
+            ),
+            (
+                "2003::",
+                "2003:3fff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2003:4000::",
+                true,
+                false,
+            ),
+            (
+                "2400::",
+                "240f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "23ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2410::",
+                false,
+                true,
+            ),
+            (
+                "2610::",
+                "2610:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "260f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2610:200::",
+                true,
+                false,
+            ),
+            (
+                "2a10::",
+                "2a1f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2a0f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2a20::",
+                true,
+                false,
+            ),
+            (
+                "2c00::",
+                "2c0f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2bff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2c10::",
+                false,
+                false,
+            ),
+        ] {
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(first)),
+                "{first} is the first address of an ALLOCATED prefix"
+            );
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(last)),
+                "{last} is the last address of an ALLOCATED prefix"
+            );
+            assert_eq!(
+                is_iana_allocated_global_unicast(&v6_addr(before)),
+                before_allocated,
+                "{before} allocation status"
+            );
+            assert_eq!(
+                is_iana_allocated_global_unicast(&v6_addr(after)),
+                after_allocated,
+                "{after} allocation status"
+            );
+        }
     }
 
     #[test]
@@ -1830,8 +2149,8 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("2001:db8::1")));
         assert!(!is_public_ip(v6("2001::1")));
         assert!(!is_public_ip(v6("2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff")));
-        // Outside the /23.
-        assert!(is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Outside the /23 but not allocated by IANA.
+        assert!(!is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(is_public_ip(v6("2001:200::1")));
         assert!(is_public_ip(v6("2001:4860:4860::8888")));
     }
@@ -1841,17 +2160,20 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("2002::1")));
         assert!(!is_public_ip(v6("2002:c0a8:0101::1")));
         assert!(!is_public_ip(v6("2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
-        // Neighbouring 2001:ffff and 2003:: are not 6to4.
-        assert!(is_public_ip(v6("2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // 2001:ffff is not 6to4 but is outside every IANA allocation;
+        // 2003:: is inside the ALLOCATED 2003::/18 block.
+        assert!(!is_public_ip(v6("2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(is_public_ip(v6("2003::1")));
     }
 
     #[test]
     fn ipv6_documentation_and_srv6_sid_boundaries() {
-        assert!(is_public_ip(v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // 3ffe::/16 is RESERVED and 3fff::/20 is documentation.
+        assert!(!is_public_ip(v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
         assert!(!is_public_ip(v6("3fff::1")));
         assert!(!is_public_ip(v6("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff")));
-        assert!(is_public_ip(v6("3fff:1000::1")));
+        // Outside the documentation /20 but still unallocated in the IANA table.
+        assert!(!is_public_ip(v6("3fff:1000::1")));
 
         // 5f00::/16 is a special-purpose SRv6 block. Its neighbours are
         // outside Global Unicast and are refused by the positive range check.
