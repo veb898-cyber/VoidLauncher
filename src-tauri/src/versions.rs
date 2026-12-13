@@ -3,7 +3,7 @@ use crate::import::check_safe_remote_path;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Version manifest from Mojang
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1403,10 +1403,39 @@ fn natives_staging_dir(natives_dir: &Path) -> PathBuf {
     parent.join(format!(".natives-staging-{}", unique_suffix()))
 }
 
+/// Serialize the commit phase for one natives directory.
+///
+/// Staging extraction is caller-private and can stay parallel. The commit
+/// phase replaces files, removes stale entries and writes the manifest; those
+/// steps are one transaction for a given directory and must not interleave.
+/// Different Minecraft versions have different keys and still prepare in
+/// parallel. The launcher is a single process (enforced by `single_instance`),
+/// so a process-wide map is sufficient; no cross-process file lock is needed.
+type NativesCommitLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
+
+fn natives_commit_lock(natives_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<NativesCommitLocks> = OnceLock::new();
+    // The directory exists by the time this is called (commit creates it).
+    // Canonicalization gives the same key for equivalent paths; fall back to
+    // the supplied path when the filesystem cannot resolve it yet.
+    let key = std::fs::canonicalize(natives_dir).unwrap_or_else(|_| natives_dir.to_path_buf());
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Weak entries keep the map bounded by operations currently in flight.
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(|lock| lock.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// Recognize launcher-owned transitory files (native install temps, manifest
-/// temps). Concurrent preparations always leave some behind mid-flight, and a
-/// stale sweep must never consider them launcher-owned garbage to delete:
-/// that deletes the file another caller is about to rename.
+/// temps). An interrupted preparation may leave these behind, so a stale sweep
+/// must never consider them launcher-owned garbage to delete.
 fn is_launcher_temp_file(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     name.starts_with('.') && name.ends_with(".tmp") && name.contains(".voidlauncher-")
@@ -1487,8 +1516,9 @@ fn write_natives_manifest(natives_dir: &Path, files: &[String]) -> Result<()> {
             e
         ))
     })?;
-    // Concurrent preparations write the same manifest path; the same
-    // delete-pending race applies, so use the shared retrying replacement.
+    // The manifest replacement stays atomic. A destination left delete-pending
+    // by an interrupted earlier operation is retried briefly by the shared
+    // replacement helper.
     replace_file_with_retry(
         &temporary,
         &manifest,
@@ -1637,15 +1667,17 @@ fn files_equal(left: &Path, right: &Path) -> bool {
 }
 
 /// How many attempts a preflight write-open makes when the destination is
-/// transiently delete-pending by a concurrent preparer.
+/// transiently delete-pending (for example, after an interrupted earlier
+/// replacement). The commit phase itself is serialized per directory, so this
+/// is only additional handling for states left by a crash or an external tool.
 const PENDING_OPEN_ATTEMPTS: usize = 8;
 
 /// Replace `destination` with `temporary` atomically. Windows cannot rename
-/// over an entry that is still delete-pending, so a collision with a
-/// concurrent preparer needs another attempt after the entry settles; a
-/// destination that is genuinely locked (a running game) keeps failing every
-/// attempt and is reported by `on_locked`, otherwise `on_rename` reports a
-/// rename that fails even after the destination was dropped.
+/// over an entry that is still delete-pending, so a destination left in that
+/// state needs another attempt after the entry settles; a destination that is
+/// genuinely locked (a running game) keeps failing every attempt and is
+/// reported by `on_locked`, otherwise `on_rename` reports a rename that fails
+/// even after the destination was dropped.
 fn replace_file_with_retry<FLocked, FRename>(
     temporary: &Path,
     destination: &Path,
@@ -1742,6 +1774,18 @@ fn prune_empty_native_dirs(path: &Path, natives_dir: &Path) {
 /// on the first run after an upgrade, the existing directory) owns them.
 fn commit_natives(staging: &Path, natives_dir: &Path, desired: &[String]) -> Result<()> {
     std::fs::create_dir_all(natives_dir)?;
+    // Every check and mutation below (preflight, installs, stale removal,
+    // manifest) must be one atomic transaction per directory. Without this,
+    // one preparer can observe another's delete-pending DLL as "exists but is
+    // not a regular file", or write a manifest that no longer matches the
+    // files that won the race.
+    let commit_lock = natives_commit_lock(natives_dir);
+    let _commit_guard = commit_lock.lock().map_err(|_| {
+        LauncherError::Version(format!(
+            "Native preparation lock for {} is poisoned",
+            natives_dir.display()
+        ))
+    })?;
 
     // Before touching anything, prove that every file we would replace is
     // writable. A DLL loaded by another running instance fails here instead of
@@ -1753,9 +1797,9 @@ fn commit_natives(staging: &Path, natives_dir: &Path, desired: &[String]) -> Res
             if files_equal(&source, &destination) {
                 continue;
             }
-            // A concurrent preparer between its remove and its rename leaves
-            // the destination delete-pending for a moment; a write-open then
-            // fails transiently. Retry briefly instead of reporting a lock.
+            // A destination left delete-pending by an interrupted earlier
+            // replace can fail a write-open transiently. Retry briefly instead
+            // of reporting a lock.
             let mut last_denied: Option<std::io::Error> = None;
             let mut writable = false;
             for attempt in 0..PENDING_OPEN_ATTEMPTS {
@@ -1885,6 +1929,32 @@ pub fn extract_natives(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natives_commit_lock_is_per_directory_not_global() {
+        let root = std::env::temp_dir().join(format!("vl-native-lock-{}", unique_suffix()));
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).expect("create first natives dir");
+        std::fs::create_dir_all(&second).expect("create second natives dir");
+
+        let first_a = natives_commit_lock(&first);
+        let first_b = natives_commit_lock(&first);
+        let second_lock = natives_commit_lock(&second);
+        assert!(
+            Arc::ptr_eq(&first_a, &first_b),
+            "the same natives directory must share one commit lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&first_a, &second_lock),
+            "different versions must not share a global native commit lock"
+        );
+
+        drop(first_a);
+        drop(first_b);
+        drop(second_lock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn library_with_natives(natives: &str) -> Library {
         Library {
