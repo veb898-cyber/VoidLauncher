@@ -361,7 +361,8 @@ fn nat64_well_known_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> 
 /// - `2002::/16` (6to4) is refused as a whole. It is a deprecated relay
 ///   mechanism, the registry does not mark it globally reachable, and
 ///   accepting it would require trusting relay behavior for embedded IPv4.
-/// - `2620:4f:8000::/48` (AS112) is globally reachable and is not blocked.
+/// - `2620:4f:8000::/48` (AS112) is globally reachable special-purpose space
+///   inside the `2620::/23` allocation and is not blocked.
 /// - `64:ff9b::/96` is decoded and its IPv4 is checked with the IPv4 policy.
 ///   Every other address in the enclosing `64:ff9b::/32` translation space is
 ///   refused: `64:ff9b:1::/48` is local-use with no single embedded-IPv4
@@ -435,14 +436,20 @@ const IANA_ALLOCATED_GLOBAL_UNICAST_V6: &[([u16; 8], u8)] = &[
 
 /// AS112 direct-delegation block `2620:4f:8000::/48`.
 ///
-/// This is an IANA special-purpose globally reachable allocation, not a row in
-/// the RIR allocation table above (`2620::/23` ends at `2620:1ff:...`). The
-/// existing page-asset policy allowed it, so it is kept as a narrow explicit
-/// exception. Update only after re-checking the special-purpose registry.
+/// `2620:4f:8000::/48` is a globally reachable IANA special-purpose
+/// allocation. It is contained within the broader RIR allocation
+/// `2620::/23`, so the corresponding `ALLOCATED` row already covers it. The
+/// explicit constant documents and preserves the intended AS112 policy
+/// independently of the broader allocation list. Update only after re-checking
+/// the special-purpose registry.
 const IANA_AS112_GLOBAL_UNICAST_V6: ([u16; 8], u8) = ([0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0], 48);
 
 /// True when `v6` belongs to an IANA Global Unicast allocation with status
-/// `ALLOCATED`, or to the previously allowed AS112 special-purpose block.
+/// `ALLOCATED`, or to the explicitly preserved AS112 special-purpose block.
+///
+/// AS112 `2620:4f:8000::/48` is contained within `2620::/23`, so the
+/// `ALLOCATED` check already accepts it. The explicit branch documents and
+/// preserves the intended AS112 policy independently of the broader RIR row.
 ///
 /// `ALLOCATED` means the block has been assigned to an RIR/IETF; it does not
 /// prove that an individual address is registered, routable or safe. Callers
