@@ -19,7 +19,7 @@ cargo test --test launch_known_issues -- --nocapture
 | KI-2 | A corrupt native archive was silently skipped. | Reading or extracting a required native archive now fails preparation with the library name, archive path and stage; no partial set is installed. |
 | KI-3 | `versions::native_classifier` replaced `${arch}` with the literal `64`. | Native selection now receives an explicit `TargetArch`; `${arch}` maps to `32`/`64`/`arm64` for x86/x86_64/ARM64 and is not resolved at all for an unknown target. Legacy plain classifiers are used as-is. |
 | KI-4 | Mojang `arm64` argument rules never matched (`aarch64` was compared with `arm64`). | OS/arch rules and native selection share the same `TargetArch` mapping, so `x86`, `x86_64` and `arm64` match exactly. |
-| KI-6 | Concurrent native preparation of the same version collided on Windows: a `rename` between two preparers hit a delete-pending destination (`os error 5`), a leftover install temp could be swept as a stale native and pull its directory out from under another preparer, and a delete-pending destination failed the preflight write-open. | `install_native_file` and the manifest write share a short retrying atomic replacement (no locks); launcher `.voidlauncher-*.tmp` files are exempt from the stale sweep and from the "our files" listing; the preflight write-open retries transient permission errors briefly instead of reporting a lock. Locked and read-only destinations still fail with their path (KI-1 semantics unchanged). |
+| KI-6 | Concurrent native preparation of the same version collided on Windows: a `rename` between two preparers hit a delete-pending destination (`os error 5`), a leftover install temp could be swept as a stale native and pull its directory out from under another preparer, and a delete-pending destination failed the preflight write-open. CI later exposed a second interleaving where one preparer observed another's delete-pending DLL as "exists but is not a regular file". | The commit phase (preflight, installs, stale removal and manifest) is serialized by a process-wide lock keyed by the canonical `natives` directory. Different versions keep separate locks and still prepare in parallel. The retrying atomic replacement and temp-file exemptions remain as defence for interrupted operations. Locked and read-only destinations still fail with their path (KI-1 semantics unchanged). |
 
 KI-5 (`${classpath}` inside loader JVM arguments) was fixed in M2: the
 placeholder receives the final composed classpath, and any unresolved `${...}`
@@ -98,35 +98,44 @@ Findings:
 ## A4 audit: concurrent native preparation (M4)
 
 `extract_natives` was audited for two simultaneous calls targeting the same
-`versions/<id>/natives`, plus the manifest and staging interactions. Found and
-fixed (see KI-6), deliberately without adding locks:
+`versions/<id>/natives`, plus the manifest and staging interactions. The first
+round used retries and temp-file exemptions without a lock; Windows CI later
+showed that those mitigations were not sufficient for the preflight check. The
+commit phase is now serialized per canonical `natives` directory, while staging
+extraction and different versions remain parallel.
 
 1. **Replace race**: thread A between its `remove_file` and `rename` leaves the
    destination delete-pending; thread B's `rename` then fails with `os error 5`.
-   Fixed by a short bounded retry around the atomic replacement, shared by the
-   native install and the manifest write.
+   Fixed by serializing commits for the directory; the short bounded retry
+   around the atomic replacement remains for interrupted operations.
 2. **Temp sweep race**: during a first preparation (no manifest yet) the
    fallback "what is ours" listing includes other methods' in-flight
    `.voidlauncher-*.tmp` files; a stale sweep could delete them (and, after
    removing files from a subdirectory like `nested/`, even drop that
    directory) right under another preparer. Fixed by exempting
-   `.voidlauncher-*.tmp` names from both the sweep and the listing.
-3. **Preflight race**: the preflight write-open can hit a same-moment
-   delete-pending destination and misreport a genuine lock. Fixed by a short
-   retry on transient permission errors; truly locked or read-only files still
-   fail with their path.
+   `.voidlauncher-*.tmp` names from both the sweep and the listing; commits are
+   also serialized now.
+3. **Preflight race**: the preflight write-open/`is_file()` check can hit a
+   same-moment delete-pending destination and misreport a genuine lock or a
+   non-regular path. Fixed by serializing the whole preflight/install/cleanup/
+   manifest transaction; the short retry remains for a crash-left delete-pending
+   entry. Truly locked or read-only files still fail with their path.
 
-Deterministic regression test:
+Deterministic regression tests:
 `concurrent_native_preparation_of_the_same_version_converges` (4 threads
-released through one shared barrier, two consecutive builds): all callers
-succeed, no staging leftovers, final listing is exactly the desired set with
-the current build's bytes, and the manifest matches the extracted set.
+released through one shared barrier, two consecutive builds),
+`concurrent_native_preparation_with_different_contents_converges` (8 threads,
+20 rounds, two complete builds, mixed-content assertion),
+`different_versions_prepare_natives_concurrently` (two directories keep their
+own builds), and
+`failed_concurrent_extraction_does_not_corrupt_successful_preparation`
+(a corrupt caller cannot partially publish over a successful one). All assert
+no staging leftovers, an exact final file set and a manifest matching it.
 
-Residual, accepted risk (no fix, self-healing): with *different* native sets in
-flight (the version changed between two simultaneous launches), one call may
-observe a partially replaced directory; the next launch's complete staging and
-manifest sync brings the directory to the current set. A game already running
-keeps KI-1's "locked file must not be silently replaced" behaviour.
+Residual behaviour: with different native sets in flight, the serialized commit
+order decides which complete set wins; the directory and manifest always belong
+to one caller. A game already running keeps KI-1's "locked file must not be
+silently replaced" behaviour.
 
 ## Open questions for later stages
 

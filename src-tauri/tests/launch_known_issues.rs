@@ -87,6 +87,20 @@ fn staging_leftovers(natives_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Every file below `dir` relative to `base`, using `/` separators.
+fn list_all_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).expect("read directory") {
+        let entry = entry.expect("read dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            list_all_files(&path, base, out);
+        } else {
+            let relative = path.strip_prefix(base).expect("file below base");
+            out.push(relative.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
 fn synthetic_version(libraries: serde_json::Value, jvm: serde_json::Value) -> VersionInfo {
     serde_json::from_value(serde_json::json!({
         "id": "synthetic",
@@ -195,10 +209,10 @@ fn write_native_pair_jars(libraries: &Path, build: &[u8]) {
 // A4: concurrent native preparation of the same version directory
 // ---------------------------------------------------------------------------
 
-/// Two extractors and a game start racing for `versions/<id>/natives`. A
-/// barrier lines all threads up so the filesystem interleavings of
-/// `extract_natives` really collide; whatever the interleaving, the directory
-/// must end up holding exactly the current set with the manifest to match.
+/// Four extractors racing for `versions/<id>/natives`. A barrier lines all
+/// threads up so the filesystem interleavings of `extract_natives` really
+/// collide; whatever the interleaving, the directory must end up holding
+/// exactly the current set with the manifest to match.
 #[test]
 fn concurrent_native_preparation_of_the_same_version_converges() {
     use std::sync::{Arc, Barrier};
@@ -293,6 +307,235 @@ fn concurrent_native_preparation_of_the_same_version_converges() {
             "the manifest must describe exactly the extracted set"
         );
     }
+}
+
+/// Stress the same directory with two different native builds at once. The
+/// serialized commit phase must leave one complete build, never a mixture,
+/// and must keep the manifest in exact agreement.
+#[test]
+fn concurrent_native_preparation_with_different_contents_converges() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 20;
+    const WANTED: [&str; 3] = ["alpha.dll", "beta.dll", "nested/gamma.dll"];
+    let build_one: &[u8] = b"build-one";
+    let build_two: &[u8] = b"build-two";
+
+    let temp = TempData::new("known-natives-concurrent-builds");
+    let natives_dir = temp.path().join("versions/synthetic/natives");
+    let libraries_one = temp.path().join("libraries-one");
+    let libraries_two = temp.path().join("libraries-two");
+    write_native_pair_jars(&libraries_one, build_one);
+    write_native_pair_jars(&libraries_two, build_two);
+    let libs_json = Arc::new(native_pair_library_json());
+
+    for round in 0..ROUNDS {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|index| {
+                let barrier = barrier.clone();
+                let libraries = if index % 2 == 0 {
+                    libraries_one.clone()
+                } else {
+                    libraries_two.clone()
+                };
+                let natives_dir = natives_dir.clone();
+                let libs = libs_json.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let version = synthetic_version(libs.as_ref().clone(), serde_json::json!([]));
+                    extract_natives(&version, &libraries, &natives_dir, TargetArch::X86_64)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("extraction thread panicked")
+                .expect("concurrent extraction must succeed");
+        }
+
+        let alpha = std::fs::read(natives_dir.join("alpha.dll"))
+            .expect("read alpha after concurrent build");
+        assert!(
+            alpha.as_slice() == build_one || alpha.as_slice() == build_two,
+            "round {round} left an unknown alpha payload"
+        );
+        for relative in WANTED {
+            let bytes = std::fs::read(natives_dir.join(relative))
+                .unwrap_or_else(|e| panic!("round {round}: read {relative}: {e}"));
+            assert_eq!(
+                bytes, alpha,
+                "round {round}: {relative} must belong to the same complete build"
+            );
+        }
+
+        let mut files = Vec::new();
+        list_all_files(&natives_dir, &natives_dir, &mut files);
+        files.retain(|name| name != ".voidlauncher-natives.json");
+        assert_eq!(
+            files,
+            WANTED.map(|relative| relative.to_string()).to_vec(),
+            "round {round}: only the desired natives may remain"
+        );
+        assert!(
+            staging_leftovers(&natives_dir).is_empty(),
+            "round {round}: staging directories must not survive"
+        );
+
+        let manifest: Vec<String> = serde_json::from_str(
+            &std::fs::read_to_string(natives_dir.join(".voidlauncher-natives.json"))
+                .expect("read natives manifest"),
+        )
+        .expect("parse natives manifest");
+        assert_eq!(
+            manifest,
+            WANTED.map(|relative| relative.to_string()).to_vec(),
+            "round {round}: manifest must match the final native set"
+        );
+    }
+}
+
+/// Two different versions use different locks and may prepare at the same
+/// time without sharing a global native lock or crossing their files.
+#[test]
+fn different_versions_prepare_natives_concurrently() {
+    use std::sync::{Arc, Barrier};
+
+    let temp = TempData::new("known-natives-different-versions");
+    let first_dir = temp.path().join("versions/first/natives");
+    let second_dir = temp.path().join("versions/second/natives");
+    let first_libraries = temp.path().join("libraries-first");
+    let second_libraries = temp.path().join("libraries-second");
+    write_native_pair_jars(&first_libraries, b"first-build");
+    write_native_pair_jars(&second_libraries, b"second-build");
+    let libs_json = Arc::new(native_pair_library_json());
+    let barrier = Arc::new(Barrier::new(2));
+
+    let cases = [
+        (
+            "first",
+            first_dir.clone(),
+            first_libraries,
+            b"first-build" as &[u8],
+            first_dir.join("alpha.dll"),
+        ),
+        (
+            "second",
+            second_dir.clone(),
+            second_libraries,
+            b"second-build" as &[u8],
+            second_dir.join("alpha.dll"),
+        ),
+    ];
+    let handles: Vec<_> = cases
+        .into_iter()
+        .map(|(label, natives_dir, libraries, expected, file)| {
+            let barrier = barrier.clone();
+            let libs = libs_json.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let version = synthetic_version(libs.as_ref().clone(), serde_json::json!([]));
+                extract_natives(&version, &libraries, &natives_dir, TargetArch::X86_64)
+                    .expect("concurrent different-version extraction");
+                let bytes = std::fs::read(file).expect("read alpha");
+                (label, expected, bytes)
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        let (label, expected, bytes) = handle.join().expect("different-version thread panicked");
+        assert_eq!(
+            bytes, expected,
+            "{label} must keep its own complete native build"
+        );
+    }
+    assert!(first_dir.join("nested/gamma.dll").is_file());
+    assert!(second_dir.join("nested/gamma.dll").is_file());
+}
+
+/// A failed extraction must not corrupt a concurrent successful one. The
+/// failing caller aborts in its private staging directory before commit, so
+/// the winner publishes one complete set and manifest.
+#[test]
+fn failed_concurrent_extraction_does_not_corrupt_successful_preparation() {
+    use std::sync::{Arc, Barrier};
+
+    const WANTED: [&str; 3] = ["alpha.dll", "beta.dll", "nested/gamma.dll"];
+    let temp = TempData::new("known-natives-concurrent-failure");
+    let natives_dir = temp.path().join("versions/synthetic/natives");
+    let good_libraries = temp.path().join("libraries-good");
+    let bad_libraries = temp.path().join("libraries-bad");
+    write_native_pair_jars(&good_libraries, b"good-build");
+    write_native_pair_jars(&bad_libraries, b"bad-build");
+    std::fs::write(
+        bad_libraries.join("org/example/native-a/1.0/native-a-1.0-natives-windows-64.jar"),
+        b"this is not a zip archive",
+    )
+    .expect("corrupt one native jar");
+    let libs_json = Arc::new(native_pair_library_json());
+    let barrier = Arc::new(Barrier::new(2));
+
+    let good = {
+        let barrier = barrier.clone();
+        let natives_dir = natives_dir.clone();
+        let libs = libs_json.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            let version = synthetic_version(libs.as_ref().clone(), serde_json::json!([]));
+            extract_natives(&version, &good_libraries, &natives_dir, TargetArch::X86_64)
+                .map_err(|e| e.to_string())
+        })
+    };
+    let bad = {
+        let barrier = barrier.clone();
+        let natives_dir = natives_dir.clone();
+        let libs = libs_json.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            let version = synthetic_version(libs.as_ref().clone(), serde_json::json!([]));
+            extract_natives(&version, &bad_libraries, &natives_dir, TargetArch::X86_64)
+                .map_err(|e| e.to_string())
+        })
+    };
+
+    good.join()
+        .expect("good extraction thread panicked")
+        .expect("the valid concurrent extraction must succeed");
+    let error = bad
+        .join()
+        .expect("bad extraction thread panicked")
+        .expect_err("the corrupt concurrent extraction must fail");
+    assert!(
+        error.contains("not a valid archive"),
+        "the failure must stay localized to its caller, got: {error}"
+    );
+
+    for relative in WANTED {
+        assert_eq!(
+            std::fs::read(natives_dir.join(relative)).expect("read final native"),
+            b"good-build".to_vec(),
+            "{relative} must come from the successful preparation"
+        );
+    }
+    let manifest: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(natives_dir.join(".voidlauncher-natives.json"))
+            .expect("read natives manifest"),
+    )
+    .expect("parse natives manifest");
+    assert_eq!(
+        manifest,
+        WANTED.map(|relative| relative.to_string()).to_vec()
+    );
+    assert!(
+        staging_leftovers(&natives_dir).is_empty(),
+        "both callers must clean their staging directories"
+    );
 }
 
 // ---------------------------------------------------------------------------
