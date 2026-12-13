@@ -485,47 +485,48 @@ impl Instance {
     }
 }
 
-/// Persist a generated id back to the metadata file an instance was read
-/// from. A write failure is logged but must not hide the instance: the id
-/// stays valid for this run, and the next read will retry the migration.
+/// Ensure the metadata file has a stable id and return the current file object
+/// to the caller. The file is read under its per-path lock; the on-disk JSON
+/// is the source of truth, not the snapshot the caller parsed earlier.
 ///
-/// `expected_contents` is the exact snapshot the caller parsed. The re-read,
-/// comparison and publication all happen under the same per-file lock, so a
-/// save that lands between them can never be overwritten by the older snapshot.
-/// If the file changed, the id migration is skipped.
-fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance, expected_contents: &str) {
-    if !instance.ensure_id() {
-        return;
-    }
-    let result = with_atomic_file_lock(json_path, || -> Result<()> {
+/// - If the current JSON already has an id, that exact object is returned.
+/// - If it has no id, an id is generated for the current object and published
+///   with [`write_file_atomic_locked`] while the same lock is held.
+/// - On a read/parse/write error the caller's object is left untouched and
+///   the failure is logged; no unpersisted id is reported as a success.
+fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance) {
+    let result = with_atomic_file_lock(json_path, || -> Result<Instance> {
         let current = std::fs::read_to_string(json_path)?;
-        if current != expected_contents {
-            return Ok(());
+        let mut actual: Instance = serde_json::from_str(&current)?;
+        if actual.ensure_id() {
+            let json = serde_json::to_string_pretty(&actual)?;
+            write_file_atomic_locked(json_path, json.as_bytes())?;
         }
-        let json = serde_json::to_string_pretty(instance)?;
-        write_file_atomic_locked(json_path, json.as_bytes())
+        Ok(actual)
     });
-    if let Err(e) = result {
-        tracing::warn!(
-            target: "launcher",
-            "Failed to persist a stable id for instance '{}': {}",
-            instance.name,
-            e
-        );
+    match result {
+        Ok(actual) => *instance = actual,
+        Err(e) => {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to persist a stable id for instance '{}': {}",
+                instance.name,
+                e
+            );
+        }
     }
 }
 
 /// Migrate a Prism/MultiMC `instance.cfg` to `instance.json` under the JSON
 /// file lock. If a JSON file appeared while the caller was reading the config,
 /// the current JSON wins and is returned instead of the older cfg-derived
-/// object. Returns the instance plus the exact JSON snapshot when the file
-/// already existed.
-fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<(Instance, Option<String>)> {
+/// object.
+fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<Instance> {
     with_atomic_file_lock(json_path, || {
         if json_path.exists() {
             let contents = std::fs::read_to_string(json_path).ok()?;
-            let instance = match serde_json::from_str::<Instance>(&contents) {
-                Ok(instance) => instance,
+            return match serde_json::from_str::<Instance>(&contents) {
+                Ok(instance) => Some(instance),
                 Err(e) => {
                     tracing::warn!(
                         target: "launcher",
@@ -533,10 +534,9 @@ fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<(Instance, O
                         json_path,
                         e
                     );
-                    return None;
+                    None
                 }
             };
-            return Some((instance, Some(contents)));
         }
 
         let mut instance = parse_prism_cfg(cfg_path)?;
@@ -550,7 +550,7 @@ fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<(Instance, O
                 e
             );
         }
-        Some((instance, None))
+        Some(instance)
     })
 }
 
@@ -581,7 +581,7 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
             match std::fs::read_to_string(&json_path) {
                 Ok(contents) => match serde_json::from_str::<Instance>(&contents) {
                     Ok(mut instance) => {
-                        ensure_instance_id_at(&json_path, &mut instance, &contents);
+                        ensure_instance_id_at(&json_path, &mut instance);
                         instances.push(instance);
                     }
                     Err(e) => {
@@ -595,10 +595,8 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
         } else if cfg_path.exists() {
             // Import Prism/MultiMC format on the fly. The migration rechecks
             // under the JSON lock and returns a JSON that appeared meanwhile.
-            if let Some((mut instance, expected)) = migrate_cfg_to_json(&json_path, &cfg_path) {
-                if let Some(contents) = expected {
-                    ensure_instance_id_at(&json_path, &mut instance, &contents);
-                }
+            if let Some(mut instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
+                ensure_instance_id_at(&json_path, &mut instance);
                 instances.push(instance);
             }
         }
@@ -1214,7 +1212,7 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
     if json_path.exists() {
         let contents = std::fs::read_to_string(&json_path)?;
         let mut instance = serde_json::from_str(&contents)?;
-        ensure_instance_id_at(&json_path, &mut instance, &contents);
+        ensure_instance_id_at(&json_path, &mut instance);
         return Ok(instance);
     }
 
@@ -1222,10 +1220,8 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
         // The migration rechecks for `instance.json` under its file lock. If
         // a parallel save created one, the JSON version is returned instead of
         // writing the older cfg-derived object over it.
-        if let Some((mut instance, expected)) = migrate_cfg_to_json(&json_path, &cfg_path) {
-            if let Some(contents) = expected {
-                ensure_instance_id_at(&json_path, &mut instance, &contents);
-            }
+        if let Some(mut instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
+            ensure_instance_id_at(&json_path, &mut instance);
             return Ok(instance);
         }
     }
@@ -7176,8 +7172,7 @@ version = 'hIibTfxn'
         let cfg_path = newer.prism_cfg_file(&instances_dir);
         let before = std::fs::read_to_string(&json_path).unwrap();
 
-        let (migrated, expected) = migrate_cfg_to_json(&json_path, &cfg_path).unwrap();
-        assert!(expected.is_some(), "existing JSON must be returned");
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path).unwrap();
         assert_eq!(migrated.notes, "newer-save");
         assert_eq!(
             std::fs::read_to_string(&json_path).unwrap(),
@@ -7208,7 +7203,6 @@ version = 'hIibTfxn'
                         barrier.wait();
                         migrate_cfg_to_json(&json_path, &cfg_path)
                             .expect("migration must find the cfg")
-                            .0
                     })
                 })
                 .collect();
@@ -7241,28 +7235,40 @@ version = 'hIibTfxn'
 
         let mut newer = original.clone();
         newer.notes = "saved-after-read".into();
-        newer.id = uuid::Uuid::new_v4().to_string();
+        newer.id = "persisted-newer-id".into();
         let newer_json = serde_json::to_string_pretty(&newer).unwrap();
-        write_file_atomic(&json_path, newer_json.as_bytes()).unwrap();
+        // The fixture publishes under the same file lock a real save uses.
+        with_atomic_file_lock(&json_path, || {
+            write_file_atomic_locked(&json_path, newer_json.as_bytes()).unwrap();
+        });
 
         let mut parsed: Instance = serde_json::from_str(&old_json).unwrap();
-        ensure_instance_id_at(&json_path, &mut parsed, &old_json);
+        ensure_instance_id_at(&json_path, &mut parsed);
+        assert_eq!(parsed.id, "persisted-newer-id");
+        assert_eq!(parsed.notes, "saved-after-read");
         assert_eq!(
             std::fs::read_to_string(&json_path).unwrap(),
             newer_json,
-            "id migration must skip a newer save"
+            "id migration must return the actual JSON and not overwrite it"
         );
 
-        // A matching snapshot still gets the stable id.
-        let mut matching: Instance = serde_json::from_str(&newer_json).unwrap();
-        matching.id.clear();
-        let matching_json = serde_json::to_string_pretty(&matching).unwrap();
-        write_file_atomic(&json_path, matching_json.as_bytes()).unwrap();
-        let mut matching: Instance = serde_json::from_str(&matching_json).unwrap();
-        ensure_instance_id_at(&json_path, &mut matching, &matching_json);
+        // A JSON without an id gets an id that is persisted and returned.
+        let mut no_id = test_instance("KeepId", "1.20.1", LoaderType::Vanilla, None);
+        no_id.id.clear();
+        no_id.notes = "normal-migration".into();
+        let no_id_json = serde_json::to_string_pretty(&no_id).unwrap();
+        write_file_atomic(&json_path, no_id_json.as_bytes()).unwrap();
+        let mut returned: Instance = serde_json::from_str(&no_id_json).unwrap();
+        ensure_instance_id_at(&json_path, &mut returned);
         let published: Instance =
             serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
-        assert!(!published.id.is_empty());
+        assert!(!returned.id.is_empty());
+        assert_eq!(returned.id, published.id);
+        assert_eq!(published.notes, "normal-migration");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            serde_json::to_string_pretty(&published).unwrap()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
