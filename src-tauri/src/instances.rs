@@ -4,8 +4,10 @@ use chrono::Utc;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -143,6 +145,25 @@ fn instance_name_key(instances_dir: &Path, name: &str) -> String {
             .to_lowercase(),
         name.to_lowercase()
     )
+}
+
+/// Serializes read-modify-write operations on one instance's metadata.
+/// The instance name registry only prevents two directory-level operations
+/// from overlapping; it is released after save, so icon/banner updates need
+/// this separate lock that spans their read and write.
+static INSTANCE_METADATA_LOCKS: crate::keyed_lock::KeyedLocks<String> =
+    crate::keyed_lock::KeyedLocks::new();
+
+fn with_instance_metadata_locks<T>(
+    instances_dir: &Path,
+    names: &[&str],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let keys: Vec<String> = names
+        .iter()
+        .map(|name| instance_name_key(instances_dir, name))
+        .collect();
+    INSTANCE_METADATA_LOCKS.with_many(&keys, f)
 }
 
 #[derive(Debug)]
@@ -636,8 +657,10 @@ pub fn save_instance(
         validate_instance_dir_name(prev, "Instance name")?;
         names.push(prev);
     }
-    let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
-    save_instance_reserved(instances_dir, instance, old_name)
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_reserved(instances_dir, instance, old_name)
+    })
 }
 
 /// Write instance metadata and move the directory if needed. The caller must
@@ -753,96 +776,375 @@ pub fn save_instance_existing(
         validate_instance_dir_name(prev, "Instance name")?;
         names.push(prev);
     }
-    let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
-    save_instance_existing_reserved(instances_dir, instance, old_name)
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_existing_reserved(instances_dir, instance, old_name)
+    })
 }
 
-/// Write a file atomically: the contents go to a sibling temp file first,
-/// which is then renamed over the target. A crash or power loss mid-save
-/// can never leave a truncated/half-written config behind — the old file
-/// stays intact until the final rename.
+/// Editor save: preserve icon and banner from the current on-disk instance.
 ///
-/// If the direct rename is blocked (Windows sharing violation), a `.bak`
-/// copy is made while the original stays in place; the new file is swapped
-/// in and the backup is removed only after that succeeds. A concurrent
-/// reader therefore never observes a missing file, and a failed swap leaves
-/// the original untouched.
-pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
-    let tmp_path = parent.join(format!(".{}.tmp", file_name));
-    let bak_path = parent.join(format!(".{}.bak", file_name));
-    write_file_atomic_paths(path, contents, &tmp_path, &bak_path)
-}
-
-/// Variant for shared targets that different instances may repair at the same
-/// time (currently the global Asset Index). Unlike [`write_file_atomic`], the
-/// temporary and backup names are unique, so two writers cannot collide on the
-/// same sibling path. Callers that need serialized publication must still hold
-/// their own target lock.
-pub(crate) fn write_file_atomic_unique(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
-    let token = uuid::Uuid::new_v4().simple();
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, token));
-    let bak_path = parent.join(format!(".{}.{}.bak", file_name, token));
-    write_file_atomic_paths(path, contents, &tmp_path, &bak_path)
-}
-
-fn write_file_atomic_paths(
-    path: &Path,
-    contents: &[u8],
-    tmp_path: &Path,
-    bak_path: &Path,
+/// The editor sends a complete `Instance` snapshot, potentially taken before a
+/// concurrent icon/banner command. Those two fields are backend-owned media
+/// updated only by [`save_instance_icon`] and [`save_instance_banner`], so a
+/// stale snapshot must not overwrite them. The read and the following write
+/// happen under one instance metadata lock, closing the lost-update window.
+pub(crate) fn save_instance_existing_preserving_media(
+    instances_dir: &Path,
+    instance: &Instance,
+    old_name: Option<&str>,
 ) -> Result<()> {
-    std::fs::write(tmp_path, contents)?;
-    // Flush the temp file before the rename so a crash cannot leave a
-    // renamed-but-empty file on a delayed-write filesystem.
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(tmp_path) {
-        let _ = f.sync_all();
+    validate_instance_dir_name(&instance.name, "Instance name")?;
+    let mut names = vec![instance.name.as_str()];
+    if let Some(prev) = old_name {
+        validate_instance_dir_name(prev, "Instance name")?;
+        names.push(prev);
     }
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let current_name = old_name.unwrap_or(&instance.name);
+        let mut instance = instance.clone();
+        if let Ok(current) = get_instance(instances_dir, current_name) {
+            instance.icon = current.icon;
+            instance.banner = current.banner;
+        }
+        run_instance_metadata_test_hook(instances_dir, current_name, "editor-save");
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_existing_reserved(instances_dir, &instance, old_name)
+    })
+}
 
-    match std::fs::rename(tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if !path.exists() {
-                let _ = std::fs::remove_file(tmp_path);
-                return Err(first_err.into());
+/// Per-target file locks. Different destinations use different mutexes and
+/// can be written in parallel; only the same normalized path is serialized.
+static FILE_WRITE_LOCKS: crate::keyed_lock::KeyedLocks<PathBuf> =
+    crate::keyed_lock::KeyedLocks::new();
+
+/// Normalize a destination path into the key used by [`FILE_WRITE_LOCKS`].
+/// The parent directory is canonicalized when it exists, so junctions and
+/// symlinked parents resolve to one key; Windows keys are lower-cased because
+/// its filesystems are case-insensitive.
+fn normalized_file_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
             }
-            // Keep the original in place while the replacement is prepared:
-            // a concurrent reader must never observe the file missing. A copy
-            // (not a rename) also leaves the live file usable if the second
-            // rename still fails.
-            let _ = std::fs::remove_file(bak_path);
-            if let Err(e) = std::fs::copy(path, bak_path) {
-                let _ = std::fs::remove_file(tmp_path);
-                return Err(e.into());
-            }
-            match std::fs::rename(tmp_path, path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(bak_path);
-                    Ok(())
-                }
-                Err(e) => {
-                    // The original was never moved, so it is still intact.
-                    let _ = std::fs::remove_file(tmp_path);
-                    let _ = std::fs::remove_file(bak_path);
-                    Err(e.into())
-                }
-            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+
+    let (Some(parent), Some(file_name)) = (normalized.parent(), normalized.file_name()) else {
+        return normalized;
+    };
+    let parent = std::fs::canonicalize(parent)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let key = parent.join(file_name);
+    #[cfg(windows)]
+    {
+        PathBuf::from(key.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        key
+    }
 }
+
+/// Run `f` while holding the per-destination file lock. Used by callers that
+/// need a read-modify-write sequence on the file, not just the replacement.
+pub(crate) fn with_atomic_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    FILE_WRITE_LOCKS.with(normalized_file_key(path), f)
+}
+
+/// Write a file atomically. The contents are flushed to a uniquely named
+/// sibling temp file and then published with a single atomic replace.
+///
+/// Guarantees:
+/// - writers targeting the same normalized path are serialized;
+/// - writers targeting different paths do not share a lock;
+/// - a reader/crash sees either the previous complete file or the new one;
+/// - a failed write or replace removes its own temp file and leaves the
+///   previous target intact.
+///
+/// There is intentionally no shared `.bak` file: Windows `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` publishes the replacement as one namespace
+/// operation, so the old target is not moved away first. A sharing violation
+/// is returned as an error with the old file untouched.
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    with_atomic_file_lock(path, || {
+        #[cfg(test)]
+        if let Some(hook) = atomic_write_test_hooks(path).and_then(|hooks| hooks.after_lock) {
+            hook();
+        }
+        write_file_atomic_locked(path, contents)
+    })
+}
+
+/// Compatibility entry point for shared targets that need unique temp names.
+/// The current implementation already uses a unique name for every write and
+/// serializes by destination, so this is the same operation as
+/// [`write_file_atomic`].
+pub(crate) fn write_file_atomic_unique(path: &Path, contents: &[u8]) -> Result<()> {
+    write_file_atomic(path, contents)
+}
+
+/// Atomic write used by callers that already hold [`with_atomic_file_lock`]
+/// for `path`. Must not acquire the per-file lock again (the lock is not
+/// re-entrant).
+pub(crate) fn write_file_atomic_locked(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
+
+    #[cfg(test)]
+    let hooks = atomic_write_test_hooks(path);
+    #[cfg(test)]
+    if let Some(hook) = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.before_temp_create.clone())
+    {
+        hook()?;
+    }
+    #[cfg(test)]
+    if atomic_write_should_fail_named(path) {
+        return Err(LauncherError::Io(std::io::Error::other(
+            "simulated named atomic-write failure",
+        )));
+    }
+
+    let token = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, token));
+
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        #[cfg(test)]
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.after_temp_created.clone())
+        {
+            hook(&tmp_path)?;
+        }
+
+        file.write_all(contents)?;
+        // Flush before publishing so a crash cannot leave a renamed-but-empty
+        // file on a delayed-write filesystem.
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(test)]
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.before_replace.clone())
+        {
+            hook()?;
+        }
+
+        replace_file(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        // Only this call's uniquely named temp is removed. Other writers have
+        // different names, so a failure cannot delete their in-flight file.
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    // POSIX rename is an atomic replace and keeps the old inode alive for
+    // readers that already opened it.
+    std::fs::rename(tmp, target)
+}
+
+#[cfg(test)]
+type AtomicWriteCheck = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type AtomicWritePathCheck = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type AtomicWriteHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct AtomicWriteTestHooks {
+    pub(crate) before_temp_create: Option<AtomicWriteCheck>,
+    pub(crate) after_lock: Option<AtomicWriteHook>,
+    pub(crate) after_temp_created: Option<AtomicWritePathCheck>,
+    pub(crate) before_replace: Option<AtomicWriteCheck>,
+}
+
+#[cfg(test)]
+static ATOMIC_WRITE_TEST_HOOKS: OnceLock<Mutex<HashMap<PathBuf, AtomicWriteTestHooks>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_atomic_write_test_hooks(path: &Path, hooks: AtomicWriteTestHooks) {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(normalized_file_key(path), hooks);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_atomic_write_test_hooks(path: &Path) {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&normalized_file_key(path));
+}
+
+#[cfg(test)]
+fn atomic_write_test_hooks(path: &Path) -> Option<AtomicWriteTestHooks> {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&normalized_file_key(path))
+        .cloned()
+}
+
+#[cfg(test)]
+static ATOMIC_WRITE_NAME_FAILURES: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fail_atomic_writes_named_under(dir: &Path, file_name: &str) {
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((normalized_file_key(dir), file_name.to_string()));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_atomic_write_name_failures() {
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+fn atomic_write_should_fail_named(path: &Path) -> bool {
+    let key = normalized_file_key(path);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(dir, failure_name)| failure_name == name && key.starts_with(dir))
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct InstanceMetadataTestHook {
+    operation: &'static str,
+    after_read: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(test)]
+static INSTANCE_METADATA_TEST_HOOKS: OnceLock<Mutex<HashMap<String, InstanceMetadataTestHook>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn set_instance_metadata_test_hook(
+    instances_dir: &Path,
+    name: &str,
+    operation: &'static str,
+    after_read: Arc<dyn Fn() + Send + Sync>,
+) {
+    INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            instance_name_key(instances_dir, name),
+            InstanceMetadataTestHook {
+                operation,
+                after_read,
+            },
+        );
+}
+
+#[cfg(test)]
+fn clear_instance_metadata_test_hook(instances_dir: &Path, name: &str) {
+    INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&instance_name_key(instances_dir, name));
+}
+
+#[cfg(test)]
+fn run_instance_metadata_test_hook(instances_dir: &Path, name: &str, operation: &str) {
+    let hook = INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&instance_name_key(instances_dir, name))
+        .filter(|hook| hook.operation == operation)
+        .cloned();
+    if let Some(hook) = hook {
+        (hook.after_read)();
+    }
+}
+
+#[cfg(not(test))]
+fn run_instance_metadata_test_hook(_instances_dir: &Path, _name: &str, _operation: &str) {}
 
 /// Delete an instance
 pub fn delete_instance(instances_dir: &Path, name: &str) -> Result<()> {
@@ -1158,24 +1460,36 @@ fn copy_dir_filtered(
     Ok(())
 }
 
-/// Save instance icon (base64 data URL)
+/// Save instance icon (base64 data URL).
+///
+/// The read and the write are one metadata mutation: without the shared
+/// instance lock, a concurrent editor save based on a stale snapshot could
+/// write the old icon back and silently undo this update.
 pub fn save_instance_icon(instances_dir: &Path, name: &str, icon_data: &str) -> Result<()> {
-    let mut instance = get_instance(instances_dir, name)?;
-    instance.icon = Some(icon_data.to_string());
-    save_instance(instances_dir, &instance, None)?;
-    Ok(())
+    with_instance_metadata_locks(instances_dir, &[name], || {
+        let mut instance = get_instance(instances_dir, name)?;
+        run_instance_metadata_test_hook(instances_dir, name, "icon");
+        instance.icon = Some(icon_data.to_string());
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &[name])?;
+        save_instance_reserved(instances_dir, &instance, None)
+    })
 }
 
-/// Save instance banner (base64 data URL or gradient:name, empty to remove)
+/// Save instance banner (base64 data URL or gradient:name, empty to remove).
+///
+/// Uses the same read-modify-write lock as the icon and editor save.
 pub fn save_instance_banner(instances_dir: &Path, name: &str, banner_data: &str) -> Result<()> {
-    let mut instance = get_instance(instances_dir, name)?;
-    instance.banner = if banner_data.is_empty() {
-        None
-    } else {
-        Some(banner_data.to_string())
-    };
-    save_instance(instances_dir, &instance, None)?;
-    Ok(())
+    with_instance_metadata_locks(instances_dir, &[name], || {
+        let mut instance = get_instance(instances_dir, name)?;
+        run_instance_metadata_test_hook(instances_dir, name, "banner");
+        instance.banner = if banner_data.is_empty() {
+            None
+        } else {
+            Some(banner_data.to_string())
+        };
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &[name])?;
+        save_instance_reserved(instances_dir, &instance, None)
+    })
 }
 
 /// World folder sizes are expensive to walk (region files can be thousands per
@@ -1550,55 +1864,33 @@ fn active_resource_pack_priority(filename: &str, active: &[String]) -> Option<us
     })
 }
 
-/// Write file contents atomically with retry and safe rollback on Windows.
-/// Ensures the target file is never left truncated or missing if replacement fails.
-fn atomic_write_file_impl<R>(target: &Path, content: &str, mut rename_fn: R) -> std::io::Result<()>
-where
-    R: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
+/// Write file contents through the shared per-path atomic writer.
+///
+/// The whole write is retried a few times for transient Windows sharing
+/// violations. Every attempt uses a fresh unique temp file and leaves the
+/// previous target intact on failure; there is no shared `.tmp`/`.old`
+/// sibling for concurrent writers to collide on.
+pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-
-    let mut last_err = None;
-    // 1. Direct atomic replace
-    for _ in 0..5 {
-        match rename_fn(&tmp, target) {
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match write_file_atomic(target, content.as_bytes()) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(25));
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
     }
-
-    // 2. Safe fallback:
-    // If target exists, move target -> old, move tmp -> target, then delete old.
-    // If moving tmp -> target fails, immediately restore old -> target so original is untouched.
-    if target.exists() {
-        let old = target.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        if rename_fn(target, &old).is_ok() {
-            if rename_fn(&tmp, target).is_ok() {
-                let _ = std::fs::remove_file(&old);
-                return Ok(());
-            } else {
-                let _ = rename_fn(&old, target);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(last_err
-                    .unwrap_or_else(|| std::io::Error::other("Failed to replace target file")));
-            }
-        }
-    }
-
-    let _ = std::fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("Failed to atomically write file")))
-}
-
-pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
-    atomic_write_file_impl(target, content, |from, to| std::fs::rename(from, to))
+    Err(match last_error {
+        Some(LauncherError::Io(error)) => error,
+        Some(error) => std::io::Error::other(error.to_string()),
+        None => std::io::Error::other("Failed to atomically write file"),
+    })
 }
 
 /// Read active resource packs from options.txt.
@@ -6509,8 +6801,286 @@ version = 'hIibTfxn'
         write_file_atomic(&path, b"first").unwrap();
         write_file_atomic(&path, b"second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
-        assert!(!dir.join(".instance.json.tmp").exists());
-        assert!(!dir.join(".instance.json.bak").exists());
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_file_leave_one_complete_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_concurrent_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.json");
+        let payloads: Vec<Vec<u8>> = (0..8u8)
+            .map(|index| {
+                let mut payload = vec![b'a' + index; 64 * 1024];
+                payload.extend_from_slice(format!("payload-{index}").as_bytes());
+                payload
+            })
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(payloads.len()));
+
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    write_file_atomic(&path, payload).unwrap();
+                });
+            }
+        });
+
+        let result = std::fs::read(&path).unwrap();
+        assert!(
+            payloads.iter().any(|payload| payload == &result),
+            "the final file must be one whole payload, not a mixture"
+        );
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_serializes_the_same_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_same_target_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("same.json");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_atomic_write_test_hooks(
+            &path,
+            AtomicWriteTestHooks {
+                after_lock: Some(Arc::new(move || {
+                    held_tx.send(()).unwrap();
+                    hook_barrier.wait();
+                })),
+                ..Default::default()
+            },
+        );
+
+        std::thread::scope(|scope| {
+            let first_path = path.clone();
+            let first = scope.spawn(move || write_file_atomic(&first_path, b"first").unwrap());
+            held_rx.recv().unwrap();
+            clear_atomic_write_test_hooks(&path);
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let second_path = path.clone();
+            let second = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                write_file_atomic(&second_path, b"second").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
+            barrier.wait();
+            first.join().unwrap();
+            let completed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            second.join().unwrap();
+            assert!(blocked, "the second writer entered the same-target lock");
+            assert!(completed, "the second writer did not finish after release");
+        });
+
+        let result = std::fs::read(&path).unwrap();
+        assert!(result == b"first" || result == b"second");
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_does_not_block_a_different_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_different_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocked_path = dir.join("blocked.json");
+        let other_path = dir.join("other.json");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_atomic_write_test_hooks(
+            &blocked_path,
+            AtomicWriteTestHooks {
+                after_lock: Some(Arc::new(move || {
+                    held_tx.send(()).unwrap();
+                    hook_barrier.wait();
+                })),
+                ..Default::default()
+            },
+        );
+
+        std::thread::scope(|scope| {
+            let blocked_clone = blocked_path.clone();
+            let blocked =
+                scope.spawn(move || write_file_atomic(&blocked_clone, b"blocked").unwrap());
+            held_rx.recv().unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let other_clone = other_path.clone();
+            let other = scope.spawn(move || {
+                write_file_atomic(&other_clone, b"other").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let completed_while_blocked = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            barrier.wait();
+            blocked.join().unwrap();
+            other.join().unwrap();
+            assert!(
+                completed_while_blocked,
+                "a different target was blocked by an unrelated file lock"
+            );
+        });
+
+        clear_atomic_write_test_hooks(&blocked_path);
+        assert_eq!(std::fs::read(&other_path).unwrap(), b"other");
+        assert_eq!(std::fs::read(&blocked_path).unwrap(), b"blocked");
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_failures_preserve_the_target_and_clean_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_failure_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.json");
+        std::fs::write(&path, b"original").unwrap();
+
+        for stage in ["create", "write-or-sync", "replace"] {
+            let hooks = match stage {
+                "create" => AtomicWriteTestHooks {
+                    before_temp_create: Some(Arc::new(|| {
+                        Err(std::io::Error::other("simulated temp creation failure"))
+                    })),
+                    ..Default::default()
+                },
+                "write-or-sync" => AtomicWriteTestHooks {
+                    after_temp_created: Some(Arc::new(|_| {
+                        Err(std::io::Error::other("simulated write/sync failure"))
+                    })),
+                    ..Default::default()
+                },
+                _ => AtomicWriteTestHooks {
+                    before_replace: Some(Arc::new(|| {
+                        Err(std::io::Error::other("simulated replace failure"))
+                    })),
+                    ..Default::default()
+                },
+            };
+            set_atomic_write_test_hooks(&path, hooks);
+            assert!(
+                write_file_atomic(&path, b"new-content").is_err(),
+                "{stage} failure must be reported"
+            );
+            clear_atomic_write_test_hooks(&path);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"original",
+                "{stage} failure must not destroy the previous file"
+            );
+            assert!(
+                temp_entries(&dir).is_empty(),
+                "{stage} failure must clean its temp file"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_lock_key_normalizes_dot_components_and_windows_case() {
+        let dir =
+            std::env::temp_dir().join(format!("vl_atomic_keys_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("data.json");
+        let dotted = dir.join(".").join("data.json");
+        assert_eq!(normalized_file_key(&plain), normalized_file_key(&dotted));
+        #[cfg(windows)]
+        assert_eq!(
+            normalized_file_key(&dir.join("DATA.JSON")),
+            normalized_file_key(&plain)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn icon_save_and_editor_save_compose_without_lost_updates() {
+        let dir = temp_dir("atomic_media");
+        let instances_dir = dir.join("instances");
+        let mut instance = vanilla_instance("Media");
+        instance.icon = Some("old-icon".into());
+        instance.banner = Some("old-banner".into());
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_instance_metadata_test_hook(
+            &instances_dir,
+            "Media",
+            "icon",
+            Arc::new(move || {
+                read_tx.send(()).unwrap();
+                hook_barrier.wait();
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let icon_dir = instances_dir.clone();
+            let icon =
+                scope.spawn(move || save_instance_icon(&icon_dir, "Media", "new-icon").unwrap());
+            read_rx.recv().unwrap();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let save_dir = instances_dir.clone();
+            let save = scope.spawn(move || {
+                let mut edited = get_instance(&save_dir, "Media").unwrap();
+                edited.notes = "new-notes".into();
+                edited.icon = Some("stale-icon".into());
+                edited.banner = Some("stale-banner".into());
+                started_tx.send(()).unwrap();
+                save_instance_existing_preserving_media(&save_dir, &edited, None).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx.recv_timeout(Duration::from_millis(250)).is_err();
+            barrier.wait();
+            icon.join().unwrap();
+            save.join().unwrap();
+            assert!(
+                blocked,
+                "editor save entered the instance metadata critical section"
+            );
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "editor save did not finish after the icon write"
+            );
+        });
+
+        clear_instance_metadata_test_hook(&instances_dir, "Media");
+        let saved = get_instance(&instances_dir, "Media").unwrap();
+        assert_eq!(saved.icon.as_deref(), Some("new-icon"));
+        assert_eq!(saved.banner.as_deref(), Some("old-banner"));
+        assert_eq!(saved.notes, "new-notes");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7160,11 +7730,6 @@ version = 'hIibTfxn'
                 .as_bytes(),
         )
         .unwrap();
-        // The atomic metadata write uses `.instance.json.tmp`; an archive
-        // entry that creates a directory there makes the rewrite fail exactly
-        // like a transient sharing violation would.
-        zw.start_file(".instance.json.tmp/child", opts).unwrap();
-        zw.write_all(b"x").unwrap();
         zw.finish().unwrap();
 
         let mod_path = instance
@@ -7173,6 +7738,8 @@ version = 'hIibTfxn'
             .join("sodium.jar");
         let before = std::fs::read(&mod_path).unwrap();
 
+        // Fail the atomic metadata publish in the extracted staging copy.
+        fail_atomic_writes_named_under(&instances_dir, "instance.json");
         let err = restore_instance(
             &instances_dir,
             "KeepMe",
@@ -7181,6 +7748,7 @@ version = 'hIibTfxn'
             None,
         )
         .unwrap_err();
+        clear_atomic_write_name_failures();
         assert!(
             err.to_string().contains("instance.json"),
             "error must name the failing metadata write: {err}"
@@ -8366,10 +8934,7 @@ version = 'hIibTfxn'
         // 2. Replacement
         atomic_write_file(&target, "version:2\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "version:2\n");
-        assert!(
-            !dir.join("options.tmp").exists(),
-            "tmp file must be cleaned up"
-        );
+        assert!(temp_entries(&dir).is_empty(), "tmp file must be cleaned up");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8381,71 +8946,56 @@ version = 'hIibTfxn'
         let original_content = "original:true\n";
         atomic_write_file(&target, original_content).unwrap();
 
-        // Simulate write failure by creating options.tmp as a directory so std::fs::write(&tmp, ...) fails
-        let tmp = target.with_extension("tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
-
+        set_atomic_write_test_hooks(
+            &target,
+            AtomicWriteTestHooks {
+                before_temp_create: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated temp creation failure"))
+                })),
+                ..Default::default()
+            },
+        );
         let res = atomic_write_file(&target, "corrupted:true\n");
+        clear_atomic_write_test_hooks(&target);
         assert!(res.is_err(), "Must return error when tmp cannot be written");
 
         // Verify original file is 100% intact and was not lost or truncated
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original_content);
+        assert!(temp_entries(&dir).is_empty());
 
-        let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_atomic_write_file_rollback_when_replace_fails() {
-        let dir = temp_dir("atomic_rollback_test");
+    fn test_atomic_write_file_replace_failure_leaves_original_intact() {
+        let dir = temp_dir("atomic_replace_fail_test");
         let target = dir.join("options.txt");
-        let old = target.with_extension("old");
-        let tmp = target.with_extension("tmp");
         let original_content = "original:true\ngameplay:smooth\n";
         atomic_write_file(&target, original_content).unwrap();
 
-        // Custom rename function to simulate:
-        // 1. Direct replace (tmp -> target) fails (e.g. Windows sharing violation)
-        // 2. Safe fallback: rename target -> old succeeds
-        // 3. Rename tmp -> target fails (e.g. AV scan / permission denied on new destination)
-        // 4. Rollback: rename old -> target succeeds
-        let rename_mock = |from: &Path, to: &Path| -> std::io::Result<()> {
-            if from == tmp && to == target {
-                // Fail any attempt to rename tmp -> target
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Simulated rename tmp -> target failure",
-                ))
-            } else {
-                // Allow target -> old and old -> target
-                std::fs::rename(from, to)
-            }
-        };
+        set_atomic_write_test_hooks(
+            &target,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated replace failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let res = atomic_write_file(&target, "new_broken_content:true\n");
+        clear_atomic_write_test_hooks(&target);
 
-        let res = atomic_write_file_impl(&target, "new_broken_content:true\n", rename_mock);
-
-        // 1. Operation must return an error
         assert!(
             res.is_err(),
             "Must report error when replacing target fails"
         );
-
-        // 2. Original options.txt must be restored from .old and be 100% intact
-        assert!(target.exists(), "Target file options.txt must exist");
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             original_content,
             "Target file options.txt must contain original content intact"
         );
-
-        // 3. options.old must no longer exist (moved back to options.txt)
-        assert!(
-            !old.exists(),
-            "options.old must be moved back to options.txt"
-        );
-
-        // 4. Temporary file options.tmp must be cleaned up
-        assert!(!tmp.exists(), "Temporary file options.tmp must be removed");
+        assert!(temp_entries(&dir).is_empty());
+        assert!(!target.with_extension("old").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

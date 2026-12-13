@@ -324,8 +324,12 @@ pub async fn cmd_save_instance(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        instances::save_instance_existing(&instances_dir, &instance, old_name.as_deref())
-            .map_err(|e| e.to_string())
+        instances::save_instance_existing_preserving_media(
+            &instances_dir,
+            &instance,
+            old_name.as_deref(),
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -547,6 +551,9 @@ pub fn cmd_set_instance_icon(
             icon_data.len() / 1024
         ));
     }
+    // The same launch registry guard as editor saves: the read-modify-write
+    // below must not overlap a launch or another instance mutation.
+    let _guard = InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     instances::save_instance_icon(&config.instances_dir(), &instance_name, &icon_data)
         .map_err(|e| e.to_string())
@@ -565,6 +572,7 @@ pub fn cmd_set_instance_banner(
             banner_data.len() / 1024
         ));
     }
+    let _guard = InstanceMutationGuard::acquire(state.inner(), &instance_name)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     instances::save_instance_banner(&config.instances_dir(), &instance_name, &banner_data)
         .map_err(|e| e.to_string())

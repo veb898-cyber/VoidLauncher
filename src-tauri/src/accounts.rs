@@ -723,7 +723,15 @@ pub fn delete_account_tokens(account_id: &str) {
 
 // ==================== accounts.json (non-secret profile data) ====================
 
+fn with_accounts_lock<T>(accounts_dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    crate::instances::with_atomic_file_lock(&accounts_dir.join("accounts.json"), f)
+}
+
 pub fn list_accounts(accounts_dir: &std::path::Path) -> Vec<AccountEntry> {
+    with_accounts_lock(accounts_dir, || list_accounts_unlocked(accounts_dir))
+}
+
+fn list_accounts_unlocked(accounts_dir: &std::path::Path) -> Vec<AccountEntry> {
     let path = accounts_dir.join("accounts.json");
     if !path.exists() {
         return Vec::new();
@@ -766,7 +774,7 @@ pub fn list_accounts(accounts_dir: &std::path::Path) -> Vec<AccountEntry> {
             })
             .collect();
         if dirty && all_migrated {
-            let _ = save_accounts(accounts_dir, &accounts);
+            let _ = save_accounts_unlocked(accounts_dir, &accounts);
         }
         return accounts;
     }
@@ -796,6 +804,15 @@ pub fn save_accounts(
     accounts_dir: &std::path::Path,
     accounts: &[AccountEntry],
 ) -> Result<(), String> {
+    with_accounts_lock(accounts_dir, || {
+        save_accounts_unlocked(accounts_dir, accounts)
+    })
+}
+
+fn save_accounts_unlocked(
+    accounts_dir: &std::path::Path,
+    accounts: &[AccountEntry],
+) -> Result<(), String> {
     let path = accounts_dir.join("accounts.json");
     if let Err(e) = std::fs::create_dir_all(accounts_dir) {
         tracing::warn!(target: "launcher", "Failed to create accounts directory: {}", e);
@@ -805,16 +822,10 @@ pub fn save_accounts(
         tracing::warn!(target: "launcher", "Failed to serialize accounts: {}", e);
         e.to_string()
     })?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json).map_err(|e| {
-        tracing::warn!(target: "launcher", "Failed to write accounts temp file: {}", e);
+    crate::instances::write_file_atomic_locked(&path, json.as_bytes()).map_err(|e| {
+        tracing::warn!(target: "launcher", "Failed to write accounts file: {}", e);
         e.to_string()
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        tracing::warn!(target: "launcher", "Failed to rename accounts file: {}", e);
-        e.to_string()
-    })?;
-    Ok(())
+    })
 }
 
 pub fn add_account(
@@ -822,10 +833,12 @@ pub fn add_account(
     entry: AccountEntry,
 ) -> Result<Vec<AccountEntry>, String> {
     tracing::info!(target: "launcher", "Adding {:?} account: {}", entry.account_type, entry.name);
-    let mut accounts = list_accounts(accounts_dir);
-    accounts.push(entry);
-    save_accounts(accounts_dir, &accounts)?;
-    Ok(accounts)
+    with_accounts_lock(accounts_dir, || {
+        let mut accounts = list_accounts_unlocked(accounts_dir);
+        accounts.push(entry);
+        save_accounts_unlocked(accounts_dir, &accounts)?;
+        Ok(accounts)
+    })
 }
 
 pub fn remove_account(
@@ -833,19 +846,21 @@ pub fn remove_account(
     id: &str,
 ) -> Result<Vec<AccountEntry>, String> {
     tracing::info!(target: "launcher", "Removing account with id: {}", id);
-    let mut accounts = list_accounts(accounts_dir);
-    accounts.retain(|a| a.id != id);
+    with_accounts_lock(accounts_dir, || {
+        let mut accounts = list_accounts_unlocked(accounts_dir);
+        accounts.retain(|a| a.id != id);
 
-    // Removing the active account deliberately leaves no default. The user
-    // must choose the next account with Make active; the launcher never
-    // promotes the first remaining entry on its own.
+        // Removing the active account deliberately leaves no default. The user
+        // must choose the next account with Make active; the launcher never
+        // promotes the first remaining entry on its own.
 
-    // Persist the account list first. If this fails, the account must remain
-    // usable: deleting its vault tokens before the save would leave the
-    // still-listed account permanently signed out.
-    save_accounts(accounts_dir, &accounts)?;
-    delete_account_tokens(id);
-    Ok(accounts)
+        // Persist the account list first. If this fails, the account must remain
+        // usable: deleting its vault tokens before the save would leave the
+        // still-listed account permanently signed out.
+        save_accounts_unlocked(accounts_dir, &accounts)?;
+        delete_account_tokens(id);
+        Ok(accounts)
+    })
 }
 
 /// Whether `accounts.json` already exists. Used by startup migration: a
@@ -881,30 +896,32 @@ pub fn upsert_microsoft_account(
     name: &str,
     uuid: &str,
 ) -> Result<AccountEntry, String> {
-    let mut accounts = list_accounts(accounts_dir);
-    // Look for existing Microsoft account with same UUID
-    let existing_idx = accounts
-        .iter()
-        .position(|a| a.account_type == AccountType::Microsoft && a.uuid.as_deref() == Some(uuid));
-    let entry = match existing_idx {
-        Some(idx) => {
-            accounts[idx].name = name.to_string();
-            accounts[idx].clone()
-        }
-        None => {
-            let entry = AccountEntry::new_microsoft(name, uuid);
-            // Make it the default when no other account is marked as such.
-            let has_default = accounts.iter().any(|a| a.default);
-            let entry = AccountEntry {
-                default: !has_default,
-                ..entry
-            };
-            accounts.push(entry.clone());
-            entry
-        }
-    };
-    save_accounts(accounts_dir, &accounts)?;
-    Ok(entry)
+    with_accounts_lock(accounts_dir, || {
+        let mut accounts = list_accounts_unlocked(accounts_dir);
+        // Look for existing Microsoft account with same UUID
+        let existing_idx = accounts.iter().position(|a| {
+            a.account_type == AccountType::Microsoft && a.uuid.as_deref() == Some(uuid)
+        });
+        let entry = match existing_idx {
+            Some(idx) => {
+                accounts[idx].name = name.to_string();
+                accounts[idx].clone()
+            }
+            None => {
+                let entry = AccountEntry::new_microsoft(name, uuid);
+                // Make it the default when no other account is marked as such.
+                let has_default = accounts.iter().any(|a| a.default);
+                let entry = AccountEntry {
+                    default: !has_default,
+                    ..entry
+                };
+                accounts.push(entry.clone());
+                entry
+            }
+        };
+        save_accounts_unlocked(accounts_dir, &accounts)?;
+        Ok(entry)
+    })
 }
 
 pub fn set_default_account(
@@ -912,12 +929,14 @@ pub fn set_default_account(
     id: &str,
 ) -> Result<Vec<AccountEntry>, String> {
     tracing::info!(target: "launcher", "Setting default account to id: {}", id);
-    let mut accounts = list_accounts(accounts_dir);
-    for a in &mut accounts {
-        a.default = a.id == id;
-    }
-    save_accounts(accounts_dir, &accounts)?;
-    Ok(accounts)
+    with_accounts_lock(accounts_dir, || {
+        let mut accounts = list_accounts_unlocked(accounts_dir);
+        for a in &mut accounts {
+            a.default = a.id == id;
+        }
+        save_accounts_unlocked(accounts_dir, &accounts)?;
+        Ok(accounts)
+    })
 }
 
 #[allow(dead_code)]
@@ -930,7 +949,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Barrier, Mutex};
 
     fn temp_accounts_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1144,15 +1163,100 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_adds_preserve_every_account() {
+        let dir = temp_accounts_dir("concurrent_adds");
+        let names: Vec<String> = (0..8).map(|index| format!("Account{index}")).collect();
+        let barrier = Arc::new(Barrier::new(names.len()));
+
+        std::thread::scope(|scope| {
+            for name in &names {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    add_account(&dir, AccountEntry::new_offline(name)).unwrap();
+                });
+            }
+        });
+
+        let accounts = list_accounts(&dir);
+        assert_eq!(accounts.len(), names.len(), "concurrent adds were lost");
+        for name in &names {
+            assert!(
+                accounts.iter().any(|account| &account.name == name),
+                "account {name} disappeared"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_mutation_lock_serializes_read_modify_write() {
+        let dir = temp_accounts_dir("account_lock");
+        let accounts_path = dir.join("accounts.json");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                crate::instances::with_atomic_file_lock(&accounts_path, || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv().unwrap();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let add_dir = dir.clone();
+            let add = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                add_account(&add_dir, AccountEntry::new_offline("Late")).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err();
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            add.join().unwrap();
+            assert!(
+                blocked,
+                "add_account did not take the accounts read-modify-write lock"
+            );
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_ok(),
+                "add_account did not finish after the lock was released"
+            );
+        });
+
+        assert_eq!(list_accounts(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn remove_account_keeps_the_list_when_the_save_fails() {
         let dir = temp_accounts_dir("remove_save_fail");
         let first = AccountEntry::new_microsoft("First", "uuid-first");
         let second = AccountEntry::new_offline("Second");
         save_accounts(&dir, &[first.clone(), second.clone()]).unwrap();
-        // A directory at the temp-file path makes the atomic write fail.
-        std::fs::create_dir(dir.join("accounts.json.tmp")).unwrap();
+        // Controlled failure of the atomic publish leaves the old list.
+        let accounts_path = dir.join("accounts.json");
+        crate::instances::set_atomic_write_test_hooks(
+            &accounts_path,
+            crate::instances::AtomicWriteTestHooks {
+                before_temp_create: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated accounts write failure"))
+                })),
+                ..Default::default()
+            },
+        );
 
         assert!(remove_account(&dir, &first.id).is_err());
+        crate::instances::clear_atomic_write_test_hooks(&accounts_path);
         let list = list_accounts(&dir);
         assert_eq!(list.len(), 2, "failed save must not drop the account");
         assert!(list.iter().any(|a| a.id == first.id));
