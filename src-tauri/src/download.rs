@@ -448,25 +448,9 @@ fn base_client_builder(proxy: Option<&str>) -> Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
-/// Build a client that pins `host` to the given pre-validated IP addresses
-/// (DNS-rebinding protection: the name is never re-resolved). Redirects are
-/// NOT followed automatically — the caller validates and pins each hop.
-/// Uses the configured proxy.
-pub(crate) fn pinned_http_client(
-    host: &str,
-    addrs: &[std::net::IpAddr],
-) -> Result<reqwest::Client> {
-    let proxy = proxy_client_url()?;
-    Ok(finish_pinned_client(
-        base_client_builder(proxy.as_deref())?,
-        host,
-        addrs,
-    )?)
-}
-
-/// Same as [`pinned_http_client`] but bypasses the proxy — the "proxy ->
-/// direct" retry path for pinned requests. Refuses to build a direct client
-/// while proxy-only mode is enabled.
+/// Direct pinned client. Refuses to build it while proxy-only mode is
+/// enabled; callers that legitimately need a proxy must use a proxy scheme
+/// whose DNS resolution stays local (SOCKS4/5).
 pub(crate) fn pinned_http_client_direct(
     host: &str,
     addrs: &[std::net::IpAddr],
@@ -487,12 +471,57 @@ fn finish_pinned_client(
     addrs: &[std::net::IpAddr],
 ) -> reqwest::Result<reqwest::Client> {
     builder = builder.redirect(reqwest::redirect::Policy::none());
-    for addr in addrs {
-        // The port from the URL overrides this one when explicit; https URLs
-        // without a port use 443 anyway.
-        builder = builder.resolve(host, std::net::SocketAddr::new(*addr, 443));
+    // An IP-literal URL is connected to directly; there is no DNS name to
+    // rebind, and a resolve() entry for it would be meaningless.
+    if host.parse::<std::net::IpAddr>().is_err() {
+        for addr in addrs {
+            // The port from the URL overrides this one when explicit; https
+            // URLs without a port use 443 anyway.
+            builder = builder.resolve(host, std::net::SocketAddr::new(*addr, 443));
+        }
     }
     builder.build()
+}
+
+/// Client for page-description assets.
+///
+/// An HTTP proxy resolves the CONNECT target itself, so a local DNS check and
+/// `resolve()` pin cannot be enforced through it. For hostnames we therefore
+/// use a direct pinned client unless the configured proxy is SOCKS4/5 (reqwest
+/// resolves those locally through the overridden resolver). IP-literal targets
+/// are safe through any proxy because there is no name to rebind. In
+/// proxy-only mode an HTTP proxy returns an error instead of silently
+/// bypassing the pin.
+pub(crate) fn page_asset_pinned_client(
+    host: &str,
+    addrs: &[std::net::IpAddr],
+) -> Result<reqwest::Client> {
+    let Some(proxy_url) = proxy_client_url()? else {
+        return pinned_http_client_direct(host, addrs);
+    };
+    let scheme = proxy_url
+        .split("://")
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let local_dns_proxy = matches!(scheme.as_str(), "socks4" | "socks5");
+    let literal_host = host.parse::<std::net::IpAddr>().is_ok();
+    if local_dns_proxy || literal_host {
+        let builder = base_client_builder(Some(&proxy_url))?;
+        return Ok(finish_pinned_client(builder, host, addrs)?);
+    }
+    if proxy_only_enabled() {
+        return Err(LauncherError::Download(
+            "Page assets cannot be fetched through this HTTP proxy while keeping the validated IP; \
+             direct access is disabled by proxy-only mode"
+                .to_string(),
+        ));
+    }
+    tracing::debug!(
+        target: "launcher",
+        "Page asset request uses a direct pinned connection: the configured HTTP proxy cannot preserve the validated IP"
+    );
+    pinned_http_client_direct(host, addrs)
 }
 
 /// Proxy URL configured in the settings (None = no explicit proxy).
