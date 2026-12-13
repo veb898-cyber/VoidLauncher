@@ -1,6 +1,6 @@
 ﻿import { useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Package } from 'lucide-react';
+import { Package, ShieldAlert } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { CustomSelect } from '../../components/ui/CustomSelect';
 import { Modal } from '../../components/ui/Modal';
@@ -229,6 +229,31 @@ export function GeneralSettings({ config, updateConfig }: GeneralSettingsProps) 
             </div>
           </div>
         ))}
+
+        <div className="settings-row" data-setting-id="freetype_vulnerability_notifications">
+          <div className="settings-row__info">
+            <div
+              className="settings-row__title"
+              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+            >
+              <ShieldAlert size={16} aria-hidden color="var(--primary)" />
+              {t('settings.freetype_notifications_title')}
+            </div>
+            <div className="settings-row__desc">
+              {t('settings.freetype_notifications_desc')}
+            </div>
+            <div className="settings-row__note">
+              {t('settings.freetype_notifications_note')}
+            </div>
+          </div>
+          <div className="settings-row__control">
+            <Toggle
+              checked={config.freetype_vulnerability_notifications}
+              onChange={(value) => updateConfig('freetype_vulnerability_notifications', value)}
+              ariaLabel={t('settings.freetype_notifications_title')}
+            />
+          </div>
+        </div>
       </section>
 
       <section className="settings-section">

@@ -6,6 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { InstanceSecurityBanner } from './InstanceSecurityBanner';
 import { useLanguageStore } from '../../stores/languageStore';
+import { useSettingsStore, type AppConfig } from '../../stores/settingsStore';
+import {
+  FREETYPE_NOTIFICATIONS_SETTING_ID,
+  consumeSettingsFocus,
+} from '../../lib/settingsNavigation';
 import type { FreeTypeReport } from '../../lib/freeTypeSecurity';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -46,14 +51,20 @@ const vulnerable = report({
   }],
 });
 
-async function render(instanceName = 'QA') {
+async function render(instanceName = 'QA', onNavigate?: (page: string) => void) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
-    root.render(createElement(InstanceSecurityBanner, { instanceName }));
+    root.render(createElement(InstanceSecurityBanner, { instanceName, onNavigate }));
   });
   return { container, root };
+}
+
+function setNotifications(enabled: boolean) {
+  useSettingsStore.setState({
+    config: { freetype_vulnerability_notifications: enabled } as AppConfig,
+  });
 }
 
 async function openHelp(container: HTMLElement) {
@@ -74,6 +85,8 @@ function closeByEscape() {
 describe('FreeType security notice', () => {
   beforeEach(() => {
     useLanguageStore.setState({ language: 'ru' });
+    useSettingsStore.setState({ config: null });
+    consumeSettingsFocus();
     invokeMock.mockReset();
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     document.body.innerHTML = '';
@@ -107,6 +120,7 @@ describe('FreeType security notice', () => {
     expect(dialog.textContent).toContain('не удалённое выполнение кода');
     expect(dialog.textContent).toContain('GitHub Advisory');
     expect(dialog.textContent).toContain('NVD');
+    expect(dialog.textContent).toContain('Такие уведомления можно отключить в настройках.');
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
@@ -195,5 +209,93 @@ describe('FreeType security notice', () => {
     expect(
       (document.body.innerHTML.includes('instance-security-notice')),
     ).toBe(false);
+  });
+
+  it('keeps vulnerability notifications enabled by default', async () => {
+    useLanguageStore.setState({ language: 'en' });
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+
+    expect(container.textContent).toContain('A known font library vulnerability was found');
+    expect(container.querySelector('.instance-security-notice__help')).toBeTruthy();
+    root.unmount();
+    container.remove();
+  });
+
+  it('hides the vulnerability notice and help button when notifications are off', async () => {
+    setNotifications(false);
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+
+    expect(container.textContent).toBe('');
+    expect(container.querySelector('.instance-security-notice__help')).toBeNull();
+    // The security check still runs; the preference only hides its UI.
+    expect(invokeMock).toHaveBeenCalledWith('cmd_check_instance_freetype_security', {
+      instanceName: 'QA',
+    });
+    root.unmount();
+    container.remove();
+  });
+
+  it('shows the settings reminder inside the vulnerability explanation', async () => {
+    useLanguageStore.setState({ language: 'en' });
+    invokeMock.mockResolvedValue(vulnerable);
+    const onNavigate = vi.fn();
+    const { container, root } = await render('QA', onNavigate);
+    const dialog = await openHelp(container);
+
+    expect(dialog.textContent).toContain('You can turn off these notifications in Settings.');
+    const settings = dialog.querySelector(
+      'button[aria-label="Open FreeType notification settings"]',
+    ) as HTMLButtonElement;
+    expect(settings).toBeTruthy();
+    await act(async () => {
+      settings.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onNavigate).toHaveBeenCalledWith('settings');
+    expect(consumeSettingsFocus()).toBe(FREETYPE_NOTIFICATIONS_SETTING_ID);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    root.unmount();
+    container.remove();
+  });
+
+  it('keeps file integrity warnings when vulnerability notifications are off', async () => {
+    useLanguageStore.setState({ language: 'en' });
+    setNotifications(false);
+    invokeMock.mockResolvedValue(report({
+      integrity: 'mismatch',
+      integrity_detail: 'native JAR does not match the publisher SHA-1',
+    }));
+    const { container, root } = await render();
+
+    expect(container.textContent).toContain('Font library integrity check failed');
+    const dialog = await openHelp(container);
+    expect(dialog.textContent).toContain('SHA-1');
+    expect(dialog.textContent).not.toContain('You can turn off these notifications');
+    root.unmount();
+    container.remove();
+  });
+
+  it('updates the notice immediately when the setting changes', async () => {
+    useLanguageStore.setState({ language: 'en' });
+    setNotifications(false);
+    invokeMock.mockResolvedValue(vulnerable);
+    const { container, root } = await render();
+    expect(container.textContent).toBe('');
+
+    await act(async () => {
+      setNotifications(true);
+    });
+    expect(container.textContent).toContain('A known font library vulnerability was found');
+
+    await act(async () => {
+      setNotifications(false);
+    });
+    expect(container.textContent).toBe('');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    root.unmount();
+    container.remove();
   });
 });

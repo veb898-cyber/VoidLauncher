@@ -166,7 +166,7 @@ The launcher can minimize or close itself after a successful game launch, depend
 
 | Settings section | What to check |
 |---|---|
-| **General** | The data directory path, **Open data folder**, game logs, **Clear Cache**, the action after game launch, notification preferences and the independent mod compatibility checks for installing and updating. |
+| **General** | The data directory path, **Open data folder**, game logs, **Clear Cache**, the action after game launch, notification preferences, the **FreeType vulnerability notifications** toggle and the independent mod compatibility checks for installing and updating. |
 | **Java & performance** | **Memory Allocation**, the default GC preset, **Java Path**, **Update Java before launch**, detected Java installations and managed Java downloads. |
 | **Appearance** | Language, theme, interface font and optional reduction of visual effects. Language changes apply immediately. |
 | **Network** | Proxy settings if your network requires a proxy for downloads, sign-in or updates. |
@@ -175,6 +175,8 @@ The launcher can minimize or close itself after a successful game launch, depend
 | **About** | **Check for updates**, the installed version and **Report a bug**. |
 
 Most settings that change the launcher configuration are saved with **Save Changes**. Language and appearance preferences apply immediately; proxy settings take effect immediately and are reverted if you leave without saving.
+
+**FreeType vulnerability notifications** are in **General → Notifications**. Turning them off hides only the user-facing vulnerability warning and its help action. The security check keeps running, and file-integrity warnings remain visible.
 
 ## Where files are stored
 

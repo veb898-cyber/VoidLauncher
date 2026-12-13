@@ -78,6 +78,7 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'toast_success', category: 'general', kind: 'preference' },
   { id: 'toast_warning', category: 'general', kind: 'preference' },
   { id: 'toast_error', category: 'general', kind: 'preference' },
+  { id: 'freetype_vulnerability_notifications', category: 'general', kind: 'config' },
   { id: 'data_dir', category: 'general', kind: 'action' },
   { id: 'game_logs', category: 'general', kind: 'action' },
   { id: 'clear_cache', category: 'general', kind: 'action' },
@@ -138,6 +139,7 @@ export const SETTINGS_UI_CONFIG_KEYS = [
   'check_mod_compatibility_on_install',
   'check_mod_compatibility_on_update',
   'auto_update_java',
+  'freetype_vulnerability_notifications',
 ] as const;
 
 /**

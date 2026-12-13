@@ -3,12 +3,18 @@ import { invoke } from '@tauri-apps/api/core';
 import { HelpCircle, ShieldAlert } from 'lucide-react';
 import { useT } from '../../lib/i18n';
 import { freeTypeNoticeKind, type FreeTypeReport } from '../../lib/freeTypeSecurity';
+import {
+  FREETYPE_NOTIFICATIONS_SETTING_ID,
+  requestSettingsFocus,
+} from '../../lib/settingsNavigation';
+import { useSettingsStore } from '../../stores/settingsStore';
 import { Button } from '../ui/Button';
 import { Tooltip } from '../ui/Tooltip';
 import { FreeTypeInfoModal } from './FreeTypeInfoModal';
 
 interface Props {
   instanceName: string;
+  onNavigate?: (page: string) => void;
 }
 
 /**
@@ -18,8 +24,11 @@ interface Props {
  * impact and technical information lives in `FreeTypeInfoModal`; unknown,
  * unlisted and not-used states stay diagnostic-only and are not shown here.
  */
-export function InstanceSecurityBanner({ instanceName }: Props) {
+export function InstanceSecurityBanner({ instanceName, onNavigate }: Props) {
   const t = useT();
+  const notificationsEnabled = useSettingsStore(
+    (state) => state.config?.freetype_vulnerability_notifications ?? true,
+  );
   const [report, setReport] = useState<FreeTypeReport | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -49,6 +58,9 @@ export function InstanceSecurityBanner({ instanceName }: Props) {
   if (failed || !report) return null;
   const kind = freeTypeNoticeKind(report);
   if (!kind) return null;
+  // The check above always runs. This preference only hides the user-facing
+  // vulnerability notice; integrity mismatches stay visible.
+  if (!notificationsEnabled && kind === 'vulnerability') return null;
 
   const vulnerable = kind === 'vulnerability';
   const title = t(
@@ -56,6 +68,12 @@ export function InstanceSecurityBanner({ instanceName }: Props) {
       ? 'instance_security.notice_vulnerability'
       : 'instance_security.notice_integrity',
   );
+  const openSettings = onNavigate
+    ? () => {
+      requestSettingsFocus(FREETYPE_NOTIFICATIONS_SETTING_ID);
+      onNavigate('settings');
+    }
+    : undefined;
   const helpButton = (
     <Button
       size="sm"
@@ -92,6 +110,7 @@ export function InstanceSecurityBanner({ instanceName }: Props) {
         onClose={() => setInfoOpen(false)}
         report={report}
         kind={kind}
+        onOpenSettings={vulnerable ? openSettings : undefined}
       />
     </>
   );

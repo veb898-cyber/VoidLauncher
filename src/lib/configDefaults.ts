@@ -29,5 +29,7 @@ export function withConfigDefaults(config: AppConfig): AppConfig {
     check_mod_compatibility_on_update:
       config.check_mod_compatibility_on_update ?? true,
     auto_update_java: config.auto_update_java ?? true,
+    freetype_vulnerability_notifications:
+      config.freetype_vulnerability_notifications ?? true,
   };
 }

@@ -25,7 +25,7 @@ interface InstanceDetailProps {
   onNavigate?: (page: string) => void;
 }
 
-export function InstanceDetail({ onNavigate: _onNavigate }: InstanceDetailProps) {
+export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
   const t = useT();
   const bannerLabel = (id: string) => t(`home.banner_${id.replace(/-/g, '_')}` as MessageKey);
   const instances = useInstanceStore((s) => s.instances);
@@ -422,7 +422,7 @@ export function InstanceDetail({ onNavigate: _onNavigate }: InstanceDetailProps)
 
       {/* Read-only security status. Integrity and vulnerability status are
           separate: a matching SHA-1 is never presented as "safe". */}
-      <InstanceSecurityBanner key={instance.name} instanceName={instance.name} />
+      <InstanceSecurityBanner key={instance.name} instanceName={instance.name} onNavigate={onNavigate} />
 
       {/* Tabs: one frame slides between the buttons — the same motion the
           terminal filters and the modpack installers use. */}

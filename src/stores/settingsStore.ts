@@ -38,6 +38,8 @@ export interface AppConfig {
   check_mod_compatibility_on_update: boolean;
   /** Update the managed Java branch before launching an instance. */
   auto_update_java: boolean;
+  /** Show user-facing warnings for confirmed FreeType advisories. */
+  freetype_vulnerability_notifications: boolean;
 }
 
 export interface JavaInstallation {

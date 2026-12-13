@@ -21,6 +21,8 @@ interface Props {
   onClose: () => void;
   report: FreeTypeReport;
   kind: FreeTypeNoticeKind;
+  /** Optional deep link to the notification setting (vulnerability only). */
+  onOpenSettings?: () => void;
 }
 
 function openSource(url: string) {
@@ -85,7 +87,7 @@ function TechnicalDetails({ report }: { report: FreeTypeReport }) {
   );
 }
 
-function VulnerabilityBody({ report }: { report: FreeTypeReport }) {
+function VulnerabilityBody({ report, onOpenSettings }: { report: FreeTypeReport; onOpenSettings?: () => void }) {
   const t = useT();
   return (
     <>
@@ -136,6 +138,22 @@ function VulnerabilityBody({ report }: { report: FreeTypeReport }) {
           })}
         </div>
       </section>
+
+      <p className="security-info__notifications">
+        {t('instance_security.freetype_notifications_reminder')}
+        {onOpenSettings && (
+          <>
+            {' '}
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label={t('instance_security.freetype_notifications_open_settings_aria')}
+            >
+              {t('instance_security.freetype_notifications_open_settings')}
+            </button>
+          </>
+        )}
+      </p>
 
       <div className="security-info__columns">
         <section className="security-info__section">
@@ -188,11 +206,17 @@ function IntegrityBody({ report }: { report: FreeTypeReport }) {
  * information lives here, inside the launcher's normal Modal (focus trap,
  * Escape, themed glass).
  */
-export function FreeTypeInfoModal({ open, onClose, report, kind }: Props) {
+export function FreeTypeInfoModal({ open, onClose, report, kind, onOpenSettings }: Props) {
   const t = useT();
   const title = kind === 'vulnerability'
     ? t('instance_security.modal_title_vulnerability')
     : t('instance_security.modal_title_integrity');
+  const openSettings = onOpenSettings
+    ? () => {
+      onClose();
+      onOpenSettings();
+    }
+    : undefined;
 
   return (
     <Modal
@@ -209,7 +233,9 @@ export function FreeTypeInfoModal({ open, onClose, report, kind }: Props) {
       )}
     >
       <div className="security-info">
-        {kind === 'vulnerability' ? <VulnerabilityBody report={report} /> : <IntegrityBody report={report} />}
+        {kind === 'vulnerability'
+          ? <VulnerabilityBody report={report} onOpenSettings={openSettings} />
+          : <IntegrityBody report={report} />}
       </div>
     </Modal>
   );

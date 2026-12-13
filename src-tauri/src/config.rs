@@ -242,6 +242,12 @@ pub struct AppConfig {
     /// branch required by an instance before launching it. Defaults to true.
     #[serde(default = "default_true")]
     pub auto_update_java: bool,
+    /// Show the user-facing FreeType vulnerability notice when an instance
+    /// contains a version with a confirmed advisory. Defaults to true for
+    /// configs written before this field existed. Integrity mismatches are
+    /// independent and are never hidden by this preference.
+    #[serde(default = "default_true")]
+    pub freetype_vulnerability_notifications: bool,
 }
 
 fn default_client_id() -> String {
@@ -349,6 +355,7 @@ impl Default for AppConfig {
             check_mod_compatibility_on_install: true,
             check_mod_compatibility_on_update: true,
             auto_update_java: true,
+            freetype_vulnerability_notifications: true,
         }
     }
 }
@@ -904,6 +911,12 @@ mod tests {
         assert!(config.check_mod_compatibility_on_install);
         assert!(config.check_mod_compatibility_on_update);
         assert!(config.auto_update_java);
+        assert!(config.freetype_vulnerability_notifications);
+    }
+
+    #[test]
+    fn freetype_vulnerability_notifications_default_to_true() {
+        assert!(AppConfig::default().freetype_vulnerability_notifications);
     }
 
     #[test]
@@ -916,6 +929,7 @@ mod tests {
             check_mod_compatibility_on_install: false,
             check_mod_compatibility_on_update: false,
             auto_update_java: false,
+            freetype_vulnerability_notifications: false,
             ..AppConfig::default()
         };
         config.save().unwrap();
@@ -924,6 +938,7 @@ mod tests {
         assert!(!loaded.check_mod_compatibility_on_install);
         assert!(!loaded.check_mod_compatibility_on_update);
         assert!(!loaded.auto_update_java);
+        assert!(!loaded.freetype_vulnerability_notifications);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

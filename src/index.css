@@ -7808,3 +7808,29 @@ html[data-reduce-effects='on'] .ping-bars--checking .ping-bars__bar {
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
 }
+
+.security-info__notifications {
+  margin: 0;
+  padding-top: var(--space-sm);
+  border-top: 1px solid var(--surface-border);
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+
+.security-info__notifications button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.security-info__notifications button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
