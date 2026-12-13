@@ -237,46 +237,67 @@ pub async fn cmd_read_image_file(path: String) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
-/// host and return it as a base64 data URL. The webview honors only the
-/// system proxy without our proxy->direct fallback, so images embedded in
-/// Modrinth/CurseForge markdown often fail to render when loaded directly.
-/// SSRF guard: the URL must be http(s), and both the original and the final
-/// redirect host must resolve to a PUBLIC address (loopback / private /
-/// link-local targets are refused). Response is capped at 10 MB.
-#[tauri::command]
-/// Extract the host portion of a URL. Handles IPv6 literals in brackets
-/// (with or without a port), a trailing port, and userinfo (`user@host`).
-/// Returns `None` when there is no parseable host.
-///
-/// Security note: we deliberately parse independently of `url`'s URL crate
-/// semantics here so the SSRF guard can never be confused by scheme or
-/// authority edge cases that a URL parser might normalise differently.
-fn extract_host(url: &str) -> Option<String> {
-    let rest = url.split("://").nth(1)?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    // Strip userinfo if present.
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-
-    // Bracketed IPv6 literal, e.g. `[::1]` or `[2001:db8::1]:8080`.
-    if host_port.starts_with('[') {
-        let close = host_port.find(']')?;
-        let host = &host_port[1..close];
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_string())
-        }
-    } else {
-        // IPv4 / hostname, possibly with a port.
-        let host = host_port.split(':').next()?;
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_string())
-        }
+/// Reject URL text that can make a hand-written authority parser disagree
+/// with the WHATWG parser. Backslashes are normalised to `/` by `url` and
+/// control characters are stripped/ignored by some URL consumers, so both are
+/// refused before the URL reaches `Url::parse`.
+fn reject_ambiguous_url_text(raw: &str) -> Result<(), String> {
+    if raw
+        .chars()
+        .any(|character| character == '\\' || character.is_control())
+    {
+        return Err("URL contains characters that can change host parsing".to_string());
     }
+    Ok(())
+}
+
+/// Validate the parsed URL used by the page-asset fetcher. The caller must
+/// obtain the hostname and port from this same `Url` object for DNS validation
+/// and IP pinning — never from a second hand-written parse.
+fn validate_page_asset_url_object(url: &reqwest::Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("Only https URLs are allowed".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not contain a username or password".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("URL has no host".to_string());
+    }
+    // An explicit :443 is equivalent to no port; every other port is refused
+    // so an allowlisted/public hostname cannot address an unrelated service.
+    if url.port().is_some_and(|port| port != 443) {
+        return Err("Only the standard HTTPS port 443 is allowed".to_string());
+    }
+    Ok(())
+}
+
+fn validate_page_asset_url(raw: &str) -> Result<reqwest::Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("URL is empty".to_string());
+    }
+    reject_ambiguous_url_text(raw)?;
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
+    validate_page_asset_url_object(&url)?;
+    Ok(url)
+}
+
+/// Hostname (or IP literal) from the already validated URL, with IPv6
+/// brackets removed. This exact string is used for DNS resolution and for
+/// reqwest's `resolve()` pinning.
+fn page_asset_host(url: &reqwest::Url) -> Result<String, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    Ok(host.to_string())
 }
 
 /// True when `ip` is a routable public address. Every private / loopback /
@@ -355,166 +376,462 @@ fn is_v4_reserved(v4: &std::net::Ipv4Addr) -> bool {
     }
 }
 
-/// Resolve a URL's host and decide whether it points at a purely public
-/// address. IP literals (v4 and v6) are judged directly; hostnames are
-/// resolved to all of their addresses and every one must be public (if any
-/// single address is private/local the host is refused) — this catches a
-/// hostname that resolves to 127.0.0.1 or a private NAT range.
-///
-/// Returns the host name plus the validated addresses so the caller can PIN
-/// them for the actual request. Without pinning there is a DNS-rebinding
-/// TOCTOU: the name could resolve to a public IP here and to a private one
-/// microseconds later, when `reqwest` resolves it again for the fetch.
-async fn resolve_public_host(url: &str) -> Result<(String, Vec<std::net::IpAddr>), String> {
-    let host = extract_host(url).ok_or_else(|| "Invalid URL".to_string())?;
+/// Every DNS answer of a page-asset host must be a public address. A mixed
+/// answer is rejected outright: accepting only the public entries would leave
+/// the hostname free to choose a private address when the OS/reqwest resolves
+/// it again.
+fn validate_page_asset_addrs(addrs: &[std::net::IpAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("Host resolved to no addresses".to_string());
+    }
+    if !addrs.iter().all(|ip| is_public_ip(*ip)) {
+        return Err("Refusing to fetch from a private address".to_string());
+    }
+    Ok(())
+}
+
+/// Resolve the hostname taken from the already validated URL and return the
+/// exact hostname plus the validated addresses for reqwest pinning. IP
+/// literals are checked directly; hostnames are resolved to all of their
+/// addresses. No second hand-written host extraction is involved.
+async fn resolve_page_asset_target(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::IpAddr>), String> {
+    let host = page_asset_host(url)?;
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return if is_public_ip(ip) {
-            Ok((host, vec![ip]))
-        } else {
-            Err("Refusing to fetch from a private address".to_string())
-        };
+        if !is_public_ip(ip) {
+            return Err("Refusing to fetch from a private address".to_string());
+        }
+        return Ok((host, vec![ip]));
     }
     let host_lookup = host.clone();
     let ips = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
         match (host_lookup.as_str(), 443u16).to_socket_addrs() {
             Ok(addrs) => {
-                let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
-                if ips.is_empty() {
-                    return Err("Host resolved to no addresses".to_string());
-                }
+                let ips: Vec<std::net::IpAddr> = addrs.map(|addr| addr.ip()).collect();
+                validate_page_asset_addrs(&ips)?;
                 Ok(ips)
             }
-            Err(e) => Err(e.to_string()),
+            Err(error) => Err(error.to_string()),
         }
     })
     .await
-    .map_err(|e| e.to_string())??;
-    if !ips.iter().all(|ip| is_public_ip(*ip)) {
-        return Err("Refusing to fetch from a private address".to_string());
-    }
+    .map_err(|error| error.to_string())??;
     Ok((host, ips))
 }
 
+/// Resolve one redirect Location against the current URL and validate it with
+/// the same parser as the initial URL. The raw Location is checked before
+/// joining so a backslash/control character cannot be normalised away by the
+/// URL crate before it reaches the request.
+fn page_asset_redirect(current: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("Empty redirect location".to_string());
+    }
+    reject_ambiguous_url_text(location)?;
+    let next = current
+        .join(location)
+        .map_err(|_| "Invalid redirect location".to_string())?;
+    validate_page_asset_url_object(&next)?;
+    Ok(next)
+}
+
 /// GET a URL through a client that pins `host` to the validated `addrs`.
-/// Mirrors the global "proxy, then direct on network failure" behavior —
-/// but both clients keep the pin, so the fallback cannot re-resolve DNS.
+///
+/// The client choice is made before the request: an HTTP proxy cannot enforce
+/// a locally validated IP for a hostname (the proxy resolves the CONNECT
+/// target again), so that path falls back to a direct pinned connection unless
+/// proxy-only mode forbids it. SOCKS4/5 use local DNS and therefore keep the
+/// pin, and IP-literal targets cannot be rebound at all.
 async fn send_pinned(
-    url: &str,
+    url: &reqwest::Url,
     host: &str,
     addrs: &[std::net::IpAddr],
 ) -> Result<reqwest::Response, String> {
-    let client = crate::download::pinned_http_client(host, addrs).map_err(|e| e.to_string())?;
-    match client.get(url).send().await {
-        Ok(r) => Ok(r),
-        Err(e) => {
-            if crate::download::proxy_enabled()
-                && !crate::download::proxy_only_enabled()
-                && crate::download::active_proxy_raw().is_some()
-            {
-                let direct = crate::download::pinned_http_client_direct(host, addrs)
-                    .map_err(|e2| e2.to_string())?;
-                match direct.get(url).send().await {
-                    Ok(r) => Ok(r),
-                    Err(_) => Err(e.to_string()),
-                }
-            } else {
-                Err(e.to_string())
-            }
+    let client = crate::download::page_asset_pinned_client(host, addrs)
+        .map_err(|error| error.to_string())?;
+    client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Read a response body with a hard streaming cap. Unlike `Response::bytes()`
+/// this never buffers more than `max_bytes`: a chunked or lying server cannot
+/// force an allocation above the cap, and a broken stream is a clean refusal.
+async fn read_capped_body(resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    use futures::StreamExt;
+
+    if let Some(length) = resp.content_length() {
+        if length > max_bytes as u64 {
+            return None;
         }
+    }
+    let capacity = resp.content_length().unwrap_or(0).min(max_bytes as u64) as usize;
+    let mut body = Vec::with_capacity(capacity);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                tracing::debug!(
+                    target: "launcher",
+                    "Page asset stream failed: {}",
+                    error
+                );
+                return None;
+            }
+        };
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+/// Sniff the MIME type from magic bytes; fall back to the final URL's
+/// extension. Kept separate so the streaming test can assert that a rejected
+/// body never becomes a partial data URL.
+fn page_asset_mime(bytes: &[u8], url: &reqwest::Url) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        return Some("image/svg+xml");
+    }
+    let extension = url
+        .path()
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        _ => None,
     }
 }
 
+/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
+/// host and return it as a base64 data URL. The webview honors only the
+/// system proxy without our proxy->direct fallback, so images embedded in
+/// Modrinth/CurseForge markdown often fail to render when loaded directly.
+///
+/// Security invariant: one `reqwest::Url` is the source of truth for the
+/// scheme, hostname, port and userinfo check, for DNS resolution and for the
+/// `resolve()` pin used by the actual request. Redirects repeat the whole
+/// validation/pinning cycle manually.
 #[tauri::command]
 pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String> {
     const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
     const MAX_REDIRECTS: usize = 5;
 
-    let url = url.trim().to_string();
-    if !url.starts_with("https://") {
-        return Err("Only https URLs are allowed".into());
-    }
+    let mut current = validate_page_asset_url(&url)?;
 
-    // Follow redirects manually so EVERY hop's host is validated and pinned
-    // before the request goes out (reqwest would follow them itself without
-    // our IP pinning, re-opening the rebinding window).
-    let mut current = url.clone();
+    // Follow redirects manually so every hop is parsed, DNS-validated and
+    // pinned before the next request goes out. The pinned clients explicitly
+    // disable reqwest's automatic redirect following.
     let mut response = None;
     for _ in 0..=MAX_REDIRECTS {
-        let (host, addrs) = resolve_public_host(&current).await?;
+        let (host, addrs) = resolve_page_asset_target(&current).await?;
         let resp = send_pinned(&current, &host, &addrs).await?;
         if resp.status().is_redirection() {
             let Some(location) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|value| value.to_str().ok())
             else {
                 return Ok(None);
             };
-            let Ok(base) = reqwest::Url::parse(&current) else {
-                return Ok(None);
+            let next = match page_asset_redirect(&current, location) {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "launcher",
+                        "Refused page asset redirect: {}",
+                        error
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(next) = base.join(location) else {
-                return Ok(None);
-            };
-            if next.scheme() != "https" {
-                return Ok(None);
-            }
-            current = next.to_string();
+            current = next;
             continue;
         }
-        response = Some(resp);
+        response = Some((resp, current));
         break;
     }
-    let Some(resp) = response else {
+    let Some((resp, final_url)) = response else {
         // Too many redirects — give up quietly like other non-fatal cases.
         return Ok(None);
     };
     if !resp.status().is_success() {
         return Ok(None);
     }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_ASSET_BYTES {
-            return Ok(None);
-        }
-    }
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_ASSET_BYTES => b,
-        _ => return Ok(None),
+    let Some(bytes) = read_capped_body(resp, MAX_ASSET_BYTES).await else {
+        return Ok(None);
     };
-
-    // Sniff the MIME type from magic bytes; fall back to the extension.
-    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif"
-    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        "image/svg+xml"
-    } else {
-        match current
-            .split('?')
-            .next()
-            .and_then(|p| p.rsplit('.').next())
-            .unwrap_or("")
-        {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "svg" => "image/svg+xml",
-            "avif" => "image/avif",
-            _ => return Ok(None),
-        }
+    let Some(mime) = page_asset_mime(&bytes, &final_url) else {
+        return Ok(None);
     };
     let b64 = crate::commands::mods::base64_encode_pub(&bytes);
     Ok(Some(format!("data:{};base64,{}", mime, b64)))
 }
 
-/// Apply the proxy policy from the still-unsaved Network settings values.
+#[cfg(test)]
+mod page_asset_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn public_v4() -> std::net::IpAddr {
+        "8.8.8.8".parse().unwrap()
+    }
+
+    fn public_v6() -> std::net::IpAddr {
+        "2606:4700:4700::1111".parse().unwrap()
+    }
+
+    fn private_v4() -> std::net::IpAddr {
+        "127.0.0.1".parse().unwrap()
+    }
+
+    fn mapped_private_v6() -> std::net::IpAddr {
+        "::ffff:127.0.0.1".parse().unwrap()
+    }
+
+    #[test]
+    fn rejects_ssrf_shaped_initial_urls() {
+        for bad in [
+            r"https://internal.corp\@public.example/x",
+            r"https://public.example\@127.0.0.1/x",
+            "https://user@public.example/x",
+            "https://user:password@public.example/x",
+            "https://public.example:8443/x",
+            "http://public.example/x",
+            "https://public.example/\u{0}",
+        ] {
+            assert!(
+                validate_page_asset_url(bad).is_err(),
+                "URL must be rejected before any request: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_normal_https_and_explicit_443() {
+        for good in [
+            "https://public.example/logo.png",
+            "https://public.example:443/logo.png",
+            "https://public.example/path?query=1#fragment",
+            "https://[2606:4700:4700::1111]/logo.png",
+        ] {
+            assert!(
+                validate_page_asset_url(good).is_ok(),
+                "valid page-asset URL was rejected: {good}"
+            );
+        }
+        let url = validate_page_asset_url("https://[2606:4700:4700::1111]/x").unwrap();
+        assert_eq!(page_asset_host(&url).unwrap(), "2606:4700:4700::1111");
+        let url = validate_page_asset_url("https://public.example/x").unwrap();
+        assert_eq!(page_asset_host(&url).unwrap(), "public.example");
+    }
+
+    #[tokio::test]
+    async fn rejects_private_and_mapped_ip_literals_without_dns() {
+        for raw in [
+            "https://127.0.0.1/x",
+            "https://10.0.0.1/x",
+            "https://192.168.1.1/x",
+            "https://169.254.1.1/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+        ] {
+            let url = validate_page_asset_url(raw).unwrap();
+            assert!(
+                resolve_page_asset_target(&url).await.is_err(),
+                "private IP literal must be refused: {raw}"
+            );
+        }
+        let url = validate_page_asset_url("https://8.8.8.8/x").unwrap();
+        let (host, addrs) = resolve_page_asset_target(&url).await.unwrap();
+        assert_eq!(host, "8.8.8.8");
+        assert_eq!(addrs, vec![public_v4()]);
+    }
+
+    #[test]
+    fn address_policy_rejects_empty_mixed_and_private_dns_answers() {
+        assert!(validate_page_asset_addrs(&[]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v4()]).is_ok());
+        assert!(validate_page_asset_addrs(&[public_v4(), public_v6()]).is_ok());
+        assert!(validate_page_asset_addrs(&[public_v4(), private_v4()]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v6(), mapped_private_v6()]).is_err());
+    }
+
+    #[test]
+    fn redirects_revalidate_scheme_host_port_and_userinfo() {
+        let base = reqwest::Url::parse("https://public.example/start").unwrap();
+        for good in [
+            "/logo.png",
+            "https://public.example/logo.png",
+            "//public.example/logo.png",
+            "?image=logo.png",
+        ] {
+            assert!(
+                page_asset_redirect(&base, good).is_ok(),
+                "valid redirect was rejected: {good}"
+            );
+        }
+        for bad in [
+            "http://public.example/logo.png",
+            "https://user@public.example/logo.png",
+            "https://public.example:8443/logo.png",
+            r"https://public.example\@127.0.0.1/logo.png",
+            "https://public.example/\u{0}",
+        ] {
+            assert!(
+                page_asset_redirect(&base, bad).is_err(),
+                "unsafe redirect was accepted: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_ip_is_refused_before_request() {
+        let base = reqwest::Url::parse("https://public.example/start").unwrap();
+        for location in ["https://127.0.0.1/x", "https://[::1]/x"] {
+            let next = page_asset_redirect(&base, location).unwrap();
+            assert!(
+                resolve_page_asset_target(&next).await.is_err(),
+                "redirect target must be refused: {location}"
+            );
+        }
+    }
+
+    async fn spawn_http_response(response: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&response).await;
+            let _ = socket.shutdown().await;
+        });
+        format!("http://{address}/asset")
+    }
+
+    fn response_with_length(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn chunked_response(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        for chunk in chunks {
+            response.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        response
+    }
+
+    async fn fetch_response(url: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn streams_small_body_within_limit() {
+        let url = spawn_http_response(response_with_length(b"PNG!")).await;
+        let response = fetch_response(&url).await;
+        assert_eq!(
+            read_capped_body(response, 1024).await.as_deref(),
+            Some(b"PNG!".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_content_length_above_limit_before_body() {
+        let url = spawn_http_response(response_with_length(&vec![b'x'; 2048])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_chunked_body_without_content_length_above_limit() {
+        let first = vec![b'a'; 900];
+        let second = vec![b'b'; 900];
+        let url = spawn_http_response(chunked_response(&[&first, &second])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_single_oversized_chunk_without_buffering_it() {
+        let chunk = vec![b'z'; 4096];
+        let url = spawn_http_response(chunked_response(&[&chunk])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_body_as_a_clean_failure() {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        response.extend_from_slice(b"short");
+        let url = spawn_http_response(response).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_streaming_caps_are_each_enforced() {
+        let mut urls = Vec::new();
+        for size in [2048usize, 4096, 8192] {
+            urls.push(spawn_http_response(response_with_length(&vec![b'x'; size])).await);
+        }
+        let responses = futures::future::join_all(urls.iter().map(|url| fetch_response(url))).await;
+        let bodies = futures::future::join_all(
+            responses
+                .into_iter()
+                .map(|response| read_capped_body(response, 1024)),
+        )
+        .await;
+        assert!(bodies.iter().all(Option::is_none));
+    }
+}
 /// Persistence remains `cmd_save_config`; this lets the parent/child switches
 /// take effect immediately while the user is editing them.
 #[tauri::command]
@@ -1139,7 +1456,6 @@ mod open_folder_tests {
 
 #[cfg(test)]
 mod ssrf_tests {
-    use super::extract_host;
     use super::is_public_ip;
     use std::net::IpAddr;
 
@@ -1148,73 +1464,6 @@ mod ssrf_tests {
     }
     fn v6(s: &str) -> IpAddr {
         s.parse().unwrap()
-    }
-
-    // ==================== host extraction ====================
-
-    #[test]
-    fn extract_host_plain_hostname() {
-        assert_eq!(
-            extract_host("https://cdn.example.com/img.png"),
-            Some("cdn.example.com".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_with_port() {
-        assert_eq!(
-            extract_host("https://cdn.example.com:8443/img.png"),
-            Some("cdn.example.com".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv4() {
-        assert_eq!(
-            extract_host("https://127.0.0.1/x"),
-            Some("127.0.0.1".into())
-        );
-        assert_eq!(
-            extract_host("https://192.168.1.5:80/x"),
-            Some("192.168.1.5".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv6_literal() {
-        assert_eq!(extract_host("https://[::1]/x"), Some("::1".into()));
-        assert_eq!(
-            extract_host("https://[2001:db8::1]/x"),
-            Some("2001:db8::1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv6_literal_with_port() {
-        assert_eq!(extract_host("https://[::1]:8080/x"), Some("::1".into()));
-        assert_eq!(
-            extract_host("https://[fe80::1]:8443/x"),
-            Some("fe80::1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_strips_userinfo() {
-        assert_eq!(
-            extract_host("https://user@example.com/x"),
-            Some("example.com".into())
-        );
-        assert_eq!(
-            extract_host("https://a:b@127.0.0.1/x"),
-            Some("127.0.0.1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_missing_or_malformed() {
-        assert_eq!(extract_host("https:///x"), None);
-        assert_eq!(extract_host("not-a-url"), None);
-        assert_eq!(extract_host("https://[::1"), None); // unterminated bracket
     }
 
     // ==================== IPv4 addresses ====================
