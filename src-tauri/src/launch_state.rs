@@ -340,6 +340,16 @@ impl LaunchRegistry {
             .values()
             .any(|entry| matches!(entry.phase, LaunchPhase::Running | LaunchPhase::Starting))
     }
+
+    /// The same check from the perspective of one launch that is currently
+    /// preparing. The current `Starting` reservation must not block its own
+    /// Java update, while another launch must still prevent a runtime swap.
+    pub fn any_other_running_or_starting(&self, current: LaunchToken) -> bool {
+        self.lock().entries.values().any(|entry| {
+            entry.token != current.0
+                && matches!(entry.phase, LaunchPhase::Running | LaunchPhase::Starting)
+        })
+    }
 }
 
 /// Owns a `Preparing` reservation (import/install/creation) and releases

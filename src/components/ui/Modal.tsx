@@ -1,6 +1,23 @@
 import { type ReactNode, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 
+/**
+ * Open dialogs are ordered by the render pass that opened them, not by the
+ * order their effects ran: a dialog rendered inside another dialog always
+ * receives a higher number, while re-rendering a parent never changes its
+ * place. Escape and the focus trap only react in the highest open dialog.
+ */
+let modalSequence = 0;
+const openModalOrders = new Set<number>();
+
+function topModalOrder(): number {
+  let top = 0;
+  for (const order of openModalOrders) {
+    if (order > top) top = order;
+  }
+  return top;
+}
+
 interface ModalProps {
   open: boolean;
   onClose: () => void;
@@ -47,6 +64,22 @@ interface ModalProps {
 export function Modal({ open, onClose, title, children, footer, maxWidth, bare, fitContent, growWithContent, dense, dismissible = true }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const wasOpen = useRef(false);
+  const orderRef = useRef(0);
+
+  // Assign the open order during render. Parent dialogs render before their
+  // children, so a nested dialog is always above its parent. A later re-render
+  // of the parent (for example a new onClose callback) keeps the same order.
+  if (open && orderRef.current === 0) orderRef.current = ++modalSequence;
+  if (!open && orderRef.current !== 0) orderRef.current = 0;
+
+  useEffect(() => {
+    if (!open) return;
+    const order = orderRef.current;
+    openModalOrders.add(order);
+    return () => {
+      openModalOrders.delete(order);
+    };
+  }, [open]);
 
   // Focus management tied to the `open` flag only: on show, move focus into
   // the dialog (without stealing it from an already-focused element inside,
@@ -82,14 +115,13 @@ export function Modal({ open, onClose, title, children, footer, maxWidth, bare, 
       '[tabindex]:not([tabindex="-1"])',
     ].join(',');
 
-    const isTopmostDialog = () => {
-      const dialogs = Array.from(
-        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
-      );
-      return dialogs[dialogs.length - 1] === dialogRef.current;
-    };
+    const isTopmostDialog = () => orderRef.current > 0 && orderRef.current === topModalOrder();
 
     const handler = (e: KeyboardEvent) => {
+      // A lower dialog that handles the key first marks the event handled.
+      // This prevents a second dialog from closing after the top one already
+      // unmounted during the same key dispatch.
+      if (e.defaultPrevented) return;
       // Stacked dialogs each listen on window; let only the top one react.
       if (!isTopmostDialog()) return;
       if (e.key === 'Escape') {

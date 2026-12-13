@@ -46,7 +46,7 @@ The in-app report is safer than manually copying a log because it redacts known 
 
 ## Java problems
 
-- **Symptoms:** **Setting up Java** fails; **Java is missing or unusable**; the game exits immediately; the launcher reports a Java version or architecture problem.
+- **Symptoms:** **Preparing Java** fails; **Java is missing or unusable**; the game exits immediately; the launcher reports a Java version or architecture problem.
 - **Possible causes:** no compatible 64-bit Java; the configured Java path is missing or points to an unusable runtime; the required Java download failed because of network, disk or permissions; the selected Java does not match the Minecraft version.
 - **What to check:** open **Settings → Java & performance** and review detected Java installations, the Java path, available disk space and the network. For a per-instance path, open **Instance Settings → Java Path**.
 - **VoidLauncher tools:** download a managed Java runtime; clear an invalid custom path to return to auto-detection; run **Verify Files** and **Repair** for a missing required runtime; run Diagnostics.

@@ -78,9 +78,12 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'toast_success', category: 'general', kind: 'preference' },
   { id: 'toast_warning', category: 'general', kind: 'preference' },
   { id: 'toast_error', category: 'general', kind: 'preference' },
+  { id: 'freetype_vulnerability_notifications', category: 'general', kind: 'config' },
   { id: 'data_dir', category: 'general', kind: 'action' },
   { id: 'game_logs', category: 'general', kind: 'action' },
   { id: 'clear_cache', category: 'general', kind: 'action' },
+  { id: 'check_mod_compatibility_on_install', category: 'general', kind: 'config' },
+  { id: 'check_mod_compatibility_on_update', category: 'general', kind: 'config' },
 
   // Appearance — visual identity, interface language/fonts, Liquid Glass,
   // and the optional reduction of interface effects.
@@ -100,6 +103,7 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'java_path', category: 'java', kind: 'config' },
   { id: 'java_installations', category: 'java', kind: 'tool' },
   { id: 'java_downloads', category: 'java', kind: 'tool' },
+  { id: 'auto_update_java', category: 'java', kind: 'config' },
 
   // Network — proxy only; Rooms networking stays experimental.
   { id: 'proxy_enabled', category: 'network', kind: 'config' },
@@ -132,6 +136,10 @@ export const SETTINGS_UI_CONFIG_KEYS = [
   'proxy_only',
   'elyby_skins_in_game',
   'rooms_enabled',
+  'check_mod_compatibility_on_install',
+  'check_mod_compatibility_on_update',
+  'auto_update_java',
+  'freetype_vulnerability_notifications',
 ] as const;
 
 /**

@@ -1,5 +1,6 @@
 ﻿import { useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { Package, ShieldAlert } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { CustomSelect } from '../../components/ui/CustomSelect';
 import { Modal } from '../../components/ui/Modal';
@@ -41,6 +42,21 @@ export function GeneralSettings({ config, updateConfig }: GeneralSettingsProps) 
   const setToastCategory = useToastSettingsStore((s) => s.setCategory);
   const skinRefreshMode = useSkinSettingsStore((s) => s.refreshMode);
   const setSkinRefreshMode = useSkinSettingsStore((s) => s.setRefreshMode);
+
+  const compatibilityRows = [
+    {
+      id: 'check_mod_compatibility_on_install' as const,
+      checked: config.check_mod_compatibility_on_install,
+      title: t('settings.mod_compat_install_title'),
+      desc: t('settings.mod_compat_install_desc'),
+    },
+    {
+      id: 'check_mod_compatibility_on_update' as const,
+      checked: config.check_mod_compatibility_on_update,
+      title: t('settings.mod_compat_update_title'),
+      desc: t('settings.mod_compat_update_desc'),
+    },
+  ];
 
   const toastRows = [
     {
@@ -168,6 +184,34 @@ export function GeneralSettings({ config, updateConfig }: GeneralSettingsProps) 
       </section>
 
       <section className="settings-section">
+        <h2 className="settings-section__title">{t('settings.group_content')}</h2>
+        <p className="settings-section__desc">{t('settings.content_intro')}</p>
+
+        {compatibilityRows.map((row) => (
+          <div className="settings-row" data-setting-id={row.id} key={row.id}>
+            <div className="settings-row__info">
+              <div
+                className="settings-row__title"
+                style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+              >
+                <Package size={16} aria-hidden color="var(--primary)" />
+                {row.title}
+              </div>
+              <div className="settings-row__desc">{row.desc}</div>
+              <div className="settings-row__note">{t('settings.mod_compat_note')}</div>
+            </div>
+            <div className="settings-row__control">
+              <Toggle
+                checked={row.checked}
+                onChange={(value) => updateConfig(row.id, value)}
+                ariaLabel={row.title}
+              />
+            </div>
+          </div>
+        ))}
+      </section>
+
+      <section className="settings-section">
         <h2 className="settings-section__title">{t('settings.group_notifications')}</h2>
 
         {toastRows.map((row) => (
@@ -185,6 +229,31 @@ export function GeneralSettings({ config, updateConfig }: GeneralSettingsProps) 
             </div>
           </div>
         ))}
+
+        <div className="settings-row" data-setting-id="freetype_vulnerability_notifications">
+          <div className="settings-row__info">
+            <div
+              className="settings-row__title"
+              style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+            >
+              <ShieldAlert size={16} aria-hidden color="var(--primary)" />
+              {t('settings.freetype_notifications_title')}
+            </div>
+            <div className="settings-row__desc">
+              {t('settings.freetype_notifications_desc')}
+            </div>
+            <div className="settings-row__note">
+              {t('settings.freetype_notifications_note')}
+            </div>
+          </div>
+          <div className="settings-row__control">
+            <Toggle
+              checked={config.freetype_vulnerability_notifications}
+              onChange={(value) => updateConfig('freetype_vulnerability_notifications', value)}
+              ariaLabel={t('settings.freetype_notifications_title')}
+            />
+          </div>
+        </div>
       </section>
 
       <section className="settings-section">

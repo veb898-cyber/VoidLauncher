@@ -6,6 +6,7 @@
     <title>VoidLauncher</title>
     <meta name="description" content="VoidLauncher — A premium custom Minecraft launcher" />
     <script>
+      window.__voidSplashStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
       (function(){
         try {
           var t = localStorage.getItem('voidlauncher-theme');
@@ -27,6 +28,8 @@
           } else if (known) {
             document.documentElement.setAttribute('data-theme', t);
             document.documentElement.style.colorScheme = 'dark';
+          } else {
+            document.documentElement.style.colorScheme = 'dark';
           }
           // Optional interface-effect reduction. Applied before React so the
           // first frame already uses the saved choice; the performance store
@@ -35,19 +38,16 @@
             document.documentElement.setAttribute('data-reduce-effects', 'on');
           }
           // Liquid motion is always on; prefers-reduced-motion is honoured by
-          // the CSS media blocks and by useGooey in React. The optimization
-          // switch can also turn the gooey trails off. Must stay in sync with
+          // the CSS media blocks and by useGooey in React. Must stay in sync with
           // src/stores/themeStore.ts.
           document.documentElement.setAttribute('data-motion', 'liquid');
           var f = localStorage.getItem('voidlauncher-font');
           var cf = localStorage.getItem('voidlauncher-console-font');
-          // Legacy "inter" values are ignored (treated as default).
           if (f === 'monocraft') {
             document.documentElement.setAttribute('data-font', 'monocraft');
           }
           var validCf = (cf === 'auto' || cf === 'default' || cf === 'monocraft');
           if (!validCf) {
-            // Migrate from the short-lived "font scope" setting.
             var fs = localStorage.getItem('voidlauncher-font-scope');
             validCf = (fs === 'ui' || fs === 'all' || fs === 'logs');
           }
@@ -61,60 +61,143 @@
       })();
     </script>
     <style>
-      body { background: hsl(230, 25%, 7%); margin: 0; }
-      [data-theme="dark"] body, [data-theme="dark"] #splash { background: #000000; }
-      [data-theme="ember"] body, [data-theme="ember"] #splash { background: #121110; }
-      [data-theme="phosphor"] body, [data-theme="phosphor"] #splash { background: #080D09; }
-      [data-theme="carbon"] body, [data-theme="carbon"] #splash { background: #131618; }
-      [data-theme="lg"] body, [data-theme="lg"] #splash { background: hsl(228, 26%, 7%); }
-      [data-theme="phosphor"] #splash h1 { background: linear-gradient(135deg, #C8F0CE, #6DB37A); }
-      [data-theme="phosphor"] #splash-grad stop:first-child { stop-color: #C8F0CE; }
-      [data-theme="phosphor"] #splash-grad stop:last-child { stop-color: #6DB37A; }
-      [data-theme="phosphor"] .splash-spinner { border-color: rgba(155, 217, 163, 0.16); border-top-color: #9AD8A1; }
-      [data-theme="carbon"] #splash h1 { background: linear-gradient(135deg, #C6CFD4, #7D8A92); }
-      [data-theme="carbon"] #splash-grad stop:first-child { stop-color: #C6CFD4; }
-      [data-theme="carbon"] #splash-grad stop:last-child { stop-color: #7D8A92; }
-      [data-theme="carbon"] .splash-spinner { border-color: rgba(174, 185, 192, 0.16); border-top-color: #AAB4BA; }
+      :root {
+        --sp-bg: hsl(230, 25%, 7%);
+        --sp-bg-deep: hsl(232, 28%, 5%);
+        --sp-a: hsl(265, 100%, 65%);
+        --sp-b: hsl(200, 100%, 60%);
+        --sp-line: rgba(164, 184, 255, 0.12);
+        --sp-line-bright: rgba(188, 210, 255, 0.24);
+        --sp-glow: rgba(102, 168, 255, 0.24);
+        --sp-text-from: #f4f6ff;
+        --sp-text-to: #9dc5ff;
+      }
+      [data-theme="dark"] {
+        --sp-bg: #000000;
+        --sp-bg-deep: #000000;
+        --sp-a: hsl(210, 80%, 60%);
+        --sp-b: hsl(180, 70%, 50%);
+        --sp-line: rgba(120, 180, 255, 0.11);
+        --sp-line-bright: rgba(145, 205, 255, 0.24);
+        --sp-glow: rgba(71, 153, 235, 0.20);
+        --sp-text-from: #ffffff;
+        --sp-text-to: #92c8f8;
+      }
+      [data-theme="blueprint"] {
+        --sp-bg: #101214;
+        --sp-bg-deep: #0c0e10;
+        --sp-a: #D6B45A;
+        --sp-b: #8296A3;
+        --sp-line: rgba(130, 150, 163, 0.13);
+        --sp-line-bright: rgba(214, 180, 90, 0.26);
+        --sp-glow: rgba(214, 180, 90, 0.14);
+        --sp-text-from: #EFE9D6;
+        --sp-text-to: #A7B8C4;
+      }
+      [data-theme="ember"] {
+        --sp-bg: #121110;
+        --sp-bg-deep: #0d0c0b;
+        --sp-a: #DCA568;
+        --sp-b: #A96F3E;
+        --sp-line: rgba(201, 138, 79, 0.13);
+        --sp-line-bright: rgba(220, 165, 104, 0.26);
+        --sp-glow: rgba(201, 138, 79, 0.16);
+        --sp-text-from: #EFE6DC;
+        --sp-text-to: #D49D65;
+      }
+      [data-theme="phosphor"] {
+        --sp-bg: #080D09;
+        --sp-bg-deep: #050906;
+        --sp-a: #C8F0CE;
+        --sp-b: #6DB37A;
+        --sp-line: rgba(154, 216, 161, 0.12);
+        --sp-line-bright: rgba(154, 216, 161, 0.26);
+        --sp-glow: rgba(94, 190, 108, 0.18);
+        --sp-text-from: #DDF7E1;
+        --sp-text-to: #7FC88C;
+      }
+      [data-theme="carbon"] {
+        --sp-bg: #141719;
+        --sp-bg-deep: #0f1214;
+        --sp-a: #C6CFD4;
+        --sp-b: #7D8B94;
+        --sp-line: rgba(174, 185, 192, 0.12);
+        --sp-line-bright: rgba(198, 207, 212, 0.24);
+        --sp-glow: rgba(174, 185, 192, 0.14);
+        --sp-text-from: #ECEFF1;
+        --sp-text-to: #98A4AC;
+      }
+      [data-theme="lg"] {
+        --sp-bg: hsl(228, 26%, 7%);
+        --sp-bg-deep: hsl(228, 30%, 5%);
+        --sp-a: hsl(214, 100%, 66%);
+        --sp-b: hsl(190, 95%, 60%);
+        --sp-line: rgba(210, 228, 255, 0.12);
+        --sp-line-bright: rgba(226, 240, 255, 0.28);
+        --sp-glow: rgba(64, 178, 255, 0.24);
+        --sp-text-from: #F3F7FF;
+        --sp-text-to: #8ACEFF;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--sp-bg);
+      }
+
       #splash {
-        position: fixed; inset: 0; z-index: 9999;
-        display: flex; flex-direction: column;
-        align-items: center; justify-content: center;
-        background: hsl(230, 25%, 7%);
-        transition: opacity 0.4s ease-out;
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background:
+          radial-gradient(ellipse 68% 58% at 50% 48%, var(--sp-bg) 0%, var(--sp-bg-deep) 100%);
+        opacity: 1;
+        transform: scale(1);
+        transition:
+          opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+        user-select: none;
       }
-      #splash.fade-out { opacity: 0; pointer-events: none; }
-      #splash svg { width: 64px; height: 64px; margin-bottom: 24px; }
-      #splash h1 {
-        font-family: 'Inter', sans-serif; font-size: 24px; font-weight: 700;
-        background: linear-gradient(135deg, hsl(265, 100%, 65%), hsl(200, 100%, 60%));
-        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-        margin: 0 0 16px; letter-spacing: 2px;
+
+      #splash.is-leaving {
+        opacity: 0;
+        transform: scale(1.018);
+        pointer-events: none;
       }
-      .splash-spinner {
-        width: 32px; height: 32px; border-radius: 50%;
-        border: 3px solid rgba(255,255,255,0.1);
-        border-top-color: hsl(265, 100%, 65%);
-        animation: splash-spin 0.8s linear infinite;
-      }
-      @keyframes splash-spin { to { transform: rotate(360deg); } }
+
+      .vl-splash__stage { display:flex; flex-direction:column; align-items:center; padding:24px 32px; }
+      .vl-splash__title { margin:0; color:var(--sp-text-from); font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif; font-size:20px; font-weight:650; letter-spacing:.22em; text-indent:.22em; line-height:1.2; opacity:0; transform:translateY(5px); animation:vl-title-enter 300ms cubic-bezier(.22,1,.36,1) 40ms forwards; }
+      .vl-splash__horizon { position:relative; width:104px; height:2px; margin-top:16px; overflow:hidden; background:var(--sp-line-bright); opacity:0; animation:vl-horizon-enter 260ms ease-out 150ms forwards; }
+      .vl-splash__horizon-beam { position:absolute; inset:0; width:42%; background:var(--sp-a); transform:translateX(-110%); }
+      #splash.is-waiting .vl-splash__horizon-beam { animation:vl-beam-sweep 1.4s cubic-bezier(.4,0,.6,1) infinite; }
+      @keyframes vl-title-enter { to { opacity:1; transform:translateY(0); } }
+      @keyframes vl-horizon-enter { to { opacity:1; } }
+      @keyframes vl-beam-sweep { 0% { transform:translateX(-110%); } 100% { transform:translateX(250%); } }
+      @media (prefers-reduced-motion:reduce) { #splash { transition:opacity 120ms ease-out; } #splash.is-leaving { transform:none; } .vl-splash__title,.vl-splash__horizon { animation:none!important; opacity:1!important; transform:none!important; } .vl-splash__horizon-beam { display:none; } }
+      [data-reduce-effects="on"] .vl-splash__horizon-beam { display:none; }
     </style>
   </head>
   <body>
-    <div id="splash">
-      <svg viewBox="0 0 24 24" fill="none" stroke="url(#splash-grad)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-        <defs>
-          <linearGradient id="splash-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="hsl(265, 100%, 65%)" />
-            <stop offset="100%" stop-color="hsl(200, 100%, 60%)" />
-          </linearGradient>
-        </defs>
-        <path d="M12 2L2 7l10 5 10-5-10-5z" />
-        <path d="M2 17l10 5 10-5" />
-        <path d="M2 12l10 5 10-5" />
-      </svg>
-      <h1>VOIDLAUNCHER</h1>
-      <div class="splash-spinner"></div>
+    <div id="splash" role="status" aria-label="VoidLauncher starting">
+      <div class="vl-splash__stage">
+        <h1 class="vl-splash__title">VOIDLAUNCHER</h1>
+        <div class="vl-splash__horizon" aria-hidden="true"><div class="vl-splash__horizon-beam"></div></div>
+      </div>
     </div>
+    <script>
+      // Last-resort failsafe in case the module bundle fails to load/mount at all.
+      window.__voidSplashFailsafe = setTimeout(function () {
+        var s = document.getElementById('splash');
+        if (!s) return;
+        s.classList.remove('is-waiting');
+        s.classList.add('is-leaving');
+        setTimeout(function () { if (s.parentNode) s.parentNode.removeChild(s); }, 320);
+      }, 10000);
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

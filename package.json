@@ -10,8 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e:build": "npm run build && node e2e/build.mjs",
-    "test:e2e": "npm run test:e2e:build && node --test e2e/compatibility-review.test.mjs",
-    "test:e2e:only": "node --test e2e/compatibility-review.test.mjs",
+    "test:e2e": "npm run test:e2e:build && node --test --test-concurrency=1 e2e/compatibility-review.test.mjs e2e/startup-splash.test.mjs",
+    "test:e2e:only": "node --test --test-concurrency=1 e2e/compatibility-review.test.mjs e2e/startup-splash.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

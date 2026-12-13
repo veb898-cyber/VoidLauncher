@@ -239,14 +239,24 @@ export function collectArtifacts({ dataDir, artifactDir, app }) {
   if (!artifactDir) return;
   mkdirSync(artifactDir, { recursive: true });
   const logPath = join(dataDir, 'logs', 'launcher.log');
-  if (existsSync(logPath)) {
-    cpSync(logPath, join(artifactDir, 'launcher.log'));
+  // Diagnostics are best-effort: a log file held by WebView2 or Defender must
+  // never turn an already failing test into an access-denied crash.
+  try {
+    if (existsSync(logPath)) {
+      cpSync(logPath, join(artifactDir, 'launcher.log'));
+    }
+  } catch (error) {
+    console.warn(`[e2e] could not copy launcher.log: ${error?.message ?? error}`);
   }
   const appLog = app?.logs?.();
   if (appLog) {
-    writeFileSync(
-      join(artifactDir, 'process.log'),
-      `stdout:\n${appLog.stdout}\n\nstderr:\n${appLog.stderr}`,
-    );
+    try {
+      writeFileSync(
+        join(artifactDir, 'process.log'),
+        `stdout:\n${appLog.stdout}\n\nstderr:\n${appLog.stderr}`,
+      );
+    } catch (error) {
+      console.warn(`[e2e] could not write process.log: ${error?.message ?? error}`);
+    }
   }
 }

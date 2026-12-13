@@ -24,6 +24,12 @@ interface JavaDownloadState {
   ) => void;
   /** Remove one major, or every entry when `majorVersion` is omitted. */
   clear: (majorVersion?: number) => void;
+  /**
+   * Drop non-terminal auto-update failures once the launch they belonged to is
+   * over. Other downloads (for example one started from Settings) must stay
+   * visible, so only the dedicated failure stage is removed.
+   */
+  clearStaleAutoUpdateErrors: () => void;
 }
 
 /**
@@ -58,5 +64,17 @@ export const useJavaDownloadStore = create<JavaDownloadState>((set) => ({
       const next = { ...state.active };
       delete next[majorVersion];
       return { active: next };
+    }),
+  clearStaleAutoUpdateErrors: () =>
+    set((state) => {
+      const next = { ...state.active };
+      let changed = false;
+      for (const [major, entry] of Object.entries(next)) {
+        if (entry.stage === 'auto_update_error') {
+          delete next[Number(major)];
+          changed = true;
+        }
+      }
+      return changed ? { active: next } : state;
     }),
 }));

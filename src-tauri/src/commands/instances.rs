@@ -24,11 +24,28 @@ pub async fn cmd_check_instance_freetype_security(
         let guard = state.config.lock().map_err(|e| e.to_string())?;
         guard.clone()
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         crate::instance_security::check_instance_freetype(&config, &instance_name)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let report = result.map_err(|error| {
+        tracing::warn!(target: "security", "FreeType check failed: {}", error);
+        error
+    })?;
+    // Keep the full technical state available in launcher.log even when the
+    // ordinary instance page intentionally hides unknown/unlisted versions.
+    tracing::debug!(
+        target: "security",
+        "FreeType status {:?} (integrity {:?}, FreeType {:?}, LWJGL {:?}, advisories {:?}): {:?}",
+        report.status,
+        report.integrity,
+        report.freetype_version,
+        report.lwjgl_version,
+        report.advisories.iter().map(|advisory| advisory.id).collect::<Vec<_>>(),
+        report.reason
+    );
+    Ok(report)
 }
 
 /// Validate an instance name. Used by every Tauri command that takes an

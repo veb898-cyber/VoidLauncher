@@ -438,6 +438,7 @@ async fn ensure_java_for_launch(
     version_info: &versions::VersionInfo,
     instance: &instances::Instance,
     config: &crate::config::AppConfig,
+    can_update_java: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<crate::java::JavaInstallation, String> {
     let req = crate::java::JavaRequirement {
         major: version_info.required_java_major(),
@@ -446,8 +447,8 @@ async fn ensure_java_for_launch(
         allow_newer: false,
     };
 
-    let installations = launch::find_all_java_installations(data_dir);
-    let choice = crate::java::resolve_java(
+    let mut installations = launch::find_all_java_installations(data_dir);
+    let mut choice = crate::java::resolve_java(
         &req,
         instance.java_path.as_deref(),
         config.java_path.as_deref(),
@@ -459,6 +460,81 @@ async fn ensure_java_for_launch(
         version_info.required_java_major(),
         choice
     );
+
+    // Auto-update only the exact managed branch selected by the normal
+    // resolver. Explicit instance/settings paths are never touched, and an
+    // update can never change Java 21 into Java 25 (or vice versa).
+    let explicit_java_path = instance.java_path.is_some() || config.java_path.is_some();
+    if !explicit_java_path {
+        let selected_managed_major = match &choice {
+            crate::java::JavaChoice::Selected { install }
+                if java_download::is_managed_runtime_path(data_dir, &install.path, req.major) =>
+            {
+                Some(req.major)
+            }
+            _ => None,
+        };
+        if java_download::auto_update_target_major(
+            req.major,
+            config.auto_update_java,
+            false,
+            selected_managed_major,
+        )
+        .is_some()
+        {
+            if can_update_java() {
+                events::emit_log(
+                    app,
+                    "info",
+                    "launch",
+                    &format!("Checking for Java {} updates...", req.major),
+                );
+                match java_download::auto_update_managed_java_for_launch(
+                    req.major,
+                    data_dir,
+                    app,
+                    can_update_java.clone(),
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        events::emit_log(
+                            app,
+                            "info",
+                            "launch",
+                            &format!(
+                                "Java {} updated; continuing with the same Java branch.",
+                                req.major
+                            ),
+                        );
+                        installations = launch::find_all_java_installations(data_dir);
+                        choice = crate::java::resolve_java(
+                            &req,
+                            instance.java_path.as_deref(),
+                            config.java_path.as_deref(),
+                            &installations,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        events::emit_log(
+                            app,
+                            "error",
+                            "launch",
+                            &format!("Could not start the Java {} update: {}", req.major, error),
+                        );
+                        return Err(error.to_string());
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    target: "launcher",
+                    "Java {} auto-update skipped while another game is running/starting",
+                    req.major
+                );
+            }
+        }
+    }
 
     match crate::java::preparation_from_choice(&choice) {
         Ok(crate::java::JavaPreparation::Ready { path, install }) => {
@@ -1615,14 +1691,35 @@ pub async fn cmd_launch_game(
         None
     };
 
+    // The current launch already holds `Starting`; it must not count as
+    // "another game" when deciding whether its Java runtime can be updated.
+    // A second launch or a live Minecraft process still blocks the swap.
+    let launch_registry = state.launches.clone();
+    let current_launch_token = reservation.token();
+    let java_update_data_dir = data_dir.clone();
+    let can_update_java = Arc::new(move || {
+        if launch_registry.any_other_running_or_starting(current_launch_token) {
+            return false;
+        }
+        let scan = crate::running_state::scan_games(&java_update_data_dir);
+        scan.confirmed.is_empty() && scan.unverified.is_empty()
+    });
+
     // Ensure a usable Java installation exists (download + verify through the
     // unified policy if missing). The returned installation — probed by M3.1,
     // so its architecture is known — is the ONE JVM for this run: the spawn
     // step below receives it verbatim and must not pick its own. The probe's
     // architecture also decides the native selection everywhere below, which
     // is why this runs BEFORE any version-file download.
-    let prepared_java =
-        ensure_java_for_launch(&app, &data_dir, &version_info, &instance, &config).await?;
+    let prepared_java = ensure_java_for_launch(
+        &app,
+        &data_dir,
+        &version_info,
+        &instance,
+        &config,
+        can_update_java,
+    )
+    .await?;
     let launch_target = crate::versions::TargetArch::from_java_arch(prepared_java.arch);
 
     // The actual JVM is known now. Resolve the same preset/heap the launch

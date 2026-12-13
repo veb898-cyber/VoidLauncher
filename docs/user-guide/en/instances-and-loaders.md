@@ -99,9 +99,11 @@ These controls are not identical. The **PLAY** button on an instance card starts
 
 When the game starts, the launcher may need to prepare Java and download missing files:
 
-1. If no suitable 64-bit Java runtime is available, the launcher opens **Setting up Java** and downloads a managed runtime.
+1. If no suitable 64-bit Java runtime is available, the launcher opens **Preparing Java** and downloads a managed runtime.
 2. The launcher downloads missing game files, assets or libraries.
 3. Minecraft starts.
+
+When **Settings → Java & performance → Update Java before launch** is on, VoidLauncher also checks the managed runtime selected for this instance for a newer maintenance release in the **same Java major**. It never upgrades Java 21 to Java 25 (or vice versa). The check uses a short cache, is skipped when another game is running, and falls back to the installed runtime if the update server is unavailable. A custom Java path is never modified.
 
 The first launch can take several minutes. Later launches usually start faster because the files are already present. The launcher updates the last played time and playtime for the instance.
 

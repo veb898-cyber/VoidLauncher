@@ -13,7 +13,7 @@ async function removeTempRoot(root) {
       rmSync(root, { recursive: true, force: true });
       return;
     } catch (error) {
-      const retryable = ['EBUSY', 'ENOTEMPTY', 'EPERM'].includes(error?.code);
+      const retryable = ['EBUSY', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error?.code);
       if (!retryable) {
         console.warn(`[e2e] could not remove temporary directory ${root}: ${error?.message ?? error}`);
         return;

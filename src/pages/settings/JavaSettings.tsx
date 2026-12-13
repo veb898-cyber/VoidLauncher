@@ -8,6 +8,7 @@ import { Button } from '../../components/ui/Button';
 import { RefreshIcon } from '../../components/ui/RefreshIcon';
 import { CustomSelect } from '../../components/ui/CustomSelect';
 import { SnakeSpinner } from '../../components/ui/SnakeSpinner';
+import { Toggle } from '../../components/ui/Toggle';
 import { Tooltip } from '../../components/ui/Tooltip';
 import { addToast } from '../../components/ui/Toast';
 import {
@@ -440,6 +441,25 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
               });
               if (selected) updateConfig('java_path', selected);
             }}>{t('settings.java_browse')}</Button>
+          </div>
+        </div>
+
+        <div className="settings-row" data-setting-id="auto_update_java">
+          <div className="settings-row__info">
+            <div className="settings-row__title">{t('settings.java_auto_update_title')}</div>
+            <div className="settings-row__desc">
+              {t('settings.java_auto_update_desc')}
+            </div>
+            <div className="settings-row__note">
+              {t('settings.java_auto_update_note')}
+            </div>
+          </div>
+          <div className="settings-row__control">
+            <Toggle
+              checked={config.auto_update_java}
+              onChange={(value) => updateConfig('auto_update_java', value)}
+              ariaLabel={t('settings.java_auto_update_title')}
+            />
           </div>
         </div>
 

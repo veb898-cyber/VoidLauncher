@@ -60,7 +60,22 @@ export async function startProvider() {
       }
 
       if (request.method === 'GET' && url.pathname === '/v2/search') {
-        return sendJson(200, { hits: [], offset: 0, limit: 20, total_hits: 0 });
+        const query = (url.searchParams.get('query') ?? '').trim().toLowerCase();
+        const hits = [...projects.values()]
+          .filter((project) => !query || project.title.toLowerCase().includes(query))
+          .map((project) => ({
+            slug: project.slug,
+            title: project.title,
+            description: project.description,
+            project_id: project.id,
+            author: 'E2E Fixture',
+            downloads: project.downloads,
+            icon_url: project.icon_url,
+            categories: project.categories,
+            versions: project.versions,
+            project_type: 'mod',
+          }));
+        return sendJson(200, { hits, offset: 0, limit: 20, total_hits: hits.length });
       }
 
       if (request.method === 'GET' && url.pathname.startsWith('/files/')) {

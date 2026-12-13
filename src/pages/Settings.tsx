@@ -11,6 +11,7 @@ import { RefreshIcon } from '../components/ui/RefreshIcon';
 import { SlidingTabs, slidingPanelId, slidingTabId, type SlidingTabDef } from '../components/ui/SlidingTabs';
 import { addToast } from '../components/ui/Toast';
 import { useT } from '../lib/i18n';
+import { consumeSettingsFocus } from '../lib/settingsNavigation';
 import { JavaSettings } from './settings/JavaSettings';
 import { AppearanceSettings } from './settings/AppearanceSettings';
 import { GeneralSettings } from './settings/GeneralSettings';
@@ -79,6 +80,25 @@ export function Settings() {
   useEffect(() => {
     setLocalConfig(config);
   }, [config]);
+
+  // Deep link from an instance warning: open General, reveal the requested
+  // setting, scroll it into view and focus its control once. The request is
+  // consumed immediately so later edits never re-trigger the scroll.
+  useEffect(() => {
+    if (!localConfig) return;
+    const target = consumeSettingsFocus();
+    if (!target) return;
+    setCategory('general');
+    const frame = requestAnimationFrame(() => {
+      const row = pageRef.current?.querySelector<HTMLElement>(
+        `[data-setting-id="${target}"]`,
+      );
+      if (!row) return;
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      row.querySelector<HTMLElement>('input, button')?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [localConfig]);
 
   const updateConfig = useCallback<UpdateConfig>((key, value) => {
     setLocalConfig((prev) => (prev ? { ...prev, [key]: value } : prev));
