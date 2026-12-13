@@ -362,10 +362,12 @@ fn nat64_well_known_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> 
 ///   mechanism, the registry does not mark it globally reachable, and
 ///   accepting it would require trusting relay behavior for embedded IPv4.
 /// - `2620:4f:8000::/48` (AS112) is globally reachable and is not blocked.
-/// - `64:ff9b::/96` is decoded and its IPv4 is checked with the IPv4 policy;
-///   `64:ff9b:1::/48` has no single embedded-IPv4 position and is blocked.
+/// - `64:ff9b::/96` is decoded and its IPv4 is checked with the IPv4 policy.
+///   Every other address in the enclosing `64:ff9b::/32` translation space is
+///   refused: `64:ff9b:1::/48` is local-use with no single embedded-IPv4
+///   position, and the remaining subprefixes are not ordinary global unicast.
 fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
-    ipv6_in(v6, [0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48) // 64:ff9b:1::/48
+    ipv6_in(v6, [0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 32) // translation space
         || ipv6_in(v6, [0x0100, 0, 0, 0, 0, 0, 0, 0], 64) // 100::/64 discard-only
         || ipv6_in(v6, [0x0100, 0, 0, 1, 0, 0, 0, 0], 64) // 100:0:0:1::/64 dummy
         || ipv6_in(v6, [0x2001, 0, 0, 0, 0, 0, 0, 0], 23) // IETF protocol assignments
@@ -1742,10 +1744,12 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("64:ff9b::ffff:ffff"))); // 255.255.255.255
         assert!(is_public_ip(v6("64:ff9b::808:808"))); // 8.8.8.8
 
-        // Local-use translation prefix has no single embedded-IPv4 position.
+        // Local-use and the rest of the translation /32 are refused.
         assert!(!is_public_ip(v6("64:ff9b:1::1")));
         assert!(!is_public_ip(v6("64:ff9b:1:ffff:ffff:ffff:ffff:ffff")));
-        // Not the well-known /96 or local-use /48 prefix.
+        assert!(!is_public_ip(v6("64:ff9b:0:1::1")));
+        assert!(!is_public_ip(v6("64:ff9b:2::1")));
+        // Not the well-known translation space.
         assert!(is_public_ip(v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff")));
     }
 
