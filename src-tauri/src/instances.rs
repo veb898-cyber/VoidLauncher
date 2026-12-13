@@ -489,33 +489,69 @@ impl Instance {
 /// from. A write failure is logged but must not hide the instance: the id
 /// stays valid for this run, and the next read will retry the migration.
 ///
-/// `expected_contents` is the exact snapshot the caller parsed. If another
-/// operation saved the instance in the meantime, the file no longer matches
-/// and the id write is skipped instead of overwriting that newer save.
-fn ensure_instance_id_at(
-    json_path: &Path,
-    instance: &mut Instance,
-    expected_contents: Option<&str>,
-) {
+/// `expected_contents` is the exact snapshot the caller parsed. The re-read,
+/// comparison and publication all happen under the same per-file lock, so a
+/// save that lands between them can never be overwritten by the older snapshot.
+/// If the file changed, the id migration is skipped.
+fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance, expected_contents: &str) {
     if !instance.ensure_id() {
         return;
     }
-    if let Some(expected) = expected_contents {
-        match std::fs::read_to_string(json_path) {
-            Ok(current) if current == expected => {}
-            _ => return,
+    let result = with_atomic_file_lock(json_path, || -> Result<()> {
+        let current = std::fs::read_to_string(json_path)?;
+        if current != expected_contents {
+            return Ok(());
         }
+        let json = serde_json::to_string_pretty(instance)?;
+        write_file_atomic_locked(json_path, json.as_bytes())
+    });
+    if let Err(e) = result {
+        tracing::warn!(
+            target: "launcher",
+            "Failed to persist a stable id for instance '{}': {}",
+            instance.name,
+            e
+        );
     }
-    if let Ok(json) = serde_json::to_string_pretty(instance) {
-        if let Err(e) = write_file_atomic(json_path, json.as_bytes()) {
+}
+
+/// Migrate a Prism/MultiMC `instance.cfg` to `instance.json` under the JSON
+/// file lock. If a JSON file appeared while the caller was reading the config,
+/// the current JSON wins and is returned instead of the older cfg-derived
+/// object. Returns the instance plus the exact JSON snapshot when the file
+/// already existed.
+fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<(Instance, Option<String>)> {
+    with_atomic_file_lock(json_path, || {
+        if json_path.exists() {
+            let contents = std::fs::read_to_string(json_path).ok()?;
+            let instance = match serde_json::from_str::<Instance>(&contents) {
+                Ok(instance) => instance,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "launcher",
+                        "Failed to parse instance JSON that replaced a cfg migration at {:?}: {}",
+                        json_path,
+                        e
+                    );
+                    return None;
+                }
+            };
+            return Some((instance, Some(contents)));
+        }
+
+        let mut instance = parse_prism_cfg(cfg_path)?;
+        instance.ensure_id();
+        let json = serde_json::to_string_pretty(&instance).ok()?;
+        if let Err(e) = write_file_atomic_locked(json_path, json.as_bytes()) {
             tracing::warn!(
                 target: "launcher",
-                "Failed to persist a stable id for instance '{}': {}",
-                instance.name,
+                "Failed to migrate Prism instance at {:?}: {}",
+                json_path,
                 e
             );
         }
-    }
+        Some((instance, None))
+    })
 }
 
 /// List all instances (supports both instance.json and instance.cfg)
@@ -545,7 +581,7 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
             match std::fs::read_to_string(&json_path) {
                 Ok(contents) => match serde_json::from_str::<Instance>(&contents) {
                     Ok(mut instance) => {
-                        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
+                        ensure_instance_id_at(&json_path, &mut instance, &contents);
                         instances.push(instance);
                     }
                     Err(e) => {
@@ -557,12 +593,11 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
                 }
             }
         } else if cfg_path.exists() {
-            // Import Prism/MultiMC format on the fly
-            if let Some(instance) = parse_prism_cfg(&cfg_path) {
-                // Save as instance.json for future fast loading
-                let json_path = dir_path.join("instance.json");
-                if let Ok(json) = serde_json::to_string_pretty(&instance) {
-                    let _ = std::fs::write(&json_path, &json);
+            // Import Prism/MultiMC format on the fly. The migration rechecks
+            // under the JSON lock and returns a JSON that appeared meanwhile.
+            if let Some((mut instance, expected)) = migrate_cfg_to_json(&json_path, &cfg_path) {
+                if let Some(contents) = expected {
+                    ensure_instance_id_at(&json_path, &mut instance, &contents);
                 }
                 instances.push(instance);
             }
@@ -733,9 +768,17 @@ pub(crate) fn save_instance_reserved(
     // Write Prism-compatible mmc-pack.json
     write_mmc_pack_json(&instance, instances_dir)?;
 
-    // Write pack.png if instance has an icon
+    // Write pack.png if instance has an icon. A failure must not hide the
+    // metadata save or replace the previous valid PNG with a partial one.
     if let Some(ref icon) = instance.icon {
-        write_pack_png(instances_dir, &instance.name, icon);
+        if let Err(e) = write_pack_png(instances_dir, &instance.name, icon) {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to write pack.png for instance '{}': {}",
+                instance.name,
+                e
+            );
+        }
     }
 
     Ok(())
@@ -1171,15 +1214,17 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
     if json_path.exists() {
         let contents = std::fs::read_to_string(&json_path)?;
         let mut instance = serde_json::from_str(&contents)?;
-        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
+        ensure_instance_id_at(&json_path, &mut instance, &contents);
         return Ok(instance);
     }
 
     if cfg_path.exists() {
-        if let Some(instance) = parse_prism_cfg(&cfg_path) {
-            // Save as instance.json for future fast loading
-            if let Ok(json) = serde_json::to_string_pretty(&instance) {
-                let _ = std::fs::write(&json_path, &json);
+        // The migration rechecks for `instance.json` under its file lock. If
+        // a parallel save created one, the JSON version is returned instead of
+        // writing the older cfg-derived object over it.
+        if let Some((mut instance, expected)) = migrate_cfg_to_json(&json_path, &cfg_path) {
+            if let Some(contents) = expected {
+                ensure_instance_id_at(&json_path, &mut instance, &contents);
             }
             return Ok(instance);
         }
@@ -3346,20 +3391,26 @@ fn write_mmc_pack_json(instance: &Instance, instances_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Write instance icon as pack.png in the instance root directory
-pub fn write_pack_png(instances_dir: &Path, instance_name: &str, icon_data: &str) {
-    let instance = match get_instance(instances_dir, instance_name) {
-        Ok(i) => i,
-        Err(_) => return,
-    };
+/// Write instance icon as pack.png in the instance root directory.
+///
+/// The active PNG is published through the shared atomic writer: a failed
+/// decode or write leaves the previous valid image untouched.
+pub fn write_pack_png(instances_dir: &Path, instance_name: &str, icon_data: &str) -> Result<()> {
+    let instance = get_instance(instances_dir, instance_name)?;
     let png_path = instance.dir(instances_dir).join("pack.png");
 
     // Decode base64 data URL (data:image/png;base64,...)
-    if let Some(b64) = icon_data.split(";base64,").nth(1) {
-        if let Some(bytes) = base64_decode(b64) {
-            let _ = std::fs::write(&png_path, &bytes);
-        }
-    }
+    let Some(b64) = icon_data.split(";base64,").nth(1) else {
+        return Err(LauncherError::Instance(
+            "Icon data is not a base64 data URL".into(),
+        ));
+    };
+    let Some(bytes) = base64_decode(b64) else {
+        return Err(LauncherError::Instance(
+            "Icon data contains invalid base64".into(),
+        ));
+    };
+    write_file_atomic(&png_path, &bytes)
 }
 
 /// Values read from a Prism/MultiMC `instance.cfg` that map onto our model.
@@ -4798,7 +4849,17 @@ fn write_instance_metadata_in_dir(dir: &Path, instance: &Instance) -> Result<()>
     write("mmc-pack.json", build_mmc_pack_json(instance)?.as_bytes())?;
     if let Some(icon) = instance.icon.as_deref() {
         if let Some(bytes) = icon.split(";base64,").nth(1).and_then(base64_decode) {
-            let _ = std::fs::write(dir.join("pack.png"), bytes);
+            // `dir` is a unique restore staging directory, so this cannot race
+            // with the live instance's pack.png. A partial file here is
+            // discarded with the rest of the staging tree on failure.
+            if let Err(e) = std::fs::write(dir.join("pack.png"), bytes) {
+                tracing::warn!(
+                    target: "launcher",
+                    "Failed to stage pack.png in {:?}: {}",
+                    dir,
+                    e
+                );
+            }
         }
     }
     Ok(())
@@ -7081,6 +7142,197 @@ version = 'hIibTfxn'
         assert_eq!(saved.icon.as_deref(), Some("new-icon"));
         assert_eq!(saved.banner.as_deref(), Some("old-banner"));
         assert_eq!(saved.notes, "new-notes");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn write_cfg_only_instance(instances_dir: &Path, instance: &Instance) {
+        let dir = instance.dir(instances_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            instance.prism_cfg_file(instances_dir),
+            build_prism_cfg_content(instance),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mmc-pack.json"),
+            build_mmc_pack_json(instance).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cfg_migration_does_not_overwrite_json_created_by_a_parallel_save() {
+        let dir = temp_dir("cfg_migration_save");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+
+        // Simulate an editor save that publishes JSON after the list/get
+        // caller observed the cfg-only state but before it migrates.
+        let mut newer = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        newer.notes = "newer-save".into();
+        save_instance(&instances_dir, &newer, None).unwrap();
+        let json_path = newer.config_file(&instances_dir);
+        let cfg_path = newer.prism_cfg_file(&instances_dir);
+        let before = std::fs::read_to_string(&json_path).unwrap();
+
+        let (migrated, expected) = migrate_cfg_to_json(&json_path, &cfg_path).unwrap();
+        assert!(expected.is_some(), "existing JSON must be returned");
+        assert_eq!(migrated.notes, "newer-save");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            before,
+            "cfg migration must not overwrite the newer JSON"
+        );
+        assert!(temp_entries(&instances_dir.join("Legacy")).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_cfg_migrations_publish_one_complete_json() {
+        let dir = temp_dir("cfg_migration_concurrent");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+        let json_path = legacy.config_file(&instances_dir);
+        let cfg_path = legacy.prism_cfg_file(&instances_dir);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        let results: Vec<Instance> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let json_path = json_path.clone();
+                    let cfg_path = cfg_path.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        migrate_cfg_to_json(&json_path, &cfg_path)
+                            .expect("migration must find the cfg")
+                            .0
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let final_contents = std::fs::read_to_string(&json_path).unwrap();
+        let final_instance: Instance = serde_json::from_str(&final_contents).unwrap();
+        assert!(!final_instance.id.is_empty());
+        assert!(
+            results
+                .iter()
+                .all(|instance| instance.id == final_instance.id),
+            "a concurrent migration returned a stale id instead of the published JSON"
+        );
+        assert!(temp_entries(&instances_dir.join("Legacy")).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn id_migration_does_not_overwrite_a_newer_save() {
+        let dir = temp_dir("id_migration_newer");
+        let instances_dir = dir.join("instances");
+        let mut original = test_instance("KeepId", "1.20.1", LoaderType::Vanilla, None);
+        original.id.clear();
+        std::fs::create_dir_all(original.dir(&instances_dir)).unwrap();
+        let old_json = serde_json::to_string_pretty(&original).unwrap();
+        let json_path = original.config_file(&instances_dir);
+        write_file_atomic(&json_path, old_json.as_bytes()).unwrap();
+
+        let mut newer = original.clone();
+        newer.notes = "saved-after-read".into();
+        newer.id = uuid::Uuid::new_v4().to_string();
+        let newer_json = serde_json::to_string_pretty(&newer).unwrap();
+        write_file_atomic(&json_path, newer_json.as_bytes()).unwrap();
+
+        let mut parsed: Instance = serde_json::from_str(&old_json).unwrap();
+        ensure_instance_id_at(&json_path, &mut parsed, &old_json);
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            newer_json,
+            "id migration must skip a newer save"
+        );
+
+        // A matching snapshot still gets the stable id.
+        let mut matching: Instance = serde_json::from_str(&newer_json).unwrap();
+        matching.id.clear();
+        let matching_json = serde_json::to_string_pretty(&matching).unwrap();
+        write_file_atomic(&json_path, matching_json.as_bytes()).unwrap();
+        let mut matching: Instance = serde_json::from_str(&matching_json).unwrap();
+        ensure_instance_id_at(&json_path, &mut matching, &matching_json);
+        let published: Instance =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert!(!published.id.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pack_png_failure_keeps_the_previous_image() {
+        let dir = temp_dir("pack_png_failure");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Icon", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        let png_path = instance.dir(&instances_dir).join("pack.png");
+        std::fs::write(&png_path, b"old-image").unwrap();
+
+        set_atomic_write_test_hooks(
+            &png_path,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated pack.png replace failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let new_icon = format!("data:image/png;base64,{}", base64_encode(b"new-image"));
+        assert!(write_pack_png(&instances_dir, "Icon", &new_icon).is_err());
+        clear_atomic_write_test_hooks(&png_path);
+        assert_eq!(std::fs::read(&png_path).unwrap(), b"old-image");
+        assert!(temp_entries(&instance.dir(&instances_dir)).is_empty());
+
+        write_pack_png(&instances_dir, "Icon", &new_icon).unwrap();
+        assert_eq!(std::fs::read(&png_path).unwrap(), b"new-image");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_lock_does_not_block_another_instance() {
+        let dir = temp_dir("cfg_migration_parallel");
+        let instances_dir = dir.join("instances");
+        let first = test_instance("First", "1.20.1", LoaderType::Vanilla, None);
+        let second = test_instance("Second", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &first);
+        write_cfg_only_instance(&instances_dir, &second);
+        let first_json = first.config_file(&instances_dir);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                with_atomic_file_lock(&first_json, || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv().unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let second_json = second.config_file(&instances_dir);
+            let second_cfg = second.prism_cfg_file(&instances_dir);
+            let migrate = scope.spawn(move || {
+                migrate_cfg_to_json(&second_json, &second_cfg).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let completed_while_blocked = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            migrate.join().unwrap();
+            assert!(
+                completed_while_blocked,
+                "a different instance was blocked by the first migration lock"
+            );
+        });
+        assert!(second.config_file(&instances_dir).is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 
