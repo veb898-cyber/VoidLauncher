@@ -302,6 +302,79 @@ fn page_asset_host(url: &reqwest::Url) -> Result<String, String> {
     Ok(host.to_string())
 }
 
+/// Match an IPv4 address against a CIDR prefix using bit operations.
+fn ipv4_in(v4: &std::net::Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    debug_assert!(prefix <= 32);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    let network = u32::from(std::net::Ipv4Addr::new(
+        network[0], network[1], network[2], network[3],
+    ));
+    (u32::from(*v4) & mask) == (network & mask)
+}
+
+/// Match an IPv6 address against a CIDR prefix using bit operations.
+fn ipv6_in(v6: &std::net::Ipv6Addr, network: [u16; 8], prefix: u8) -> bool {
+    debug_assert!(prefix <= 128);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    };
+    let network = u128::from(std::net::Ipv6Addr::new(
+        network[0], network[1], network[2], network[3], network[4], network[5], network[6],
+        network[7],
+    ));
+    (u128::from(*v6) & mask) == (network & mask)
+}
+
+/// Extract the IPv4 address embedded in the well-known NAT64 prefix
+/// `64:ff9b::/96`. Other IPv4/IPv6 translation prefixes have a different or
+/// variable layout and are handled conservatively below.
+fn nat64_well_known_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if !ipv6_in(v6, [0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96) {
+        return None;
+    }
+    let octets = v6.octets();
+    Some(std::net::Ipv4Addr::new(
+        octets[12], octets[13], octets[14], octets[15],
+    ))
+}
+
+/// Special-purpose IPv6 ranges that must not be treated as ordinary public
+/// destinations. IPv4-mapped and IPv4-compatible (including NAT64's embedded
+/// IPv4) are handled in [`is_public_ip`] before this predicate so their
+/// embedded address is judged by IPv4 rules.
+///
+/// Policy notes:
+/// - `2001::/23` is blocked as a whole. IANA marks its broad entry
+///   Destination=False/Globally-Reachable=False unless a more specific
+///   allocation applies. The specific globally reachable entries are protocol
+///   anycast (PCP/TURN/DNS-SD), AMT, AS112, ORCHIDv2 and DETs — not ordinary
+///   HTTPS content hosts — so allowing them would only widen the SSRF surface.
+///   Teredo (`2001::/32`) and benchmarking (`2001:2::/48`) are inside this
+///   block; documentation (`2001:db8::/32`) is a separate prefix and is
+///   blocked explicitly below.
+/// - `2002::/16` (6to4) is refused as a whole. It is a deprecated relay
+///   mechanism, the registry does not mark it globally reachable, and
+///   accepting it would require trusting relay behavior for embedded IPv4.
+/// - `2620:4f:8000::/48` (AS112) is globally reachable and is not blocked.
+/// - `64:ff9b::/96` is decoded and its IPv4 is checked with the IPv4 policy;
+///   `64:ff9b:1::/48` has no single embedded-IPv4 position and is blocked.
+fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
+    ipv6_in(v6, [0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48) // 64:ff9b:1::/48
+        || ipv6_in(v6, [0x0100, 0, 0, 0, 0, 0, 0, 0], 64) // 100::/64 discard-only
+        || ipv6_in(v6, [0x0100, 0, 0, 1, 0, 0, 0, 0], 64) // 100:0:0:1::/64 dummy
+        || ipv6_in(v6, [0x2001, 0, 0, 0, 0, 0, 0, 0], 23) // IETF protocol assignments
+        || ipv6_in(v6, [0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32) // documentation
+        || ipv6_in(v6, [0x2002, 0, 0, 0, 0, 0, 0, 0], 16) // 6to4 (deprecated relay)
+        || ipv6_in(v6, [0x3fff, 0, 0, 0, 0, 0, 0, 0], 20) // documentation
+        || ipv6_in(v6, [0x5f00, 0, 0, 0, 0, 0, 0, 0], 16) // SRv6 SIDs
+}
+
 /// True when `ip` is a routable public address. Every private / loopback /
 /// link-local / unspecified / broadcast / multicast / reserved address is
 /// rejected — this is the SSRF hard-line predicate.
@@ -309,20 +382,40 @@ fn page_asset_host(url: &reqwest::Url) -> Result<String, String> {
 /// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`) and IPv4-compatible
 /// forms (`::127.0.0.1`) are unwrapped to their embedded IPv4 and judged by
 /// IPv4 rules, so a private IPv4 smuggled through the IPv6 namespace cannot
-/// bypass the guard.
+/// bypass the guard. The well-known NAT64 prefix is decoded the same way.
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    // Unwrap IPv4-mapped / IPv4-compatible IPv6 addresses and re-check as v4.
     if let std::net::IpAddr::V6(v6) = ip {
+        // IPv4-mapped addresses (`::ffff:0:0/96`) and the legacy
+        // IPv4-compatible `::/96` form carry an IPv4 destination.
         if let Some(v4) = v6.to_ipv4_mapped() {
             return is_public_ip(std::net::IpAddr::V4(v4));
         }
-        // `::127.0.0.1`, `::10.0.0.1`, etc. (IPv4-compatible form, now legacy
-        // but still accepted by some stacks) — inspect the trailing 4 bytes.
-        if v6.segments()[..4].iter().all(|&s| s == 0) {
+        if ipv6_in(&v6, [0, 0, 0, 0, 0, 0, 0, 0], 96) {
             let octets = v6.octets();
-            let v4 = std::net::Ipv4Addr::new(octets[4], octets[5], octets[6], octets[7]);
+            let v4 = std::net::Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
             return is_public_ip(std::net::IpAddr::V4(v4));
         }
+        // The rest of `::/64` is not an IPv4-compatible address; it is
+        // unspecified/reserved space and must not become a public destination
+        // merely because its low 32 bits happen to look like a public IPv4.
+        if ipv6_in(&v6, [0, 0, 0, 0, 0, 0, 0, 0], 64) {
+            return false;
+        }
+        if let Some(v4) = nat64_well_known_ipv4(&v6) {
+            return is_public_ip(std::net::IpAddr::V4(v4));
+        }
+        if is_v6_reserved(&v6) {
+            return false;
+        }
+
+        let seg = v6.segments();
+        let unique_local = (seg[0] & 0xfe00) == 0xfc00;
+        let link_local = (seg[0] & 0xffc0) == 0xfe80;
+        return !(v6.is_loopback()
+            || v6.is_multicast()
+            || v6.is_unspecified()
+            || unique_local
+            || link_local);
     }
 
     match ip {
@@ -335,47 +428,33 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_unspecified())
         }
-        std::net::IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            let unique_local = (seg[0] & 0xfe00) == 0xfc00;
-            let link_local = (seg[0] & 0xffc0) == 0xfe80;
-            // `v6.is_unicast_link_local()` covers fe80::/10; the 2001:db8::
-            // documentation range and the 2001::/32 Teredo range are neither
-            // routable to the public internet nor something we should fetch.
-            let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
-            let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
-            !(v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                || unique_local
-                || link_local
-                || documentation
-                || teredo)
-        }
+        std::net::IpAddr::V6(_) => unreachable!("IPv6 was handled above"),
     }
 }
 
-/// Additional deprecated / documentation / globally-reserved IPv4 ranges the
-/// stdlib's `is_private`/`is_link_local` do not cover for SSRF purposes:
-///   192.0.0.0/24  (IETF protocol assignments, incl. 192.0.0.170/171)
-///   192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24  (documentation)
-///   198.18.0.0/15 (benchmarking)
-///   240.0.0.0/4   (reserved / future use)
+/// Additional IPv4 special-purpose / documentation / reserved ranges. This is
+/// deliberately conservative for SSRF: the destination must be ordinary global
+/// unicast, not a local, service, documentation, benchmarking or relay address.
+///
+/// `192.0.0.0/24` is blocked as a whole even though IANA grants more specific
+/// globally reachable roles to `.9`/`.10`; this broader existing policy is kept
+/// and is stricter than the registry.
+///
+/// `192.31.196.0/24`, `192.52.193.0/24` and `192.175.48.0/24` are globally
+/// reachable special-purpose allocations and remain allowed as public
+/// destinations. `198.0.0.0/16` is an existing, broader-than-IANA guard kept for
+/// compatibility with the previous policy.
 fn is_v4_reserved(v4: &std::net::Ipv4Addr) -> bool {
-    let o = v4.octets();
-    match o[0] {
-        192 => {
-            o[1] == 0 && (o[2] == 0 || o[2] == 2) // 192.0.0.0/24 + 192.0.2.0/24 documentation
-        }
-        198 => {
-            (o[1] == 18 || o[1] == 19)   // 198.18.0.0/15 benchmarking
-            || (o[1] == 51 && o[2] == 100)  // 198.51.100.0/24 documentation
-            || (o[1] == 0 && o[2] == 0)
-        } // 198.0.0.0 reserved block (198.0.0.0/8 partly)
-        203 => o[1] == 0 && o[2] == 113, // 203.0.113.0/24 documentation
-        240..=255 => true,               // 240.0.0.0/4 reserved
-        _ => false,
-    }
+    ipv4_in(v4, [0, 0, 0, 0], 8) // 0.0.0.0/8 "this network"
+        || ipv4_in(v4, [100, 64, 0, 0], 10) // 100.64.0.0/10 shared address space
+        || ipv4_in(v4, [192, 0, 0, 0], 24) // IETF protocol assignments
+        || ipv4_in(v4, [192, 0, 2, 0], 24) // TEST-NET-1
+        || ipv4_in(v4, [192, 88, 99, 0], 24) // deprecated 6to4 relay anycast
+        || ipv4_in(v4, [198, 0, 0, 0], 16) // existing conservative guard
+        || ipv4_in(v4, [198, 18, 0, 0], 15) // benchmarking
+        || ipv4_in(v4, [198, 51, 100, 0], 24) // TEST-NET-2
+        || ipv4_in(v4, [203, 0, 113, 0], 24) // TEST-NET-3
+        || ipv4_in(v4, [240, 0, 0, 0], 4) // reserved / future use
 }
 
 /// Every DNS answer of a page-asset host must be a public address. A mixed
@@ -684,6 +763,11 @@ mod page_asset_tests {
         assert!(validate_page_asset_addrs(&[public_v4(), public_v6()]).is_ok());
         assert!(validate_page_asset_addrs(&[public_v4(), private_v4()]).is_err());
         assert!(validate_page_asset_addrs(&[public_v6(), mapped_private_v6()]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v4(), "100.64.0.1".parse().unwrap(),]).is_err());
+        assert!(
+            validate_page_asset_addrs(&[public_v6(), "64:ff9b::a9fe:a9fe".parse().unwrap(),])
+                .is_err()
+        );
     }
 
     #[test]
@@ -1475,6 +1559,10 @@ mod ssrf_tests {
         assert!(is_public_ip(v4(8, 8, 8, 8)));
         assert!(is_public_ip(v4(93, 184, 216, 34)));
         assert!(is_public_ip(v4(1, 1, 1, 1)));
+        // Globally reachable special-purpose allocations are still public.
+        assert!(is_public_ip(v4(192, 31, 196, 1)));
+        assert!(is_public_ip(v4(192, 52, 193, 1)));
+        assert!(is_public_ip(v4(192, 175, 48, 1)));
     }
 
     #[test]
@@ -1520,9 +1608,81 @@ mod ssrf_tests {
         // Benchmarking 198.18.0.0/15
         assert!(!is_public_ip(v4(198, 18, 0, 1)));
         assert!(!is_public_ip(v4(198, 19, 255, 255)));
+        // Existing conservative 198.0.0.0/16 guard is kept.
+        assert!(!is_public_ip(v4(198, 0, 0, 1)));
+        assert!(is_public_ip(v4(198, 1, 0, 1)));
         // 240.0.0.0/4 reserved
         assert!(!is_public_ip(v4(240, 0, 0, 1)));
         assert!(!is_public_ip(v4(250, 0, 0, 1)));
+    }
+
+    #[test]
+    fn ipv4_this_network_and_shared_space_are_private() {
+        // 0.0.0.0/8 "this network"
+        assert!(!is_public_ip(v4(0, 0, 0, 0)));
+        assert!(!is_public_ip(v4(0, 1, 2, 3)));
+        assert!(!is_public_ip(v4(0, 255, 255, 255)));
+        assert!(is_public_ip(v4(1, 0, 0, 0)));
+
+        // 100.64.0.0/10 shared address space
+        assert!(is_public_ip(v4(100, 63, 255, 255)));
+        assert!(!is_public_ip(v4(100, 64, 0, 0)));
+        assert!(!is_public_ip(v4(100, 64, 0, 1)));
+        assert!(!is_public_ip(v4(100, 100, 100, 100)));
+        assert!(!is_public_ip(v4(100, 127, 255, 254)));
+        assert!(!is_public_ip(v4(100, 127, 255, 255)));
+        assert!(is_public_ip(v4(100, 128, 0, 0)));
+        assert!(is_public_ip(v4(100, 128, 0, 1)));
+    }
+
+    #[test]
+    fn ipv4_deprecated_relay_and_conservative_ietf_block() {
+        // 192.88.99.0/24 deprecated 6to4 relay anycast (incl. .2/32)
+        assert!(is_public_ip(v4(192, 88, 98, 255)));
+        assert!(!is_public_ip(v4(192, 88, 99, 0)));
+        assert!(!is_public_ip(v4(192, 88, 99, 2)));
+        assert!(!is_public_ip(v4(192, 88, 99, 255)));
+        assert!(is_public_ip(v4(192, 88, 100, 0)));
+
+        // 192.0.0.0/24 stays blocked as a whole. IANA gives .9/.10 a more
+        // specific globally reachable role, but the existing SSRF policy is
+        // deliberately stricter for this protocol-assignment block.
+        assert!(is_public_ip(v4(191, 255, 255, 255)));
+        assert!(!is_public_ip(v4(192, 0, 0, 0)));
+        assert!(!is_public_ip(v4(192, 0, 0, 9)));
+        assert!(!is_public_ip(v4(192, 0, 0, 10)));
+        assert!(!is_public_ip(v4(192, 0, 0, 170)));
+        assert!(!is_public_ip(v4(192, 0, 0, 255)));
+        assert!(is_public_ip(v4(192, 0, 1, 0)));
+    }
+
+    #[test]
+    fn ipv4_documentation_and_benchmarking_boundaries() {
+        assert!(is_public_ip(v4(192, 0, 1, 255)));
+        assert!(!is_public_ip(v4(192, 0, 2, 0)));
+        assert!(!is_public_ip(v4(192, 0, 2, 255)));
+        assert!(is_public_ip(v4(192, 0, 3, 0)));
+
+        assert!(is_public_ip(v4(198, 17, 255, 255)));
+        assert!(!is_public_ip(v4(198, 18, 0, 0)));
+        assert!(!is_public_ip(v4(198, 19, 255, 255)));
+        assert!(is_public_ip(v4(198, 20, 0, 0)));
+
+        assert!(is_public_ip(v4(198, 51, 99, 255)));
+        assert!(!is_public_ip(v4(198, 51, 100, 0)));
+        assert!(!is_public_ip(v4(198, 51, 100, 255)));
+        assert!(is_public_ip(v4(198, 51, 101, 0)));
+
+        assert!(is_public_ip(v4(203, 0, 112, 255)));
+        assert!(!is_public_ip(v4(203, 0, 113, 0)));
+        assert!(!is_public_ip(v4(203, 0, 113, 255)));
+        assert!(is_public_ip(v4(203, 0, 114, 0)));
+
+        // 239/8 is multicast, so the first ordinary public predecessor of
+        // 240.0.0.0/4 does not exist.
+        assert!(!is_public_ip(v4(239, 255, 255, 255)));
+        assert!(!is_public_ip(v4(240, 0, 0, 0)));
+        assert!(!is_public_ip(v4(255, 255, 255, 255)));
     }
 
     // ==================== IPv6 addresses ====================
@@ -1553,6 +1713,9 @@ mod ssrf_tests {
     #[test]
     fn ipv6_documentation_and_teredo_are_private() {
         assert!(!is_public_ip(v6("2001:db8::1")));
+        assert!(!is_public_ip(v6("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:db7:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:db9::1")));
         // Teredo 2001::/32 relays reachable private addresses
         assert!(!is_public_ip(v6("2001:0000:4136:e378:8000:63bf:3fff:fdd2")));
     }
@@ -1560,8 +1723,86 @@ mod ssrf_tests {
     #[test]
     fn public_ipv6_is_public() {
         assert!(is_public_ip(v6("2606:4700:4700::64"))); // Cloudflare
+        assert!(is_public_ip(v6("2606:4700:4700::1111"))); // Cloudflare DNS
         assert!(is_public_ip(v6("2a00:1450:4001:812::200e"))); // Google
         assert!(is_public_ip(v6("2001:4860:4860::8888")));
+        // AS112 is a globally reachable special-purpose allocation.
+        assert!(is_public_ip(v6("2620:4f:8000::1")));
+    }
+
+    #[test]
+    fn ipv6_translation_prefixes_follow_ipv4_policy() {
+        // Well-known NAT64 prefix carries an IPv4 destination. Private,
+        // loopback and reserved IPv4 must not become public via NAT64.
+        assert!(!is_public_ip(v6("64:ff9b::"))); // 0.0.0.0
+        assert!(!is_public_ip(v6("64:ff9b::a9fe:a9fe"))); // 169.254.169.254
+        assert!(!is_public_ip(v6("64:ff9b::7f00:1"))); // 127.0.0.1
+        assert!(!is_public_ip(v6("64:ff9b::c0a8:101"))); // 192.168.1.1
+        assert!(!is_public_ip(v6("64:ff9b::6440:1"))); // 100.64.0.1
+        assert!(!is_public_ip(v6("64:ff9b::ffff:ffff"))); // 255.255.255.255
+        assert!(is_public_ip(v6("64:ff9b::808:808"))); // 8.8.8.8
+
+        // Local-use translation prefix has no single embedded-IPv4 position.
+        assert!(!is_public_ip(v6("64:ff9b:1::1")));
+        assert!(!is_public_ip(v6("64:ff9b:1:ffff:ffff:ffff:ffff:ffff")));
+        // Not the well-known /96 or local-use /48 prefix.
+        assert!(is_public_ip(v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff")));
+    }
+
+    #[test]
+    fn ipv6_discard_and_dummy_prefixes_are_private() {
+        assert!(!is_public_ip(v6("100::1")));
+        assert!(!is_public_ip(v6("100::ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("100:0:0:1::1")));
+        assert!(!is_public_ip(v6("100:0:0:1:ffff:ffff:ffff:ffff")));
+        // 100:0:0:2::/64 is not the discard or dummy prefix.
+        assert!(is_public_ip(v6("100:0:0:2::1")));
+    }
+
+    #[test]
+    fn ipv6_ietf_protocol_assignments_are_private() {
+        // The whole 2001::/23 is conservatively refused, including the
+        // specific globally reachable protocol/anycast exceptions.
+        assert!(!is_public_ip(v6("2001::1")));
+        assert!(!is_public_ip(v6("2001:1::1")));
+        assert!(!is_public_ip(v6("2001:1::2")));
+        assert!(!is_public_ip(v6("2001:1::3")));
+        assert!(!is_public_ip(v6("2001:2::1")));
+        assert!(!is_public_ip(v6("2001:3::1")));
+        assert!(!is_public_ip(v6("2001:4:112::1")));
+        assert!(!is_public_ip(v6("2001:10::1")));
+        assert!(!is_public_ip(v6("2001:20::1")));
+        assert!(!is_public_ip(v6("2001:30::1")));
+        assert!(!is_public_ip(v6("2001:db8::1")));
+        assert!(!is_public_ip(v6("2001::1")));
+        assert!(!is_public_ip(v6("2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Outside the /23.
+        assert!(is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:200::1")));
+        assert!(is_public_ip(v6("2001:4860:4860::8888")));
+    }
+
+    #[test]
+    fn ipv6_6to4_is_refused() {
+        assert!(!is_public_ip(v6("2002::1")));
+        assert!(!is_public_ip(v6("2002:c0a8:0101::1")));
+        assert!(!is_public_ip(v6("2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Neighbouring 2001:ffff and 2003:: are not 6to4.
+        assert!(is_public_ip(v6("2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2003::1")));
+    }
+
+    #[test]
+    fn ipv6_documentation_and_srv6_sid_boundaries() {
+        assert!(is_public_ip(v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("3fff::1")));
+        assert!(!is_public_ip(v6("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("3fff:1000::1")));
+
+        assert!(is_public_ip(v6("5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("5f00::1")));
+        assert!(!is_public_ip(v6("5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("5f01::1")));
     }
 
     // ==================== IPv4-mapped / IPv4-compatible IPv6 ====================
@@ -1578,6 +1819,8 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("::ffff:c0a8:0101")));
         assert!(!is_public_ip(v6("::ffff:10.0.0.1")));
         assert!(!is_public_ip(v6("::ffff:0a00:0001")));
+        assert!(!is_public_ip(v6("::ffff:100.64.0.1")));
+        assert!(!is_public_ip(v6("::ffff:0.1.2.3")));
     }
 
     #[test]
@@ -1592,6 +1835,11 @@ mod ssrf_tests {
         // IPv4 is a loopback / private address.
         assert!(!is_public_ip(v6("::127.0.0.1")));
         assert!(!is_public_ip(v6("::192.168.0.1")));
+        assert!(!is_public_ip(v6("::100.64.0.1")));
         assert!(!is_public_ip(v6("::ffff:0:127.0.0.1")));
+        // Only the exact ::/96 IPv4-compatible form embeds IPv4. A low
+        // 32-bit pattern in the wider ::/64 must not be mistaken for it.
+        assert!(!is_public_ip(v6("::1:2:3:4")));
+        assert!(is_public_ip(v6("::8.8.8.8")));
     }
 }

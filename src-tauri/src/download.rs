@@ -465,22 +465,90 @@ pub(crate) fn pinned_http_client_direct(
     )?)
 }
 
+/// Convert the complete validated DNS answer set into the socket addresses
+/// reqwest must use for one hostname. Returns `None` for IP-literal URLs,
+/// where no DNS override is needed, and for an empty set (the caller already
+/// rejects empty answers before this point).
+fn pinned_dns_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Option<Vec<std::net::SocketAddr>> {
+    if host.parse::<std::net::IpAddr>().is_ok() || addrs.is_empty() {
+        return None;
+    }
+    Some(
+        addrs
+            .iter()
+            .map(|addr| std::net::SocketAddr::new(*addr, 443))
+            .collect(),
+    )
+}
+
 fn finish_pinned_client(
     mut builder: reqwest::ClientBuilder,
     host: &str,
     addrs: &[std::net::IpAddr],
 ) -> reqwest::Result<reqwest::Client> {
     builder = builder.redirect(reqwest::redirect::Policy::none());
-    // An IP-literal URL is connected to directly; there is no DNS name to
-    // rebind, and a resolve() entry for it would be meaningless.
-    if host.parse::<std::net::IpAddr>().is_err() {
-        for addr in addrs {
-            // The port from the URL overrides this one when explicit; https
-            // URLs without a port use 443 anyway.
-            builder = builder.resolve(host, std::net::SocketAddr::new(*addr, 443));
-        }
+    // reqwest replaces the whole map entry for a hostname on every
+    // `resolve()`/`resolve_to_addrs()` call. One call with the complete
+    // validated set is required; looping over `resolve()` would retain only
+    // the last address and silently undo the DNS-rebinding protection.
+    if let Some(socket_addrs) = pinned_dns_addrs(host, addrs) {
+        builder = builder.resolve_to_addrs(host, &socket_addrs);
     }
     builder.build()
+}
+
+#[cfg(test)]
+mod pinning_tests {
+    use super::pinned_dns_addrs;
+    use std::net::{IpAddr, SocketAddr};
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn socket(text: &str) -> SocketAddr {
+        SocketAddr::new(ip(text), 443)
+    }
+
+    #[test]
+    fn one_address_is_kept() {
+        let addrs = pinned_dns_addrs("cdn.example.com", &[ip("8.8.8.8")]).unwrap();
+        assert_eq!(addrs, vec![socket("8.8.8.8")]);
+    }
+
+    #[test]
+    fn two_ipv4_addresses_are_all_kept() {
+        let addrs = pinned_dns_addrs("cdn.example.com", &[ip("8.8.8.8"), ip("1.1.1.1")]).unwrap();
+        assert_eq!(addrs, vec![socket("8.8.8.8"), socket("1.1.1.1")]);
+    }
+
+    #[test]
+    fn mixed_ipv4_and_ipv6_addresses_are_all_kept() {
+        let addrs = pinned_dns_addrs(
+            "cdn.example.com",
+            &[ip("8.8.8.8"), ip("2606:4700:4700::1111"), ip("1.1.1.1")],
+        )
+        .unwrap();
+        assert_eq!(
+            addrs,
+            vec![
+                socket("8.8.8.8"),
+                socket("2606:4700:4700::1111"),
+                socket("1.1.1.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ip_literals_do_not_get_a_dns_override() {
+        assert!(pinned_dns_addrs("8.8.8.8", &[ip("8.8.8.8")]).is_none());
+        assert!(pinned_dns_addrs("2606:4700:4700::1111", &[ip("2606:4700:4700::1111")]).is_none());
+    }
+
+    #[test]
+    fn empty_address_set_does_not_create_an_override() {
+        assert!(pinned_dns_addrs("cdn.example.com", &[]).is_none());
+    }
 }
 
 /// Client for page-description assets.
