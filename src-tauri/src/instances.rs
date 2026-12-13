@@ -517,16 +517,51 @@ fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance) {
     }
 }
 
+/// Publish an instance JSON while the caller holds its file lock.
+///
+/// On failure the generated id is cleared: the in-memory legacy object may
+/// still be returned to keep the instance visible, but it must not claim a
+/// stable id that is absent from disk. The atomic writer has already cleaned
+/// its temp and left any previous target intact.
+fn publish_instance_json_locked(json_path: &Path, instance: &mut Instance, context: &str) {
+    let json = match serde_json::to_string_pretty(instance) {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to serialize {context} at {:?}: {}",
+                json_path,
+                e
+            );
+            instance.id.clear();
+            return;
+        }
+    };
+    if let Err(e) = write_file_atomic_locked(json_path, json.as_bytes()) {
+        tracing::warn!(
+            target: "launcher",
+            "Failed to {context} at {:?}: {}",
+            json_path,
+            e
+        );
+        instance.id.clear();
+    }
+}
+
 /// Migrate a Prism/MultiMC `instance.cfg` to `instance.json` under the JSON
 /// file lock. If a JSON file appeared while the caller was reading the config,
 /// the current JSON wins and is returned instead of the older cfg-derived
 /// object.
+///
+/// If publishing the migration fails, the legacy instance is still returned so
+/// it remains usable for this run, but its generated id is cleared. The next
+/// read retries the migration; no unpersisted id is reported as stable.
 fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<Instance> {
     with_atomic_file_lock(json_path, || {
         if json_path.exists() {
             let contents = std::fs::read_to_string(json_path).ok()?;
-            return match serde_json::from_str::<Instance>(&contents) {
-                Ok(instance) => Some(instance),
+            let mut instance = match serde_json::from_str::<Instance>(&contents) {
+                Ok(instance) => instance,
                 Err(e) => {
                     tracing::warn!(
                         target: "launcher",
@@ -534,22 +569,22 @@ fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<Instance> {
                         json_path,
                         e
                     );
-                    None
+                    return None;
                 }
             };
+            if instance.ensure_id() {
+                publish_instance_json_locked(
+                    json_path,
+                    &mut instance,
+                    "persist an id for an existing instance",
+                );
+            }
+            return Some(instance);
         }
 
         let mut instance = parse_prism_cfg(cfg_path)?;
         instance.ensure_id();
-        let json = serde_json::to_string_pretty(&instance).ok()?;
-        if let Err(e) = write_file_atomic_locked(json_path, json.as_bytes()) {
-            tracing::warn!(
-                target: "launcher",
-                "Failed to migrate Prism instance at {:?}: {}",
-                json_path,
-                e
-            );
-        }
+        publish_instance_json_locked(json_path, &mut instance, "migrate a Prism instance");
         Some(instance)
     })
 }
@@ -595,8 +630,7 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
         } else if cfg_path.exists() {
             // Import Prism/MultiMC format on the fly. The migration rechecks
             // under the JSON lock and returns a JSON that appeared meanwhile.
-            if let Some(mut instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
-                ensure_instance_id_at(&json_path, &mut instance);
+            if let Some(instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
                 instances.push(instance);
             }
         }
@@ -1220,8 +1254,7 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
         // The migration rechecks for `instance.json` under its file lock. If
         // a parallel save created one, the JSON version is returned instead of
         // writing the older cfg-derived object over it.
-        if let Some(mut instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
-            ensure_instance_id_at(&json_path, &mut instance);
+        if let Some(instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
             return Ok(instance);
         }
     }
@@ -7180,6 +7213,53 @@ version = 'hIibTfxn'
             "cfg migration must not overwrite the newer JSON"
         );
         assert!(temp_entries(&instances_dir.join("Legacy")).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cfg_migration_write_failure_does_not_return_unpersisted_id() {
+        let dir = temp_dir("cfg_migration_fail");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("LegacyFail", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+        let json_path = legacy.config_file(&instances_dir);
+        let cfg_path = legacy.prism_cfg_file(&instances_dir);
+        let cfg_before = std::fs::read_to_string(&cfg_path).unwrap();
+
+        set_atomic_write_test_hooks(
+            &json_path,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated cfg migration failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path)
+            .expect("legacy instance should remain loadable");
+        clear_atomic_write_test_hooks(&json_path);
+
+        assert!(
+            migrated.id.is_empty(),
+            "failed migration must not return an unpersisted id"
+        );
+        assert_eq!(migrated.name, "LegacyFail");
+        assert!(!json_path.exists(), "no partial JSON may be published");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            cfg_before,
+            "legacy cfg must remain intact"
+        );
+        assert!(temp_entries(&legacy.dir(&instances_dir)).is_empty());
+
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path)
+            .expect("retry must migrate the legacy instance");
+        assert!(!migrated.id.is_empty());
+        let persisted: Instance =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(migrated.id, persisted.id);
+        assert_eq!(persisted.name, "LegacyFail");
+        assert!(temp_entries(&legacy.dir(&instances_dir)).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
