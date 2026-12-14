@@ -681,40 +681,27 @@ async fn read_capped_body(resp: reqwest::Response, max_bytes: usize) -> Option<V
     Some(body)
 }
 
-/// Sniff the MIME type from magic bytes; fall back to the final URL's
-/// extension. Kept separate so the streaming test can assert that a rejected
-/// body never becomes a partial data URL.
-fn page_asset_mime(bytes: &[u8], url: &reqwest::Url) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+/// Classify a fetched page asset from its actual bytes. Only raster formats
+/// that the launcher's WebView2 renderer is expected to display are accepted;
+/// SVG/XML content and URL extensions are never trusted as a MIME source.
+fn page_asset_mime(bytes: &[u8], _url: &reqwest::Url) -> Option<&'static str> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG_SIGNATURE) {
         return Some("image/png");
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some("image/jpeg");
     }
-    if bytes.starts_with(b"GIF8") {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return Some("image/gif");
     }
-    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        return Some("image/svg+xml");
-    }
-    let extension = url
-        .path()
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        "svg" => Some("image/svg+xml"),
-        "avif" => Some("image/avif"),
-        _ => None,
-    }
+    // Anything else, including SVG, XML-like content, AVIF, BMP and unknown
+    // data, is rejected. In particular, a `.png`/`.webp`/... extension is not
+    // enough: the signature must confirm the type.
+    None
 }
 
 /// Fetch a description-page asset (screenshot, banner, badge) from ANY public
@@ -1039,6 +1026,85 @@ mod page_asset_tests {
         )
         .await;
         assert!(bodies.iter().all(Option::is_none));
+    }
+
+    fn page_asset_test_url(path: &str) -> reqwest::Url {
+        reqwest::Url::parse(&format!("https://example.com/{path}")).unwrap()
+    }
+
+    #[test]
+    fn page_asset_mime_accepts_only_proven_raster_signatures() {
+        assert_eq!(
+            page_asset_mime(
+                b"\x89PNG\r\n\x1a\npayload",
+                &page_asset_test_url("image.png")
+            ),
+            Some("image/png")
+        );
+        assert_eq!(
+            page_asset_mime(&[0xFF, 0xD8, 0xFF, 0xE0], &page_asset_test_url("image.jpg")),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            page_asset_mime(b"GIF87apayload", &page_asset_test_url("image.gif")),
+            Some("image/gif")
+        );
+        assert_eq!(
+            page_asset_mime(b"GIF89apayload", &page_asset_test_url("image.gif")),
+            Some("image/gif")
+        );
+        assert_eq!(
+            page_asset_mime(
+                b"RIFF\x00\x00\x00\x00WEBPpayload",
+                &page_asset_test_url("image.webp")
+            ),
+            Some("image/webp")
+        );
+    }
+
+    #[test]
+    fn page_asset_mime_rejects_svg_xml_and_unknown_formats() {
+        for bytes in [
+            b"<svg></svg>".as_slice(),
+            b"<?xml version=\"1.0\"?><svg></svg>".as_slice(),
+            b"<html><script>alert(1)</script></html>".as_slice(),
+            b"BM....".as_slice(),
+            b"\x00\x00\x00\x18ftypavif".as_slice(),
+            b"".as_slice(),
+            b"GIF8".as_slice(),
+            b"\x89PNG".as_slice(),
+        ] {
+            assert_eq!(
+                page_asset_mime(bytes, &page_asset_test_url("image.png")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn page_asset_mime_uses_signature_not_extension() {
+        assert_eq!(
+            page_asset_mime(
+                b"\x89PNG\r\n\x1a\npayload",
+                &page_asset_test_url("image.svg")
+            ),
+            Some("image/png")
+        );
+        assert_eq!(
+            page_asset_mime(b"<svg></svg>", &page_asset_test_url("image.png")),
+            None
+        );
+        assert_eq!(
+            page_asset_mime(b"<svg></svg>", &page_asset_test_url("image.svg")),
+            None
+        );
+        assert_eq!(
+            page_asset_mime(
+                b"\x00\x00\x00\x18ftypavif",
+                &page_asset_test_url("image.avif")
+            ),
+            None
+        );
     }
 }
 /// Persistence remains `cmd_save_config`; this lets the parent/child switches
