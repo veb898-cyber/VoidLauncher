@@ -831,7 +831,17 @@ test('J: Markdown images are inert until backend hydration', { timeout: 120000 }
   const scenario = await createScenario({ name: 'E2E Inert Images', artifactName: 'J-inert-images' });
   const projectId = 'e2e_inert_images';
   const projectName = 'E2E Inert Images';
-  const imageUrl = `https://cdn.modrinth.com/__voidlauncher_e2e_inert_${Date.now()}.png`;
+  const imageUrls = {
+    allowed: `https://cdn.modrinth.com/__voidlauncher_e2e_inert_${Date.now()}.png`,
+    private4: 'https://127.0.0.1/__voidlauncher_e2e_private4.png',
+    private6: 'https://[::1]/__voidlauncher_e2e_private6.png',
+    localhost: 'https://localhost/__voidlauncher_e2e_localhost.png',
+    unknown: `https://unknown-${Date.now()}.invalid/__voidlauncher_e2e_unknown.png`,
+  };
+  const remoteUrls = Object.values(imageUrls);
+  const imagesMarkdown = Object.entries(imageUrls)
+    .map(([label, url]) => `![${label}](${url})`)
+    .join(' ');
   const bytes = fabricJar(modDescriptor({ id: projectId, version: '1.0.0', name: projectName }));
   const file = scenario.provider.addFile('e2e-inert-images-1.0.0.jar', bytes);
   scenario.provider.version({
@@ -841,7 +851,7 @@ test('J: Markdown images are inert until backend hydration', { timeout: 120000 }
     versionNumber: '1.0.0',
     file,
   });
-  scenario.provider.setProjectBody(projectId, `before ![remote](${imageUrl}) after`);
+  scenario.provider.setProjectBody(projectId, `before ${imagesMarkdown} after`);
   writeInstance(scenario.dataDir, { name: scenario.instanceName, mods: [] });
 
   await withApp(scenario, async (app) => {
@@ -867,36 +877,51 @@ test('J: Markdown images are inert until backend hydration', { timeout: 120000 }
     await cdp.waitForSelector('.content-list-row', 20000);
     await cdp.clickSelector('.content-list-row');
     await cdp.waitFor(
-      `!!document.querySelector('.md-content img')`,
+      `document.querySelectorAll('.md-content img').length >= ${remoteUrls.length}`,
       20000,
-      'Markdown image',
+      'inert Markdown images',
     );
 
-    const state = await cdp.evaluate(`(() => {
-      const img = document.querySelector('.md-content img');
-      return {
-        src: img?.getAttribute('src') ?? null,
-        remote: img?.getAttribute('data-vl-remote-src') ?? null,
-      };
-    })()`);
-    assert.ok(
-      state.remote === null || state.remote === imageUrl,
-      `unexpected inert URL: ${JSON.stringify(state)}`,
-    );
-    assert.ok(
-      state.src === null || state.src.startsWith('data:image/'),
-      `the DOM must not expose the remote URL as an active src: ${JSON.stringify(state)}`,
-    );
+    const snapshotImages = () => cdp.evaluate(`(() => Array.from(
+      document.querySelectorAll('.md-content img'),
+    ).map((img) => ({
+      src: img.getAttribute('src'),
+      remote: img.getAttribute('data-vl-remote-src'),
+      state: img.getAttribute('data-vl-state'),
+    })))()`);
 
-    // The test origin is CSP-allowed, so an active original <img src> would
-    // produce a real Network request. Backend hydration is Rust-side and is
-    // not visible to CDP.
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    assert.equal(
-      requested.some((url) => url === imageUrl),
-      false,
-      'the original remote URL must not be requested by the WebView',
-    );
+    const initial = await snapshotImages();
+    assert.equal(initial.length, remoteUrls.length);
+    for (const image of initial) {
+      assert.ok(
+        image.src === null || image.src.startsWith('data:image/'),
+        `the DOM must not expose a remote URL as an active src: ${JSON.stringify(image)}`,
+      );
+      assert.ok(
+        image.remote === null || remoteUrls.includes(image.remote),
+        `unexpected inert URL: ${JSON.stringify(image)}`,
+      );
+    }
+
+    // The allowed origin is CSP-permitted and the private origins would be
+    // reachable from the WebView, so an active original <img src> would show
+    // up as a real Network request. Backend hydration is Rust-side and is not
+    // visible to CDP.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const settled = await snapshotImages();
+    for (const image of settled) {
+      assert.ok(
+        image.src === null || image.src.startsWith('data:image/'),
+        `post-hydration src must be inert or a validated data URL: ${JSON.stringify(image)}`,
+      );
+    }
+    for (const url of remoteUrls) {
+      assert.equal(
+        requested.some((requestedUrl) => requestedUrl === url),
+        false,
+        `the original remote URL must not be requested by the WebView: ${url}`,
+      );
+    }
     stopListening();
     await cdp.screenshot(join(scenario.artifactDir, 'J1-inert-image.png'));
   });
