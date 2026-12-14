@@ -827,6 +827,81 @@ test('H: install review opens the shared explanation for a confirmed conflict', 
   });
 });
 
+test('J: Markdown images are inert until backend hydration', { timeout: 120000 }, async () => {
+  const scenario = await createScenario({ name: 'E2E Inert Images', artifactName: 'J-inert-images' });
+  const projectId = 'e2e_inert_images';
+  const projectName = 'E2E Inert Images';
+  const imageUrl = `https://cdn.modrinth.com/__voidlauncher_e2e_inert_${Date.now()}.png`;
+  const bytes = fabricJar(modDescriptor({ id: projectId, version: '1.0.0', name: projectName }));
+  const file = scenario.provider.addFile('e2e-inert-images-1.0.0.jar', bytes);
+  scenario.provider.version({
+    id: 'e2e_inert_images_1',
+    projectId,
+    name: projectName,
+    versionNumber: '1.0.0',
+    file,
+  });
+  scenario.provider.setProjectBody(projectId, `before ![remote](${imageUrl}) after`);
+  writeInstance(scenario.dataDir, { name: scenario.instanceName, mods: [] });
+
+  await withApp(scenario, async (app) => {
+    const { cdp } = app;
+    await openInstance(cdp, scenario.instanceName);
+    await cdp.clickByText('button', 'Download mods');
+    await cdp.waitForSelector('input[aria-label="Search mods..."]', 15000);
+    await setInputValue(cdp, 'input[aria-label="Search mods..."]', projectName);
+    await cdp.clickByText('button', 'Find');
+    await cdp.waitFor(
+      `document.body.innerText.includes(${JSON.stringify(projectName)})`,
+      20000,
+      'inert image project search result',
+    );
+
+    const requested = [];
+    await cdp.send('Network.enable');
+    const stopListening = cdp.onEvent('Network.requestWillBeSent', (params) => {
+      const url = params?.request?.url;
+      if (url) requested.push(url);
+    });
+
+    await cdp.waitForSelector('.content-list-row', 20000);
+    await cdp.clickSelector('.content-list-row');
+    await cdp.waitFor(
+      `!!document.querySelector('.md-content img')`,
+      20000,
+      'Markdown image',
+    );
+
+    const state = await cdp.evaluate(`(() => {
+      const img = document.querySelector('.md-content img');
+      return {
+        src: img?.getAttribute('src') ?? null,
+        remote: img?.getAttribute('data-vl-remote-src') ?? null,
+      };
+    })()`);
+    assert.ok(
+      state.remote === null || state.remote === imageUrl,
+      `unexpected inert URL: ${JSON.stringify(state)}`,
+    );
+    assert.ok(
+      state.src === null || state.src.startsWith('data:image/'),
+      `the DOM must not expose the remote URL as an active src: ${JSON.stringify(state)}`,
+    );
+
+    // The test origin is CSP-allowed, so an active original <img src> would
+    // produce a real Network request. Backend hydration is Rust-side and is
+    // not visible to CDP.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(
+      requested.some((url) => url === imageUrl),
+      false,
+      'the original remote URL must not be requested by the WebView',
+    );
+    stopListening();
+    await cdp.screenshot(join(scenario.artifactDir, 'J1-inert-image.png'));
+  });
+});
+
 test('I: Markdown data-image links cannot navigate the WebView', { timeout: 120000 }, async () => {
   const scenario = await createScenario({ name: 'E2E Link Nav', artifactName: 'I-link-nav' });
   const projectId = 'e2e_link_nav';
