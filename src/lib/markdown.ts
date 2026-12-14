@@ -12,6 +12,54 @@ import { invoke } from '@tauri-apps/api/core';
 
 export type MdSource = string | undefined;
 
+const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:']);
+
+// Inline images are display-only. Keep the common raster formats; SVG data
+// URLs are deliberately excluded because the same data URL type must never be
+// reusable as a standalone document through a navigation attribute.
+const SAFE_INLINE_IMAGE_DATA = /^data:image\/(?:apng|avif|bmp|gif|jpe?g|png|webp|x-icon)(?:;[^,]*)?,/i;
+
+/** Parse an absolute URL and return it only when it is HTTP(S). */
+export function safeExternalUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return SAFE_LINK_PROTOCOLS.has(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSafeImageSource(value: string): boolean {
+  const trimmed = value.trim();
+  if (/^data:/i.test(trimmed)) {
+    return SAFE_INLINE_IMAGE_DATA.test(trimmed);
+  }
+  return safeExternalUrl(trimmed) !== null;
+}
+
+/**
+ * Handle activation of a link inside sanitized Markdown.
+ *
+ * Every anchor is prevented from navigating the WebView. Only an HTTP(S)
+ * target is handed to the caller (which opens it through the app's external
+ * opener). Keyboard activation produces the same click path; auxclick covers
+ * middle-click. This is defense in depth on top of the sanitizer removing
+ * unsafe schemes entirely.
+ */
+export function activateMarkdownLink(
+  event: { target: EventTarget | null; preventDefault(): void },
+  openExternal: (url: string) => void,
+): void {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const anchor = target.closest('a');
+  if (!anchor) return;
+  event.preventDefault();
+  const url = safeExternalUrl(anchor.getAttribute('href'));
+  if (url) openExternal(url);
+}
+
 function resolveUrl(url: string, source?: MdSource): string {
   if (!url) return url;
   const trimmed = url.trim();
@@ -24,8 +72,40 @@ function resolveUrl(url: string, source?: MdSource): string {
   return trimmed;
 }
 
+// DOMPurify's global URI regex cannot distinguish `href` from `src`: its
+// built-in data-URI tag rule would keep `data:` on every image source. This
+// hook applies the two policies separately after the allowlist pass. It is
+// installed lazily because non-DOM test environments import this module
+// without a window (DOMPurify has no hook API there).
+let sanitizerHookInstalled = false;
+function ensureSanitizerHook(): void {
+  if (sanitizerHookInstalled) return;
+  if (typeof DOMPurify.addHook !== 'function') return;
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (node.nodeType !== 1) return;
+    const element = node as Element;
+    const tag = element.tagName.toLowerCase();
+
+    const href = element.getAttribute('href');
+    if (href !== null) {
+      if (tag !== 'a' || !safeExternalUrl(href)) {
+        element.removeAttribute('href');
+      }
+    }
+
+    const src = element.getAttribute('src');
+    if (src !== null) {
+      if (tag !== 'img' || !isSafeImageSource(src)) {
+        element.removeAttribute('src');
+      }
+    }
+  });
+  sanitizerHookInstalled = true;
+}
+
 export function renderMarkdownToHtml(text: string, source?: MdSource): string {
   if (!text) return '';
+  ensureSanitizerHook();
   // Normalize raw <img>/<a> HTML (CurseForge bodies) to markdown so the
   // marked pipeline gets a single consistent input.
   const clean = text
@@ -46,7 +126,9 @@ export function renderMarkdownToHtml(text: string, source?: MdSource): string {
         'tbody', 'td', 'th', 'thead', 'tr', 'ul',
       ],
       ALLOWED_ATTR: ['href', 'src', 'alt', 'title'],
-      ALLOWED_URI_REGEXP: /^(?:https?:|data:image\/)/i,
+      // Links and non-data image sources must be HTTP(S). The afterSanitize
+      // hook further restricts data: to the raster MIME allowlist on <img>.
+      ALLOWED_URI_REGEXP: /^https?:/i,
       FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'form', 'input', 'button'],
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'onchange', 'onsubmit', 'style'],
     });

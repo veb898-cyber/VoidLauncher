@@ -826,3 +826,88 @@ test('H: install review opens the shared explanation for a confirmed conflict', 
     );
   });
 });
+
+test('I: Markdown data-image links cannot navigate the WebView', { timeout: 120000 }, async () => {
+  const scenario = await createScenario({ name: 'E2E Link Nav', artifactName: 'I-link-nav' });
+  const projectId = 'e2e_link_nav';
+  const projectName = 'E2E Link Nav';
+  const bytes = fabricJar(modDescriptor({ id: projectId, version: '1.0.0', name: projectName }));
+  const file = scenario.provider.addFile('e2e-link-nav-1.0.0.jar', bytes);
+  scenario.provider.version({
+    id: 'e2e_link_nav_1',
+    projectId,
+    name: projectName,
+    versionNumber: '1.0.0',
+    file,
+  });
+  scenario.provider.setProjectBody(
+    projectId,
+    '[unsafe](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) and [safe](https://example.com/docs)',
+  );
+  writeInstance(scenario.dataDir, { name: scenario.instanceName, mods: [] });
+
+  await withApp(scenario, async (app) => {
+    const { cdp } = app;
+    await openInstance(cdp, scenario.instanceName);
+    await cdp.clickByText('button', 'Download mods');
+    await cdp.waitForSelector('input[aria-label="Search mods..."]', 15000);
+    await setInputValue(cdp, 'input[aria-label="Search mods..."]', projectName);
+    await cdp.clickByText('button', 'Find');
+    await cdp.waitFor(
+      `document.body.innerText.includes(${JSON.stringify(projectName)})`,
+      20000,
+      'markdown project search result',
+    );
+    await cdp.waitForSelector('.content-list-row', 20000);
+    await cdp.clickSelector('.content-list-row');
+    await cdp.waitFor(
+      `!!document.querySelector('.md-content a')`,
+      20000,
+      'sanitized Markdown links',
+    );
+
+    const before = await cdp.evaluate('location.href');
+    const links = await cdp.evaluate(`(() => {
+      const anchors = [...document.querySelectorAll('.md-content a')];
+      const unsafe = anchors.find((anchor) => anchor.textContent === 'unsafe');
+      const safe = anchors.find((anchor) => anchor.textContent === 'safe');
+      return {
+        unsafeHref: unsafe?.getAttribute('href') ?? null,
+        safeHref: safe?.getAttribute('href') ?? null,
+        safeTarget: safe?.getAttribute('target') ?? null,
+      };
+    })()`);
+    assert.equal(links.unsafeHref, null, 'data:image href must be removed');
+    assert.equal(links.safeHref, 'https://example.com/docs');
+    assert.equal(links.safeTarget, null, 'target must not reach the WebView');
+    await cdp.screenshot(join(scenario.artifactDir, 'I1-markdown-links.png'));
+
+    // Primary click: the handler must prevent navigation even though the
+    // anchor is still present as inert text.
+    await cdp.evaluate(`(() => {
+      const anchor = [...document.querySelectorAll('.md-content a')]
+        .find((item) => item.textContent === 'unsafe');
+      anchor?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    })()`);
+    await cdp.waitFor(
+      `!!document.querySelector('.md-content')`,
+      1000,
+      'Markdown detail to remain after unsafe click',
+    );
+    assert.equal(await cdp.evaluate('location.href'), before);
+
+    // Auxclick must take the same path.
+    await cdp.evaluate(`(() => {
+      const anchor = [...document.querySelectorAll('.md-content a')]
+        .find((item) => item.textContent === 'unsafe');
+      anchor?.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true }));
+    })()`);
+    await cdp.waitFor(
+      `!!document.querySelector('.md-content')`,
+      1000,
+      'Markdown detail to remain after unsafe auxclick',
+    );
+    assert.equal(await cdp.evaluate('location.href'), before);
+    await cdp.screenshot(join(scenario.artifactDir, 'I2-after-unsafe-click.png'));
+  });
+});

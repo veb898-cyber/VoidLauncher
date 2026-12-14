@@ -9,6 +9,7 @@ const providerMocks = vi.hoisted(() => ({
   popular: vi.fn(),
   getProject: vi.fn(),
   getVersions: vi.fn(),
+  openUrl: vi.fn(async () => {}),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -18,7 +19,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => () => {}),
 }));
 vi.mock('@tauri-apps/plugin-opener', () => ({
-  openUrl: vi.fn(async () => {}),
+  openUrl: providerMocks.openUrl,
 }));
 vi.mock('../../lib/contentProviders', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/contentProviders')>();
@@ -114,6 +115,7 @@ describe('ContentBrowser pagination', () => {
     providerMocks.popular.mockReset();
     providerMocks.getProject.mockReset();
     providerMocks.getVersions.mockReset();
+    providerMocks.openUrl.mockClear();
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -224,5 +226,50 @@ describe('ContentBrowser pagination', () => {
       50,
       50,
     ]);
+  });
+
+  it('never navigates the WebView from Markdown and opens only HTTP(S) externally', async () => {
+    providerMocks.popular.mockResolvedValue(page(0, 1, 1));
+    providerMocks.getProject.mockResolvedValue({
+      project_id: 'p0',
+      title: 'Project 0',
+      description: 'Description 0',
+      body: '[unsafe](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) and [safe](https://example.com/docs)',
+    });
+    providerMocks.getVersions.mockResolvedValue([]);
+
+    await renderBrowser();
+    const row = container.querySelector('.content-list-row');
+    expect(row).not.toBeNull();
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await flush();
+    });
+
+    const md = container.querySelector('.md-content');
+    expect(md).not.toBeNull();
+    const anchors = Array.from(md?.querySelectorAll('a') ?? []);
+    const unsafe = anchors.find((anchor) => anchor.textContent === 'unsafe');
+    const safe = anchors.find((anchor) => anchor.textContent === 'safe');
+    expect(unsafe).toBeDefined();
+    expect(safe).toBeDefined();
+    expect(unsafe?.getAttribute('href')).toBeNull();
+    expect(safe?.getAttribute('href')).toBe('https://example.com/docs');
+
+    const unsafeClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    unsafe?.dispatchEvent(unsafeClick);
+    expect(unsafeClick.defaultPrevented).toBe(true);
+    expect(providerMocks.openUrl).not.toHaveBeenCalled();
+
+    const safeClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    safe?.dispatchEvent(safeClick);
+    expect(safeClick.defaultPrevented).toBe(true);
+    expect(providerMocks.openUrl).toHaveBeenCalledWith('https://example.com/docs');
+
+    providerMocks.openUrl.mockClear();
+    const auxClick = new MouseEvent('auxclick', { bubbles: true, cancelable: true });
+    unsafe?.dispatchEvent(auxClick);
+    expect(auxClick.defaultPrevented).toBe(true);
+    expect(providerMocks.openUrl).not.toHaveBeenCalled();
   });
 });

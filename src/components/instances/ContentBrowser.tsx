@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -14,7 +15,7 @@ import { ResultListSkeleton } from '../ui/ResultListSkeleton';
 import { useT } from '../../lib/i18n';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useBrowserGuardStore } from '../../stores/browserGuardStore';
-import { renderMarkdownToHtml, hydrateRemoteImages } from '../../lib/markdown';
+import { activateMarkdownLink, renderMarkdownToHtml, hydrateRemoteImages } from '../../lib/markdown';
 import { RemoteIcon } from '../../lib/remoteImage';
 import {
   getProvider,
@@ -1178,6 +1179,11 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   };
 
   const renderMarkdown = (text: string): string => renderMarkdownToHtml(text, providerId);
+  const handleMarkdownLink = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    activateMarkdownLink(event, (url) => {
+      void openUrl(url).catch(() => {});
+    });
+  }, []);
 
   const formatDownloads = (n?: number) => {
     if (n == null) return '';
@@ -1899,18 +1905,14 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
                 {modDetail?.body && (
                   <div ref={mdBodyRef} className="md-content" style={{ marginBottom: 'var(--space-md)', padding: 'var(--space-md)', background: 'var(--bg-tertiary)', borderRadius: 'var(--radius-md)' }}
                     dangerouslySetInnerHTML={{ __html: renderMarkdown(modDetail.body) }}
-                    onClick={(e) => {
-                      const a = (e.target as HTMLElement).closest('a');
-                      if (a?.href?.startsWith('http')) { e.preventDefault(); openUrl(a.href); }
-                    }} />
+                    onClick={handleMarkdownLink}
+                    onAuxClick={handleMarkdownLink} />
                 )}
                 {modDetail?.description && !modDetail.body && (
                   <div ref={modDetail.description ? mdBodyRef : undefined} className="md-content" style={{ marginBottom: 'var(--space-md)', padding: 'var(--space-md)', background: 'var(--bg-tertiary)', borderRadius: 'var(--radius-md)' }}
                     dangerouslySetInnerHTML={{ __html: renderMarkdown(modDetail.description) }}
-                    onClick={(e) => {
-                      const a = (e.target as HTMLElement).closest('a');
-                      if (a?.href?.startsWith('http')) { e.preventDefault(); openUrl(a.href); }
-                    }} />
+                    onClick={handleMarkdownLink}
+                    onAuxClick={handleMarkdownLink} />
                 )}
 
                 {/* Version selector */}
