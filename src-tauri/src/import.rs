@@ -302,9 +302,16 @@ static EXTRACT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Reject archives with an unreasonable number of entries before allocating
 /// per-entry metadata or iterating them.
 pub(crate) fn check_archive_entry_count(count: usize) -> Result<()> {
-    if count > MAX_ARCHIVE_ENTRIES {
+    check_archive_entry_count_with_limit(count, MAX_ARCHIVE_ENTRIES)
+}
+
+/// Limit-parameterised form of [`check_archive_entry_count`], used by tests
+/// that cannot build a full 100k-entry archive. Production callers must pass
+/// [`MAX_ARCHIVE_ENTRIES`].
+pub(crate) fn check_archive_entry_count_with_limit(count: usize, limit: usize) -> Result<()> {
+    if count > limit {
         return Err(LauncherError::Instance(format!(
-            "Archive contains too many entries ({count}, limit {MAX_ARCHIVE_ENTRIES})"
+            "Archive contains too many entries ({count}, limit {limit})"
         )));
     }
     Ok(())
@@ -1435,24 +1442,44 @@ pub(crate) fn curseforge_overrides_prefix(manifest: &serde_json::Value) -> Resul
     Ok(format!("{}/", normalised))
 }
 
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for one ZIP entry that is read into memory as text metadata
+/// (`instance.cfg`, `mmc-pack.json`, CurseForge `manifest.json`, Modrinth
+/// `modrinth.index.json`). Real manifests are far below this even for very
+/// large packs; the cap only rejects hostile/overnight metadata.
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
-fn read_zip_entry_text<R: Read + ?Sized>(
-    entry: &mut zip::read::ZipFile<'_, R>,
+fn read_limited_text<R: Read>(
+    reader: R,
+    declared_size: u64,
     limit: u64,
-) -> Option<String> {
-    if entry.size() > limit {
-        return None;
+) -> std::result::Result<String, String> {
+    // Trust nothing about the declared size: reject early when it already
+    // exceeds the cap, then enforce the cap on the bytes actually read.
+    if declared_size > limit {
+        return Err(format!(
+            "entry declares {declared_size} bytes, limit is {limit}"
+        ));
     }
     let mut text = String::new();
-    (&mut *entry)
+    reader
         .take(limit + 1)
         .read_to_string(&mut text)
-        .ok()?;
+        .map_err(|e| format!("cannot read entry: {e}"))?;
     if text.len() as u64 > limit {
-        return None;
+        return Err(format!("entry content exceeds the {limit} byte limit"));
     }
-    Some(text)
+    Ok(text)
+}
+
+/// Read one ZIP entry as UTF-8 text with a hard byte cap. Both the declared
+/// uncompressed size and the actual decompressed size are checked, so a
+/// forged central directory cannot bypass the limit.
+pub(crate) fn read_zip_entry_text<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    limit: u64,
+) -> std::result::Result<String, String> {
+    let declared_size = entry.size();
+    read_limited_text(&mut *entry, declared_size, limit)
 }
 
 /// Detect modpack format from a zip file by peeking at known manifest files.
@@ -4342,6 +4369,47 @@ mod tests {
         assert_eq!(
             destination_key("Saves.\\World \\level.dat"),
             Some("saves/world/level.dat".to_string())
+        );
+    }
+
+    #[test]
+    fn limited_text_reader_rejects_declared_oversize_without_reading() {
+        struct PanicReader;
+        impl Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("an entry that declares an oversized payload must not be read");
+            }
+        }
+        let err = read_limited_text(PanicReader, 11, 10).unwrap_err();
+        assert!(err.contains("declares 11 bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn limited_text_reader_enforces_actual_size_not_declared_size() {
+        // A forged archive can declare 0 bytes while the stream yields more.
+        let reader = std::io::Cursor::new(vec![b'a'; 11]);
+        let err = read_limited_text(reader, 0, 10).unwrap_err();
+        assert!(err.contains("exceeds the 10 byte limit"), "got: {err}");
+
+        let reader = std::io::Cursor::new(vec![b'a'; 10]);
+        let text = read_limited_text(reader, 0, 10).unwrap();
+        assert_eq!(text.len(), 10);
+    }
+
+    #[test]
+    fn limited_text_reader_reports_invalid_utf8() {
+        let reader = std::io::Cursor::new(vec![0xff, 0xfe]);
+        assert!(read_limited_text(reader, 2, 10).is_err());
+    }
+
+    #[test]
+    fn archive_entry_count_limit_matches_the_production_constant() {
+        assert!(
+            check_archive_entry_count_with_limit(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRIES).is_ok()
+        );
+        assert!(
+            check_archive_entry_count_with_limit(MAX_ARCHIVE_ENTRIES + 1, MAX_ARCHIVE_ENTRIES)
+                .is_err()
         );
     }
 

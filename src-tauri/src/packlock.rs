@@ -366,6 +366,21 @@ pub fn content_type_for_rel(rel: &str) -> &'static str {
 /// `.minecraft`) from an installed CF pack zip — called while the temp
 /// download still exists, before import removes it.
 pub fn pack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
+    pack_zip_info_with_override_budget(zip_path, MAX_OVERRIDE_HASH_BYTES)
+}
+
+/// Override hashing reads the same bytes that installation would later
+/// extract, so an archive above the extraction total can never be installed.
+/// Keep a separate counter: hashing is not an extraction and must not consume
+/// an `ExtractBudget`.
+const MAX_OVERRIDE_HASH_BYTES: u64 = crate::import::MAX_EXTRACT_TOTAL_BYTES;
+
+/// Override-budget-parameterised form used by tests. Production callers go
+/// through [`pack_zip_info`], which passes the real operation limit.
+fn pack_zip_info_with_override_budget(
+    zip_path: &Path,
+    override_byte_budget: u64,
+) -> Result<PackArchiveInfo, String> {
     let mut manifest_str = String::new();
     {
         let file = std::fs::File::open(zip_path)
@@ -378,9 +393,11 @@ pub fn pack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
                 .by_index(i)
                 .map_err(|e| format!("Cannot read pack entry: {}", e))?;
             if entry.name().ok().as_deref() == Some("manifest.json") {
-                entry
-                    .read_to_string(&mut manifest_str)
-                    .map_err(|e| format!("Cannot read manifest.json: {}", e))?;
+                manifest_str = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| format!("Cannot read manifest.json: {}", e))?;
                 break;
             }
         }
@@ -399,6 +416,7 @@ pub fn pack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
+    let mut remaining_override_bytes = override_byte_budget;
     let mut hashes = BTreeMap::new();
     for i in 0..archive.len() {
         let mut entry = archive
@@ -417,7 +435,10 @@ pub fn pack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
         if rel.is_empty() || crate::import::check_safe_relative(rel).is_err() {
             continue;
         }
-        let hash = sha1_of_reader(&mut entry)?;
+        if entry.size() > remaining_override_bytes {
+            return Err("Pack overrides exceed the safe hashing budget".to_string());
+        }
+        let hash = sha1_of_reader(&mut entry, &mut remaining_override_bytes)?;
         hashes.insert(rel.to_string(), hash);
     }
     let overrides = hashes.keys().cloned().collect();
@@ -425,20 +446,31 @@ pub fn pack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
 }
 
 /// SHA-1 of a streamed zip entry (override files are hashed while reading the
-/// archive, so the pack is never buffered in memory).
-fn sha1_of_reader(reader: &mut dyn std::io::Read) -> Result<String, String> {
+/// archive, so the pack is never buffered in memory). `remaining` is the
+/// operation-wide byte budget; it is charged with the bytes actually read, not
+/// with the entry's declared uncompressed size.
+fn sha1_of_reader(reader: &mut dyn std::io::Read, remaining: &mut u64) -> Result<String, String> {
     use sha1::Digest as _;
     let mut hasher = sha1::Sha1::new();
     let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    // Read one byte past the remaining budget so an over-limit entry is
+    // observable without ever buffering it.
+    let mut limited = reader.take(remaining.saturating_add(1));
     loop {
-        let read = reader
+        let read = limited
             .read(&mut buffer)
             .map_err(|e| format!("Cannot read pack entry: {}", e))?;
         if read == 0 {
             break;
         }
+        total = total.saturating_add(read as u64);
         hasher.update(&buffer[..read]);
     }
+    if total > *remaining {
+        return Err("Pack overrides exceed the safe hashing budget".to_string());
+    }
+    *remaining -= total;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -446,6 +478,15 @@ fn sha1_of_reader(reader: &mut dyn std::io::Read) -> Result<String, String> {
 /// `.minecraft`, both `overrides/` and `overrides-client/`) from an mrpack
 /// zip — the exact set the importer extracts.
 pub fn mrpack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
+    mrpack_zip_info_with_override_budget(zip_path, MAX_OVERRIDE_HASH_BYTES)
+}
+
+/// Override-budget-parameterised form used by tests. Production callers go
+/// through [`mrpack_zip_info`], which passes the real operation limit.
+fn mrpack_zip_info_with_override_budget(
+    zip_path: &Path,
+    override_byte_budget: u64,
+) -> Result<PackArchiveInfo, String> {
     let mut index_str = String::new();
     {
         let file = std::fs::File::open(zip_path)
@@ -458,9 +499,11 @@ pub fn mrpack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
                 .by_index(i)
                 .map_err(|e| format!("Cannot read pack entry: {}", e))?;
             if entry.name().ok().as_deref() == Some("modrinth.index.json") {
-                entry
-                    .read_to_string(&mut index_str)
-                    .map_err(|e| format!("Cannot read modrinth.index.json: {}", e))?;
+                index_str = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| format!("Cannot read modrinth.index.json: {}", e))?;
                 break;
             }
         }
@@ -476,6 +519,7 @@ pub fn mrpack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
+    let mut remaining_override_bytes = override_byte_budget;
     // Layered overrides: client-overrides/ wins over overrides/.
     let mut base = BTreeMap::new();
     let mut client = BTreeMap::new();
@@ -496,7 +540,10 @@ pub fn mrpack_zip_info(zip_path: &Path) -> Result<PackArchiveInfo, String> {
         if rel.is_empty() || crate::import::check_safe_relative(rel).is_err() {
             continue;
         }
-        let hash = sha1_of_reader(&mut entry)?;
+        if entry.size() > remaining_override_bytes {
+            return Err("Pack overrides exceed the safe hashing budget".to_string());
+        }
+        let hash = sha1_of_reader(&mut entry, &mut remaining_override_bytes)?;
         let is_client =
             name.starts_with("client-overrides/") || name.starts_with("overrides-client/");
         if is_client {
@@ -789,9 +836,11 @@ mod tests {
         let (m, overrides, hashes) = pack_zip_info(&zip_path).unwrap();
         assert_eq!(manifest_files(&m).get("5").map(String::as_str), Some("50"));
         assert_eq!(overrides, vec!["config/mod.toml", "options.txt"]);
+        let mut unlimited = u64::MAX;
+        let expected_cfg = sha1_of_reader(&mut b"cfg".as_slice(), &mut unlimited).unwrap();
         assert_eq!(
             hashes.get("config/mod.toml").map(String::as_str),
-            Some(sha1_of_reader(&mut b"cfg".as_slice()).unwrap().as_str())
+            Some(expected_cfg.as_str())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -837,12 +886,147 @@ mod tests {
                 "config/shared.toml".to_string()
             ]
         );
+        let mut unlimited = u64::MAX;
+        let expected_client = sha1_of_reader(&mut b"client".as_slice(), &mut unlimited).unwrap();
         assert_eq!(
             hashes.get("config/shared.toml").map(String::as_str),
-            Some(sha1_of_reader(&mut b"client".as_slice()).unwrap().as_str()),
+            Some(expected_client.as_str()),
             "the client layer must define the installed content hash"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_zip_info_rejects_oversized_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("packlock-manifest-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(&vec![
+                b' ';
+                (crate::import::MAX_MANIFEST_BYTES as usize) + 1
+            ])
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let err = pack_zip_info(&zip_path).unwrap_err();
+        assert!(err.contains("limit"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mrpack_zip_info_rejects_oversized_index() {
+        let dir = std::env::temp_dir().join(format!("mrpack-index-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("pack.mrpack");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(&vec![
+                b' ';
+                (crate::import::MAX_MANIFEST_BYTES as usize) + 1
+            ])
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let err = mrpack_zip_info(&zip_path).unwrap_err();
+        assert!(err.contains("limit"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_zip_info_rejects_override_bytes_over_the_operation_budget() {
+        let dir = std::env::temp_dir().join(format!("packlock-hash-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(manifest(&[("5", "50")]).to_string().as_bytes())
+                .unwrap();
+            zw.start_file("overrides/config/a.toml", opts).unwrap();
+            zw.write_all(b"abc").unwrap();
+            zw.start_file("overrides/config/b.toml", opts).unwrap();
+            zw.write_all(b"def").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = pack_zip_info_with_override_budget(&zip_path, 5).unwrap_err();
+        assert!(err.contains("hashing budget"), "got: {err}");
+        let (_, overrides, hashes) = pack_zip_info_with_override_budget(&zip_path, 6).unwrap();
+        assert_eq!(overrides, vec!["config/a.toml", "config/b.toml"]);
+        assert_eq!(hashes.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mrpack_zip_info_rejects_override_bytes_over_the_operation_budget() {
+        let dir = std::env::temp_dir().join(format!("mrpack-hash-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("pack.mrpack");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("modrinth.index.json", opts).unwrap();
+            zw.write_all(mrpack(&[]).to_string().as_bytes()).unwrap();
+            zw.start_file("overrides/config/a.toml", opts).unwrap();
+            zw.write_all(b"abc").unwrap();
+            zw.start_file("client-overrides/config/b.toml", opts)
+                .unwrap();
+            zw.write_all(b"def").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = mrpack_zip_info_with_override_budget(&zip_path, 5).unwrap_err();
+        assert!(err.contains("hashing budget"), "got: {err}");
+        let (_, overrides, hashes) = mrpack_zip_info_with_override_budget(&zip_path, 6).unwrap();
+        assert_eq!(overrides, vec!["config/a.toml", "config/b.toml"]);
+        assert_eq!(hashes.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha1_of_reader_streams_and_charges_only_actual_bytes() {
+        struct Chunked {
+            data: Vec<u8>,
+            pos: usize,
+            reads: usize,
+        }
+        impl std::io::Read for Chunked {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = (self.data.len() - self.pos).min(buf.len()).min(7);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.reads += 1;
+                Ok(n)
+            }
+        }
+
+        let data = vec![b'x'; 200 * 1024];
+        let mut reader = Chunked {
+            data: data.clone(),
+            pos: 0,
+            reads: 0,
+        };
+        let mut remaining = 300 * 1024u64;
+        let hash = sha1_of_reader(&mut reader, &mut remaining).unwrap();
+        assert!(reader.reads > 1, "the entry must be consumed in chunks");
+        assert_eq!(remaining, 300 * 1024 - data.len() as u64);
+
+        use sha1::Digest as _;
+        let mut expected = sha1::Sha1::new();
+        expected.update(&data);
+        assert_eq!(hash, format!("{:x}", expected.finalize()));
     }
 
     #[test]
