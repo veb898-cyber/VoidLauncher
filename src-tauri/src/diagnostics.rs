@@ -1113,13 +1113,18 @@ fn find_mod_files(mc_dir: &Path, culprit: &str) -> Vec<String> {
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
+        const MAX_DIAGNOSTIC_JAR_METADATA_BYTES: u64 = 1024 * 1024;
         let Ok(mut archive) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
             continue;
         };
+        if archive.has_duplicate_names() {
+            continue;
+        }
         let mut candidates: Vec<String> = Vec::new();
         if let Ok(mut entry) = archive.by_name("fabric.mod.json") {
-            let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
+            if let Ok(text) =
+                crate::import::read_zip_entry_text(&mut entry, MAX_DIAGNOSTIC_JAR_METADATA_BYTES)
+            {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
                         candidates.push(id.to_lowercase());
@@ -1132,8 +1137,10 @@ fn find_mod_files(mc_dir: &Path, culprit: &str) -> Vec<String> {
         }
         for toml_name in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
             if let Ok(mut entry) = archive.by_name(toml_name) {
-                let mut text = String::new();
-                if entry.read_to_string(&mut text).is_ok() {
+                if let Ok(text) = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    MAX_DIAGNOSTIC_JAR_METADATA_BYTES,
+                ) {
                     for line in text.lines() {
                         let line = line.trim();
                         if let Some((key, value)) = line.split_once('=') {
@@ -1467,6 +1474,32 @@ mod tests {
             "both jars must be kept as candidates: {all:?}"
         );
         assert_eq!(find_mod_file(&dir, "sodium"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_jar_metadata_is_ignored_when_resolving_a_culprit() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "voidlauncher_diag_oversized_meta_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let file = std::fs::File::create(mods.join("mystery.jar")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let huge = format!(
+            "{{\"id\":\"huge\",\"name\":\"Huge\",\"blob\":\"{}\"}}",
+            "x".repeat(1024 * 1024 + 32)
+        );
+        zip.write_all(huge.as_bytes()).unwrap();
+        zip.finish().unwrap();
+        // The filename does not match, so only the (oversized, ignored)
+        // descriptor could identify it.
+        assert_eq!(find_mod_files(&dir, "huge"), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
