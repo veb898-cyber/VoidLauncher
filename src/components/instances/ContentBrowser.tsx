@@ -199,10 +199,12 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
   const mdBodyRef = useRef<HTMLDivElement | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   // Re-route remote description images through the backend after render
-  // (the webview alone has no proxy fallback).
+  // (the webview alone has no proxy fallback). The cleanup cancels queued
+  // work when the detail closes or the selected project changes.
   useEffect(() => {
-    if (!loadingDetail) hydrateRemoteImages(mdBodyRef.current);
-  }, [loadingDetail, modDetail]);
+    if (loadingDetail || !selected) return;
+    return hydrateRemoteImages(mdBodyRef.current);
+  }, [loadingDetail, modDetail, selected]);
   const [versions, setVersions] = useState<any[]>([]);
   // Catalog provider (Modrinth / CurseForge). Each content type has its own
   // preference and starts on Modrinth; a CurseForge choice made in the mods

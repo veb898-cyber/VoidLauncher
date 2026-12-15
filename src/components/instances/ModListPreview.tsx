@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../lib/i18n';
-import { renderMarkdownToHtml } from '../../lib/markdown';
+import {
+  collectRemoteImageUrls,
+  renderMarkdownToHtml,
+  resolveRemoteImages,
+} from '../../lib/markdown';
 import type { ModListPreviewKind } from '../../lib/modListExport';
 import {
   injectPreviewTheme,
@@ -17,6 +21,8 @@ interface ModListPreviewProps {
 
 const useSafeLayoutEffect =
   typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+const EMPTY_RESOLVED_IMAGES: ReadonlyMap<string, string> = new Map();
 
 /**
  * Source + rendered preview. The source is a real read-only textarea, so the
@@ -64,6 +70,49 @@ export function ModListPreview({ content, kind }: ModListPreviewProps) {
     return () => observer.disconnect();
   }, []);
 
+  // Markdown previews live inside a sandboxed iframe, so the parent cannot
+  // hydrate its DOM directly. Resolve remote images through the same
+  // backend-only queue and embed only validated raster data URLs into the
+  // preview document; unresolved/failed images stay inert (never an active
+  // remote `src` that could bypass the backend and CSP).
+  const remoteImageUrls = useMemo(
+    () => (kind === 'markdown' ? collectRemoteImageUrls(content) : []),
+    [content, kind],
+  );
+  const [resolvedImages, setResolvedImages] = useState<{
+    content: string;
+    data: ReadonlyMap<string, string>;
+  }>(() => ({ content: '', data: EMPTY_RESOLVED_IMAGES }));
+
+  useEffect(() => {
+    if (kind !== 'markdown' || remoteImageUrls.length === 0) {
+      setResolvedImages((previous) =>
+        previous.content === content && previous.data === EMPTY_RESOLVED_IMAGES
+          ? previous
+          : { content, data: EMPTY_RESOLVED_IMAGES },
+      );
+      return;
+    }
+    let active = true;
+    setResolvedImages({ content, data: EMPTY_RESOLVED_IMAGES });
+    const cancel = resolveRemoteImages(remoteImageUrls, (url, data) => {
+      if (!active) return;
+      setResolvedImages((previous) => {
+        if (previous.content !== content) return previous;
+        const next = new Map(previous.data);
+        next.set(url, data);
+        return { content, data: next };
+      });
+    });
+    return () => {
+      active = false;
+      cancel();
+    };
+  }, [content, kind, remoteImageUrls]);
+
+  const resolvedForContent =
+    resolvedImages.content === content ? resolvedImages.data : EMPTY_RESOLVED_IMAGES;
+
   const srcDoc = useMemo(() => {
     if (kind === 'html') {
       return injectPreviewTheme(
@@ -74,13 +123,15 @@ export function ModListPreview({ content, kind }: ModListPreviewProps) {
     }
     if (kind === 'markdown') {
       return wrapPreviewBody(
-        renderMarkdownToHtml(content),
+        renderMarkdownToHtml(content, undefined, {
+          resolvedImages: resolvedForContent,
+        }),
         previewTheme.palette,
         previewTheme.nonce,
       );
     }
     return '';
-  }, [content, kind, previewTheme]);
+  }, [content, kind, previewTheme, resolvedForContent]);
 
   // A controlled textarea drops the browser selection when its value changes.
   // Restore the last selection only while the user is actually in the source
