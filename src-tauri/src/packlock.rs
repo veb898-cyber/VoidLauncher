@@ -387,6 +387,7 @@ fn pack_zip_info_with_override_budget(
             .map_err(|e| format!("Cannot open pack archive: {}", e))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+        crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
         crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let mut entry = archive
@@ -415,6 +416,7 @@ fn pack_zip_info_with_override_budget(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
     let mut remaining_override_bytes = override_byte_budget;
     let mut hashes = BTreeMap::new();
@@ -493,6 +495,7 @@ fn mrpack_zip_info_with_override_budget(
             .map_err(|e| format!("Cannot open pack archive: {}", e))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+        crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
         crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let mut entry = archive
@@ -518,6 +521,7 @@ fn mrpack_zip_info_with_override_budget(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
     let mut remaining_override_bytes = override_byte_budget;
     // Layered overrides: client-overrides/ wins over overrides/.

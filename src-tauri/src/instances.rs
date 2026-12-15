@@ -2679,6 +2679,9 @@ fn read_pack_icon_from_zip_with_limit(
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let mut archive = zip::ZipArchive::new(reader).ok()?;
+    if archive.has_duplicate_names() {
+        return None;
+    }
     let total = archive.len();
     if total > entry_limit {
         return None;
@@ -2891,7 +2894,7 @@ fn read_pack_meta_from_zip_with_limit(
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return (None, None);
     };
-    if archive.len() > entry_limit {
+    if archive.has_duplicate_names() || archive.len() > entry_limit {
         return (None, None);
     }
     let Ok(mcmeta) = archive.by_name("pack.mcmeta") else {
@@ -3272,6 +3275,7 @@ fn read_prism_pack_meta_with_entry_limit(
 ) -> Result<PrismPackMeta> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)
         .map_err(|e| LauncherError::Instance(format!("Invalid ZIP: {}", e)))?;
+    crate::import::check_archive_duplicate_names(&archive)?;
     crate::import::check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
 
     let mut found = false;
@@ -3494,8 +3498,9 @@ fn import_prism_pack_into(
     {
         let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)
             .map_err(|e| LauncherError::Instance(format!("Invalid ZIP: {}", e)))?;
+        crate::import::check_archive_duplicate_names(&archive)?;
         crate::import::check_archive_entry_count(archive.len())?;
-        let mut extract_budget = crate::import::ExtractBudget::new();
+        let extract_budget = crate::import::ExtractBudget::new();
 
         for i in 0..archive.len() {
             let mut entry = archive
@@ -3551,7 +3556,7 @@ fn import_prism_pack_into(
                 &target_dir,
                 &relative,
                 &mut entry,
-                &mut extract_budget,
+                &extract_budget,
             )?;
         }
     }
@@ -4433,12 +4438,13 @@ fn extract_zip_to_dir_with_entry_limit(
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| LauncherError::Instance(format!("Invalid backup archive: {}", e)))?;
+    crate::import::check_archive_duplicate_names(&archive)?;
     // Reject oversized archives before creating the destination or staging
     // any content. Directory entries are counted too, even though they are
     // skipped before claiming an extraction slot below.
     crate::import::check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
     std::fs::create_dir_all(dest)?;
-    let mut extract_budget = crate::import::ExtractBudget::new();
+    let extract_budget = crate::import::ExtractBudget::new();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -4458,7 +4464,7 @@ fn extract_zip_to_dir_with_entry_limit(
                 name
             )));
         }
-        crate::import::write_extracted_budgeted(dest, &name, &mut entry, &mut extract_budget)?;
+        crate::import::write_extracted_budgeted(dest, &name, &mut entry, &extract_budget)?;
     }
     Ok(())
 }
