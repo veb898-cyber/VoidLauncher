@@ -18,6 +18,8 @@ import { InstanceSecurityBanner } from './InstanceSecurityBanner';
 import { ScreenshotsGallery } from './ScreenshotsGallery';
 import { BANNER_PRESETS, isGradientBanner, getGradientValue } from '../../lib/bannerPresets';
 import { useBrowserGuardStore } from '../../stores/browserGuardStore';
+import { useEventStore } from '../../hooks/useGameEvents';
+import { isInstanceRunning } from '../../lib/runningGames';
 
 type Tab = 'mods' | 'resourcepacks' | 'shaderpacks' | 'worlds' | 'servers' | 'screenshots';
 
@@ -32,6 +34,8 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
   const selectedInstance = useInstanceStore((s) => s.selectedInstance);
   const deleteInstance = useInstanceStore((s) => s.deleteInstance);
   const instance = instances.find((i) => i.name === selectedInstance);
+  const runningGameIds = useEventStore((s) => s.runningGameIds);
+  const instanceRunning = instance ? isInstanceRunning(runningGameIds, instance.name) : false;
   const [tab, setTab] = useState<Tab>('mods');
   const [showEditor, setShowEditor] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -177,7 +181,16 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
     );
   }
 
+  const lockReason = t('instances.appearance_locked_running');
+
+  const rejectIfRunning = (): boolean => {
+    if (!isInstanceRunning(useEventStore.getState().runningGameIds, instance.name)) return false;
+    addToast(t('instances.appearance_locked_running'), 'warning');
+    return true;
+  };
+
   const handlePickIcon = async () => {
+    if (rejectIfRunning()) return;
     const selected = await openFileDialog({
       title: t('instance_detail.icon_file_title'),
       filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'ico'] }],
@@ -198,6 +211,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
   };
 
   const handlePickBanner = async () => {
+    if (rejectIfRunning()) return;
     const selected = await openFileDialog({
       title: t('home.change_banner'),
       filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg'] }],
@@ -218,6 +232,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
   };
 
   const setBannerGradient = async (gradientId: string) => {
+    if (rejectIfRunning()) return;
     try {
       await invoke('cmd_set_instance_banner', { instanceName: instance.name, bannerData: `gradient:${gradientId}` });
       closeBannerPicker();
@@ -228,6 +243,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
   };
 
   const removeBanner = async () => {
+    if (rejectIfRunning()) return;
     try {
       await invoke('cmd_set_instance_banner', { instanceName: instance.name, bannerData: '' });
       closeBannerPicker();
@@ -241,15 +257,19 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       {/* Top bar */}
       <div style={{ padding: 'var(--space-md) var(--space-2xl)', borderBottom: '1px solid var(--surface-border)', display: 'flex', alignItems: 'center', gap: 'var(--space-lg)', flexShrink: 0 }}>
+        <Tooltip content={instanceRunning ? lockReason : t('instances.change_appearance')}>
         <button
           type="button"
           ref={appearanceButtonRef}
-          onClick={() => { setShowMenu(!showMenu); setShowBannerPicker(false); }}
+          onClick={() => { if (instanceRunning) return; setShowMenu(!showMenu); setShowBannerPicker(false); }}
           className="icon-editable"
-          aria-label={t('instances.change_appearance')}
+          aria-label={instanceRunning ? `${t('instances.change_appearance')}: ${lockReason}` : t('instances.change_appearance')}
           aria-haspopup="menu"
           aria-expanded={showMenu}
-          style={{ width: 40, height: 40, padding: 0, border: 'none', background: 'transparent', borderRadius: 'var(--radius-md)', overflow: 'hidden', cursor: 'pointer', flexShrink: 0, position: 'relative' }}
+          aria-disabled={instanceRunning || undefined}
+          disabled={instanceRunning}
+          title={instanceRunning ? lockReason : undefined}
+          style={{ width: 40, height: 40, padding: 0, border: 'none', background: 'transparent', borderRadius: 'var(--radius-md)', overflow: 'hidden', cursor: instanceRunning ? 'not-allowed' : 'pointer', opacity: instanceRunning ? 0.6 : 1, flexShrink: 0, position: 'relative' }}
         >
           {/* The header square mirrors the banner (gradient or image) so it
               always matches what the home card shows; falls back to the
@@ -272,6 +292,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
             <Palette size={16} />
           </div>
         </button>
+        </Tooltip>
 
         {/* Icon context menu */}
         {showMenu && !showBannerPicker && (
@@ -283,12 +304,18 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
             style={{ top: 52, left: 24 }}
             onClick={(e) => e.stopPropagation()}
           >
+            {instanceRunning && (
+              <div role="status" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', padding: '0 var(--space-xs) var(--space-xs)', maxWidth: 220 }}>
+                {lockReason}
+              </div>
+            )}
             <button
               type="button"
               role="menuitem"
               className="btn btn--ghost btn--sm"
-              style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)' }}
-              onClick={() => setShowBannerPicker(true)}
+              style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)', cursor: instanceRunning ? 'not-allowed' : undefined }}
+              disabled={instanceRunning}
+              onClick={() => { if (!instanceRunning) setShowBannerPicker(true); }}
             >
               <Image size={16} />
               {t('home.change_banner')}
@@ -297,8 +324,9 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
               type="button"
               role="menuitem"
               className="btn btn--ghost btn--sm"
-              style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)' }}
-              onClick={() => { setShowMenu(false); handlePickIcon(); }}
+              style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)', cursor: instanceRunning ? 'not-allowed' : undefined }}
+              disabled={instanceRunning}
+              onClick={() => { if (!instanceRunning) { setShowMenu(false); handlePickIcon(); } }}
             >
               <Upload size={16} />
               {t('home.change_icon')}
@@ -332,6 +360,11 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
               <div style={{ fontSize: 'var(--font-size-sm)', fontWeight: 600, marginBottom: 'var(--space-sm)' }}>
                 {t('home.banner_presets')}
               </div>
+              {instanceRunning && (
+                <div role="status" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', marginBottom: 'var(--space-sm)' }}>
+                  {lockReason}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-xs)', marginBottom: 'var(--space-sm)' }}>
                 {BANNER_PRESETS.map((p) => {
                   const selectedPreset =
@@ -343,6 +376,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
                         type="button"
                         aria-label={bannerLabel(p.id)}
                         aria-pressed={selectedPreset}
+                        disabled={instanceRunning}
                         onClick={() => setBannerGradient(p.id)}
                         style={{
                           width: '100%',
@@ -350,7 +384,8 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
                           padding: 0,
                           borderRadius: 'var(--radius-sm)',
                           background: p.gradient,
-                          cursor: 'pointer',
+                          cursor: instanceRunning ? 'not-allowed' : 'pointer',
+                          opacity: instanceRunning ? 0.55 : 1,
                           border: selectedPreset ? '2px solid var(--primary)' : '2px solid transparent',
                           transition: 'border-color 0.15s',
                         }}
@@ -362,19 +397,21 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
               <div style={{ display: 'flex', gap: 'var(--space-xs)' }}>
                 <button
                   className="btn btn--ghost btn--sm"
-                  style={{ flex: 1, justifyContent: 'center', gap: 'var(--space-xs)' }}
-                  onClick={() => { setShowBannerPicker(false); setShowMenu(false); handlePickBanner(); }}
+                  style={{ flex: 1, justifyContent: 'center', gap: 'var(--space-xs)', cursor: instanceRunning ? 'not-allowed' : undefined }}
+                  disabled={instanceRunning}
+                  onClick={() => { if (!instanceRunning) { setShowBannerPicker(false); setShowMenu(false); handlePickBanner(); } }}
                 >
                   <Upload size={14} />
                   {t('home.upload_image')}
                 </button>
                 {instance.banner && (
-                  <Tooltip content={t('home.remove_banner')}>
+                  <Tooltip content={instanceRunning ? lockReason : t('home.remove_banner')}>
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
                       aria-label={t('home.remove_banner')}
-                      style={{ justifyContent: 'center', color: 'var(--color-danger)' }}
+                      style={{ justifyContent: 'center', color: 'var(--color-danger)', cursor: instanceRunning ? 'not-allowed' : undefined }}
+                      disabled={instanceRunning}
                       onClick={removeBanner}
                     >
                       <X size={14} />
