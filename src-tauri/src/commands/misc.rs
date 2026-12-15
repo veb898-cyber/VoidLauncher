@@ -549,15 +549,18 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
 ///
 /// `192.31.196.0/24`, `192.52.193.0/24` and `192.175.48.0/24` are globally
 /// reachable special-purpose allocations and remain allowed as public
-/// destinations. `198.0.0.0/16` is an existing, broader-than-IANA guard kept for
-/// compatibility with the previous policy.
+/// destinations. `198.0.0.0/24` is an existing, broader-than-IANA guard kept
+/// for compatibility with the previous policy; the rest of `198.0.0.0/16` is
+/// ordinary public space unless covered by a specific IANA special-purpose
+/// range (for example `198.18.0.0/15` benchmarking and
+/// `198.51.100.0/24` documentation).
 fn is_v4_reserved(v4: &std::net::Ipv4Addr) -> bool {
     ipv4_in(v4, [0, 0, 0, 0], 8) // 0.0.0.0/8 "this network"
         || ipv4_in(v4, [100, 64, 0, 0], 10) // 100.64.0.0/10 shared address space
         || ipv4_in(v4, [192, 0, 0, 0], 24) // IETF protocol assignments
         || ipv4_in(v4, [192, 0, 2, 0], 24) // TEST-NET-1
         || ipv4_in(v4, [192, 88, 99, 0], 24) // deprecated 6to4 relay anycast
-        || ipv4_in(v4, [198, 0, 0, 0], 16) // existing conservative guard
+        || ipv4_in(v4, [198, 0, 0, 0], 24) // existing conservative /24 guard
         || ipv4_in(v4, [198, 18, 0, 0], 15) // benchmarking
         || ipv4_in(v4, [198, 51, 100, 0], 24) // TEST-NET-2
         || ipv4_in(v4, [203, 0, 113, 0], 24) // TEST-NET-3
@@ -1800,12 +1803,29 @@ mod ssrf_tests {
         // Benchmarking 198.18.0.0/15
         assert!(!is_public_ip(v4(198, 18, 0, 1)));
         assert!(!is_public_ip(v4(198, 19, 255, 255)));
-        // Existing conservative 198.0.0.0/16 guard is kept.
-        assert!(!is_public_ip(v4(198, 0, 0, 1)));
-        assert!(is_public_ip(v4(198, 1, 0, 1)));
         // 240.0.0.0/4 reserved
         assert!(!is_public_ip(v4(240, 0, 0, 1)));
         assert!(!is_public_ip(v4(250, 0, 0, 1)));
+    }
+
+    #[test]
+    fn ipv4_198_legacy_slash_24_guard_and_public_boundaries() {
+        // Only the historical 198.0.0.0/24 guard remains blocked. The rest
+        // of 198.0.0.0/16 is ordinary public space outside specific IANA
+        // ranges such as 198.18.0.0/15 and 198.51.100.0/24.
+        assert!(is_public_ip(v4(197, 255, 255, 255)));
+        assert!(!is_public_ip(v4(198, 0, 0, 0)));
+        assert!(!is_public_ip(v4(198, 0, 0, 1)));
+        assert!(!is_public_ip(v4(198, 0, 0, 255)));
+        assert!(is_public_ip(v4(198, 0, 1, 0)));
+        assert!(is_public_ip(v4(198, 0, 1, 1)));
+        assert!(is_public_ip(v4(198, 1, 0, 0)));
+        assert!(is_public_ip(v4(198, 1, 0, 1)));
+        assert!(is_public_ip(v4(198, 0, 255, 255)));
+        // Neighbouring public and documented/benchmarking blocks stay correct.
+        assert!(is_public_ip(v4(198, 17, 255, 255)));
+        assert!(!is_public_ip(v4(198, 18, 0, 0)));
+        assert!(!is_public_ip(v4(198, 51, 100, 0)));
     }
 
     #[test]
