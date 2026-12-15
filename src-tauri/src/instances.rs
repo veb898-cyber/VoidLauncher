@@ -4933,17 +4933,11 @@ fn write_instance_metadata_in_dir(dir: &Path, instance: &Instance) -> Result<()>
     write("mmc-pack.json", build_mmc_pack_json(instance)?.as_bytes())?;
     if let Some(icon) = instance.icon.as_deref() {
         if let Some(bytes) = icon.split(";base64,").nth(1).and_then(base64_decode) {
-            // `dir` is a unique restore staging directory, so this cannot race
-            // with the live instance's pack.png. A partial file here is
-            // discarded with the rest of the staging tree on failure.
-            if let Err(e) = std::fs::write(dir.join("pack.png"), bytes) {
-                tracing::warn!(
-                    target: "launcher",
-                    "Failed to stage pack.png in {:?}: {}",
-                    dir,
-                    e
-                );
-            }
+            // `dir` is a unique restore staging directory. Use the shared
+            // atomic writer and propagate failure: a partial or missing
+            // pack.png must abort the restore before the staging swap, and a
+            // failure leaves no partial file behind for cleanup to miss.
+            write("pack.png", &bytes)?;
         }
     }
     Ok(())
@@ -8265,6 +8259,55 @@ version = 'hIibTfxn'
             assert!(!name.starts_with(".void-"), "staging leaked: {name}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_pack_png_write_failure_keeps_live_instance_and_cleans_staging() {
+        let dir = temp_dir("inst_restore_pack_png_fail");
+        let instances_dir = dir.join("instances");
+        let mut instance = test_instance("KeepIcon", "1.21.1", LoaderType::Vanilla, None);
+        let icon = format!("data:image/png;base64,{}", base64_encode(b"new-icon"));
+        instance.icon = Some(icon.clone());
+        save_instance(&instances_dir, &instance, None).unwrap();
+        make_instance_files(&instances_dir, &instance);
+        let info = backup_instance(&instances_dir, "KeepIcon").unwrap();
+
+        let mod_path = instance
+            .minecraft_dir(&instances_dir)
+            .join("mods")
+            .join("sodium.jar");
+        let before_mod = std::fs::read(&mod_path).unwrap();
+        let before_meta = std::fs::read_to_string(instance.config_file(&instances_dir)).unwrap();
+
+        // Fail only the staging pack.png publish. The restore must abort
+        // before swapping the staging tree into the live instance.
+        fail_atomic_writes_named_under(&instances_dir, "pack.png");
+        let err = restore_instance(&instances_dir, "KeepIcon", &info.filename, "replace", None)
+            .unwrap_err();
+        clear_atomic_write_name_failures();
+        assert!(
+            err.to_string().contains("pack.png"),
+            "error must identify the failing pack.png write: {err}"
+        );
+
+        assert_eq!(std::fs::read(&mod_path).unwrap(), before_mod);
+        assert_eq!(
+            std::fs::read_to_string(instance.config_file(&instances_dir)).unwrap(),
+            before_meta,
+            "live metadata must remain untouched"
+        );
+        assert_eq!(
+            get_instance(&instances_dir, "KeepIcon")
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some(icon.as_str())
+        );
+        for entry in std::fs::read_dir(&instances_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".void-"), "staging leaked: {name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
