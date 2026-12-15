@@ -533,12 +533,11 @@ pub async fn cmd_change_skin(
             .map_err(|e| e.to_string())?;
     }
 
-    // Store skin variant in account
-    let mut accounts_list = accounts::list_accounts(&data_dir);
-    if let Some(a) = accounts_list.iter_mut().find(|a| a.id == account_id) {
-        a.skin_variant = Some(variant);
-    }
-    accounts::save_accounts(&data_dir, &accounts_list).map_err(|e| e.to_string())?;
+    // Store the skin variant with the same locked read-modify-write as every
+    // other account mutation: the account list may have changed while the
+    // Microsoft skin request was in flight.
+    accounts::set_account_skin_variant(&data_dir, &account_id, &variant)
+        .map_err(|e| e.to_string())?;
 
     Ok(())
 }

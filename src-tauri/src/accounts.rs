@@ -800,6 +800,7 @@ fn parse_legacy_accounts(content: &str) -> Option<Vec<LegacyAccountEntry>> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[allow(dead_code)] // public helper retained for callers/tests; locked mutations use save_accounts_unlocked
 pub fn save_accounts(
     accounts_dir: &std::path::Path,
     accounts: &[AccountEntry],
@@ -936,6 +937,25 @@ pub fn set_default_account(
         }
         save_accounts_unlocked(accounts_dir, &accounts)?;
         Ok(accounts)
+    })
+}
+
+/// Persist a skin variant as one locked read-modify-write. The command layer
+/// awaits the skin upload before saving, so a plain list/save pair would race
+/// with concurrent account additions/removals and could overwrite them with a
+/// stale snapshot.
+pub fn set_account_skin_variant(
+    accounts_dir: &std::path::Path,
+    account_id: &str,
+    variant: &str,
+) -> Result<(), String> {
+    with_accounts_lock(accounts_dir, || {
+        let mut accounts = list_accounts_unlocked(accounts_dir);
+        let Some(account) = accounts.iter_mut().find(|a| a.id == account_id) else {
+            return Ok(());
+        };
+        account.skin_variant = Some(variant.to_string());
+        save_accounts_unlocked(accounts_dir, &accounts)
     })
 }
 
@@ -1234,6 +1254,62 @@ mod tests {
         });
 
         assert_eq!(list_accounts(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skin_variant_update_serializes_with_account_mutations() {
+        let dir = temp_accounts_dir("skin_lock");
+        let account = AccountEntry::new_offline("SkinUser");
+        let other = AccountEntry::new_offline("OtherUser");
+        save_accounts(&dir, &[account.clone(), other.clone()]).unwrap();
+        let accounts_path = dir.join("accounts.json");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                crate::instances::with_atomic_file_lock(&accounts_path, || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv().unwrap();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let update_dir = dir.clone();
+            let account_id = account.id.clone();
+            let update = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                set_account_skin_variant(&update_dir, &account_id, "slim").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err();
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            update.join().unwrap();
+            assert!(
+                blocked,
+                "skin update did not take the accounts read-modify-write lock"
+            );
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_ok(),
+                "skin update did not finish after the lock was released"
+            );
+        });
+
+        let list = list_accounts(&dir);
+        assert_eq!(list.len(), 2);
+        let updated = list.iter().find(|a| a.id == account.id).unwrap();
+        assert_eq!(updated.skin_variant.as_deref(), Some("slim"));
+        let untouched = list.iter().find(|a| a.id == other.id).unwrap();
+        assert_eq!(untouched.skin_variant, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
