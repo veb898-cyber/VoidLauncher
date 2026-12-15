@@ -839,7 +839,11 @@ test('H: install review opens the shared explanation for a confirmed conflict', 
   });
 });
 
-test('J: Markdown images are inert until backend hydration', { timeout: 120000 }, async () => {
+test('J (mock IPC bridge): Markdown images are inert until simulated backend hydration', { timeout: 120000 }, async () => {
+  // The frontend calls the real `cmd_fetch_page_asset` command, but this
+  // scenario installs e2e/lib/ipcBridge.mjs to answer it deterministically.
+  // These assertions cover the renderer/hydration contract with simulated
+  // backend results, not the real Rust SSRF/MIME/normalization code.
   const scenario = await createScenario({ name: 'E2E Inert Images', artifactName: 'J-inert-images' });
   const projectId = 'e2e_inert_images';
   const projectName = 'E2E Inert Images';
