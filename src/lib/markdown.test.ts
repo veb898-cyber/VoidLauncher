@@ -55,24 +55,32 @@ describe('safe Markdown link policy', () => {
     expect(anchor?.getAttribute('rel')).toBeNull();
   });
 
-  it('allows raster inline images but not inline SVG or non-image data URLs', () => {
-    const png = parse(renderMarkdownToHtml(`![alt](${PNG})`));
-    expect(png.querySelector('img')?.getAttribute('src')).toBe(PNG);
-
+  it('allows raster inline images including AVIF, APNG, BMP and ICO but not SVG/XML', () => {
     for (const inline of [
+      PNG,
       'data:image/jpeg;base64,AAAA',
       'data:image/gif;base64,AAAA',
       'data:image/webp;base64,AAAA',
+      'data:image/avif;base64,AAAA',
+      'data:image/apng;base64,AAAA',
+      'data:image/bmp;base64,AAAA',
+      'data:image/x-icon;base64,AAAA',
     ]) {
+      expect(isAllowedInlineImageDataUrl(inline), inline).toBe(true);
       const doc = parse(renderMarkdownToHtml(`![alt](${inline})`));
-      expect(doc.querySelector('img')?.getAttribute('src')).toBe(inline);
+      expect(doc.querySelector('img')?.getAttribute('src'), inline).toBe(inline);
     }
 
-    const svg = parse(renderMarkdownToHtml(`![alt](${SVG})`));
-    expect(svg.querySelector('img')?.getAttribute('src') ?? null).toBeNull();
-
-    const text = parse(renderMarkdownToHtml('![alt](data:text/html;base64,AAAA)'));
-    expect(text.querySelector('img')?.getAttribute('src') ?? null).toBeNull();
+    for (const inline of [
+      SVG,
+      'data:image/svg+xml,<svg></svg>',
+      'data:application/xml;base64,AAAA',
+      'data:text/html;base64,AAAA',
+    ]) {
+      expect(isAllowedInlineImageDataUrl(inline), inline).toBe(false);
+      const doc = parse(renderMarkdownToHtml(`![alt](${inline})`));
+      expect(doc.querySelector('img')?.getAttribute('src') ?? null, inline).toBeNull();
+    }
 
     const remote = parse(renderMarkdownToHtml('![alt](https://example.com/a.png)'));
     const remoteImg = remote.querySelector('img');
@@ -254,20 +262,50 @@ describe('inert Markdown image hydration', () => {
   });
 
   it('accepts only the four validated backend raster formats', () => {
-    for (const data of [PNG_DATA, JPEG_DATA, GIF_DATA, WEBP_DATA]) {
-      expect(isAllowedBackendRasterDataUrl(data)).toBe(true);
+    for (const data of [
+      PNG_DATA,
+      JPEG_DATA,
+      GIF_DATA,
+      WEBP_DATA,
+      'data:image/png;base64,AA==',
+      'data:image/png;base64,AAA=',
+    ]) {
+      expect(isAllowedBackendRasterDataUrl(data), data).toBe(true);
     }
     for (const data of [
       SVG_DATA,
       AVIF_DATA,
+      'data:image/apng;base64,AAAA',
+      'data:image/bmp;base64,AAAA',
+      'data:image/x-icon;base64,AAAA',
       'data:image/png;charset=utf-8;base64,AAAA',
       'data:image/png;base64,AAA',
       'data:image/png;base64,====',
       'data:image/png;base64,',
+      'data:image/png;base64,AB==',
+      'data:image/png;base64,AAB=',
+      'data:image/png;base64,AA*A',
+      'data:image/png;base64,AAAA\n',
       'data:text/html;base64,AAAA',
     ]) {
       expect(isAllowedBackendRasterDataUrl(data), data).toBe(false);
     }
+    expect(isAllowedBackendRasterDataUrl(null as unknown as string)).toBe(false);
+    expect(isAllowedBackendRasterDataUrl(undefined as unknown as string)).toBe(false);
+  });
+
+  it('caps the decoded backend response at 10 MiB', () => {
+    const prefix = 'data:image/png;base64,';
+    // 3 full base64 quanta (3 bytes each) plus one padded byte = 10 MiB.
+    const fullGroups = Math.floor((10 * 1024 * 1024) / 3);
+    const fullGroupsChars = 'A'.repeat(fullGroups * 4);
+    const atCap = `${prefix}${fullGroupsChars}AA==`;
+    const overCap = `${prefix}${fullGroupsChars}AAA=`;
+    expect(isAllowedBackendRasterDataUrl(atCap)).toBe(true);
+    expect(isAllowedBackendRasterDataUrl(overCap)).toBe(false);
+    expect(
+      isAllowedBackendRasterDataUrl(`${prefix}${'A'.repeat(fullGroups * 4 + 4)}`),
+    ).toBe(false);
   });
 
   it('keeps AVIF in the inline policy but not in the backend policy', () => {
@@ -289,11 +327,14 @@ describe('inert Markdown image hydration', () => {
     expect(img.getAttribute('data-vl-state')).toBe('loaded');
   });
 
-  it('rejects SVG and AVIF backend responses without restoring the URL', async () => {
+  it('rejects SVG, XML, AVIF and malformed backend responses without restoring the URL', async () => {
     for (const [index, response] of [
       SVG_DATA,
       AVIF_DATA,
       'data:image/png;base64,AAA',
+      'data:image/png;base64,AB==',
+      '<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      '',
     ].entries()) {
       const remote = remoteFor(`reject-${index}`);
       vi.mocked(invoke).mockReset();
@@ -357,6 +398,101 @@ describe('inert Markdown image hydration', () => {
     hydrateRemoteImages(document.body);
     await flushAsync();
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('does not duplicate requests while hydration is pending', async () => {
+    const remote = remoteFor('pending-dedupe');
+    let resolveRequest!: (value: string | null) => void;
+    vi.mocked(invoke).mockReturnValue(
+      new Promise((resolve) => {
+        resolveRequest = resolve;
+      }),
+    );
+    document.body.innerHTML = renderMarkdownToHtml(`![alt](${remote})`);
+    hydrateRemoteImages(document.body);
+    hydrateRemoteImages(document.body);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    resolveRequest(PNG_DATA);
+    await flushAsync();
+    expect(document.querySelector('img')?.getAttribute('src')).toBe(PNG_DATA);
+  });
+
+  it('limits concurrent backend requests to six', async () => {
+    const urls = Array.from({ length: 8 }, (_, i) => remoteFor(`concurrency-${i}`));
+    const resolvers = new Map<string, (value: string | null) => void>();
+    vi.mocked(invoke).mockImplementation((_cmd, args) => {
+      const url = (args as { url: string }).url;
+      return new Promise<string | null>((resolve) => {
+        resolvers.set(url, resolve);
+      });
+    });
+    document.body.innerHTML = renderMarkdownToHtml(
+      urls.map((url, i) => `![c${i}](${url})`).join(' '),
+    );
+    const imgs = Array.from(document.querySelectorAll('img'));
+    const calledUrls = () =>
+      vi.mocked(invoke).mock.calls.map(([, args]) => (args as { url: string }).url);
+
+    hydrateRemoteImages(document.body);
+    expect(calledUrls()).toEqual(urls.slice(0, 6));
+    expect(resolvers.has(urls[6])).toBe(false);
+
+    resolvers.get(urls[0])!(PNG_DATA);
+    await flushAsync();
+    expect(calledUrls()).toEqual(urls.slice(0, 7));
+    expect(resolvers.has(urls[6])).toBe(true);
+
+    for (const resolve of Array.from(resolvers.values())) resolve(PNG_DATA);
+    await flushAsync();
+    expect(calledUrls()).toEqual(urls);
+    expect(resolvers.has(urls[7])).toBe(true);
+    for (const resolve of Array.from(resolvers.values())) resolve(PNG_DATA);
+    await flushAsync();
+    expect(imgs.every((img) => img.getAttribute('src') === PNG_DATA)).toBe(true);
+    expect(imgs.every((img) => img.getAttribute('data-vl-state') === 'loaded')).toBe(true);
+  });
+
+  it('bounds the module cache and evicts the oldest entries', async () => {
+    const urls = Array.from({ length: 40 }, (_, i) => remoteFor(`cache-bound-${i}`));
+    vi.mocked(invoke).mockResolvedValue(PNG_DATA);
+    document.body.innerHTML = renderMarkdownToHtml(
+      urls.map((url, i) => `![b${i}](${url})`).join(' '),
+    );
+    hydrateRemoteImages(document.body);
+    await flushAsync();
+    expect(invoke).toHaveBeenCalledTimes(urls.length);
+    const imgs = Array.from(document.querySelectorAll('img'));
+    expect(imgs.every((img) => img.getAttribute('src') === PNG_DATA)).toBe(true);
+
+    vi.mocked(invoke).mockClear();
+    document.body.innerHTML = renderMarkdownToHtml(
+      `![first](${urls[0]}) ![last](${urls[urls.length - 1]})`,
+    );
+    hydrateRemoteImages(document.body);
+    await flushAsync();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const [first, last] = Array.from(document.querySelectorAll('img'));
+    expect(first.getAttribute('src')).toBe(PNG_DATA);
+    expect(last.getAttribute('src')).toBe(PNG_DATA);
+  });
+
+  it('ignores a stale response after the inert URL on the image changes', async () => {
+    const oldRemote = remoteFor('stale-attr-old');
+    const newRemote = remoteFor('stale-attr-new');
+    let resolveRequest!: (value: string | null) => void;
+    vi.mocked(invoke).mockReturnValue(
+      new Promise((resolve) => {
+        resolveRequest = resolve;
+      }),
+    );
+    document.body.innerHTML = renderMarkdownToHtml(`![alt](${oldRemote})`);
+    const img = document.querySelector('img')!;
+    hydrateRemoteImages(document.body);
+    img.setAttribute('data-vl-remote-src', newRemote);
+    resolveRequest(PNG_DATA);
+    await flushAsync();
+    expect(img.getAttribute('src')).toBeNull();
+    expect(img.getAttribute('data-vl-state')).toBe('pending');
   });
 
   it('does not mutate a detached image from a stale promise', async () => {

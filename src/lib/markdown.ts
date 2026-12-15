@@ -24,13 +24,19 @@ const SAFE_INLINE_IMAGE_DATA = /^data:image\/(?:apng|avif|bmp|gif|jpe?g|png|webp
 // is narrower than the inline data-URL allowlist above.
 const BACKEND_RASTER_DATA = /^data:image\/(?:png|jpeg|gif|webp);base64$/;
 const BACKEND_RASTER_MAX_BYTES = 10 * 1024 * 1024;
+// `data:image/jpeg;base64,` is the longest accepted metadata prefix; base64
+// adds four characters for every three input bytes (rounded up).
+const BACKEND_RASTER_METADATA_MAX_CHARS =
+  'data:image/jpeg;base64,'.length;
+const BACKEND_RASTER_BASE64_MAX_CHARS =
+  4 * Math.ceil(BACKEND_RASTER_MAX_BYTES / 3);
 const BACKEND_RASTER_MAX_CHARS =
-  Math.ceil((BACKEND_RASTER_MAX_BYTES * 4) / 3) + 64;
+  BACKEND_RASTER_METADATA_MAX_CHARS + BACKEND_RASTER_BASE64_MAX_CHARS;
 const BASE64_BODY = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /** Parse an absolute URL and return it only when it is HTTP(S). */
 export function safeExternalUrl(value: string | null | undefined): string | null {
-  if (!value) return null;
+  if (typeof value !== 'string' || !value) return null;
   try {
     const url = new URL(value);
     return SAFE_LINK_PROTOCOLS.has(url.protocol) ? url.href : null;
@@ -54,26 +60,50 @@ function safeRemoteImageUrl(value: string | null | undefined): string | null {
  * This is deliberately broader than the backend remote-page-asset policy.
  */
 export function isAllowedInlineImageDataUrl(value: string): boolean {
-  return SAFE_INLINE_IMAGE_DATA.test(value);
+  return typeof value === 'string' && SAFE_INLINE_IMAGE_DATA.test(value);
+}
+
+function base64CharValue(char: string): number {
+  const code = char.charCodeAt(0);
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  return code === 43 ? 62 : 63;
 }
 
 /**
  * Accept only complete, canonical backend raster data URLs. Remote page
  * assets are limited to the four formats the Rust backend can prove from the
- * file signature.
+ * file signature, and the decoded size is capped at the backend's 10 MiB
+ * limit.
  */
 export function isAllowedBackendRasterDataUrl(value: string): boolean {
-  if (!value || value.length > BACKEND_RASTER_MAX_CHARS) return false;
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > BACKEND_RASTER_MAX_CHARS
+  ) {
+    return false;
+  }
   const comma = value.indexOf(',');
   if (comma < 0) return false;
   const metadata = value.slice(0, comma).toLowerCase();
   if (!BACKEND_RASTER_DATA.test(metadata)) return false;
   const body = value.slice(comma + 1);
-  return (
-    body.length > 0 &&
-    body.length % 4 === 0 &&
-    BASE64_BODY.test(body)
-  );
+  if (body.length === 0 || body.length % 4 !== 0 || !BASE64_BODY.test(body)) {
+    return false;
+  }
+  const padding = body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0;
+  // Standard encoders zero the unused low bits before padding. Rejecting
+  // non-canonical padding keeps corrupted responses out of the DOM.
+  if (padding === 2 && base64CharValue(body[body.length - 3]) % 16 !== 0) {
+    return false;
+  }
+  if (padding === 1 && base64CharValue(body[body.length - 2]) % 4 !== 0) {
+    return false;
+  }
+  const decodedBytes = (body.length / 4) * 3 - padding;
+  return decodedBytes > 0 && decodedBytes <= BACKEND_RASTER_MAX_BYTES;
 }
 
 function isSafeImageSource(value: string): boolean {
@@ -262,7 +292,10 @@ type ImageCacheEntry =
   | { status: 'loaded'; data: string }
   | { status: 'failed' };
 
+const MAX_CACHE_ENTRIES = 32;
+const MAX_CACHE_DATA_CHARS = 24 * 1024 * 1024;
 const assetCache = new Map<string, ImageCacheEntry>();
+let cachedDataChars = 0;
 const pendingSubs = new Map<string, Set<HTMLImageElement>>();
 const fetchQueue: string[] = [];
 let activeFetches = 0;
@@ -271,6 +304,43 @@ const MAX_CONCURRENT = 6;
 // resolver that never returns from leaving an image pending forever. It is a
 // UI bound, not cancellation: a late backend response is ignored.
 const HYDRATION_TIMEOUT_MS = 150_000;
+
+function removeCacheEntry(url: string): void {
+  const entry = assetCache.get(url);
+  if (!entry) return;
+  if (entry.status === 'loaded') cachedDataChars -= entry.data.length;
+  assetCache.delete(url);
+}
+
+function cacheImage(url: string, entry: ImageCacheEntry): void {
+  const previous = assetCache.get(url);
+  if (previous) {
+    if (previous.status === 'loaded') cachedDataChars -= previous.data.length;
+    assetCache.delete(url);
+  }
+  assetCache.set(url, entry);
+  if (entry.status === 'loaded') cachedDataChars += entry.data.length;
+  // Bound both entry count and retained response size: browsing many pages
+  // must not retain an unbounded collection of up-to-10 MiB data URLs.
+  while (
+    assetCache.size > MAX_CACHE_ENTRIES ||
+    cachedDataChars > MAX_CACHE_DATA_CHARS
+  ) {
+    const oldest = assetCache.keys().next().value;
+    if (oldest === undefined) break;
+    removeCacheEntry(oldest);
+  }
+}
+
+function readCacheEntry(url: string): ImageCacheEntry | undefined {
+  const entry = assetCache.get(url);
+  if (!entry) return undefined;
+  // Refresh insertion order so a URL still used by an open page survives the
+  // next eviction.
+  assetCache.delete(url);
+  assetCache.set(url, entry);
+  return entry;
+}
 
 function failImage(img: HTMLImageElement, url: string): void {
   if (!img.isConnected || img.getAttribute('data-vl-remote-src') !== url) return;
@@ -330,15 +400,15 @@ function startNext() {
         const validData =
           data !== null && isAllowedBackendRasterDataUrl(data) ? data : null;
         if (validData) {
-          assetCache.set(url, { status: 'loaded', data: validData });
+          cacheImage(url, { status: 'loaded', data: validData });
           for (const img of subs) loadImage(img, url, validData);
         } else {
-          assetCache.set(url, { status: 'failed' });
+          cacheImage(url, { status: 'failed' });
           for (const img of subs) failImage(img, url);
         }
       })
       .catch(() => {
-        assetCache.set(url, { status: 'failed' });
+        cacheImage(url, { status: 'failed' });
         for (const img of subs) failImage(img, url);
       })
       .finally(() => {
@@ -369,12 +439,12 @@ export function hydrateRemoteImages(root: HTMLElement | null | undefined): void 
     }
     img.setAttribute('data-vl-remote-src', url);
 
-    const cached = assetCache.get(url);
+    const cached = readCacheEntry(url);
     if (cached?.status === 'loaded') {
       if (isAllowedBackendRasterDataUrl(cached.data)) {
         loadImage(img, url, cached.data);
       } else {
-        assetCache.set(url, { status: 'failed' });
+        cacheImage(url, { status: 'failed' });
         failImage(img, url);
       }
       return;
