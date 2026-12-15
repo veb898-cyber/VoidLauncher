@@ -1733,6 +1733,38 @@ pub async fn import_modpack(
     Ok(outcome)
 }
 
+/// Sniff the pack format from entry names, enforcing the archive entry limit
+/// before collecting/iterating them.
+fn detect_modpack_format(path: &str) -> Result<ModpackFormat> {
+    detect_modpack_format_with_limit(path, MAX_ARCHIVE_ENTRIES)
+}
+
+fn detect_modpack_format_with_limit(path: &str, entry_limit: usize) -> Result<ModpackFormat> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
+        })
+        .collect();
+    if names.iter().any(|n| n == "instance.cfg") {
+        Ok(ModpackFormat::Prism)
+    } else if names.iter().any(|n| n == "modrinth.index.json") {
+        Ok(ModpackFormat::Modrinth)
+    } else if names.iter().any(|n| n == "manifest.json") {
+        Ok(ModpackFormat::CurseForge)
+    } else if names.iter().any(|n| n == "instance.json") {
+        Ok(ModpackFormat::ATLauncher)
+    } else {
+        Err(LauncherError::Instance(
+            "Unrecognized modpack format. Supported: Prism/MultiMC (.zip), Modrinth (.mrpack), CurseForge/FTB (.zip), ATLauncher (.zip)".to_string()
+        ))
+    }
+}
+
 /// Import a pack and keep the name/directory reservation alive. Command
 /// callers use this variant so post-import preparation (loader, assets, pack
 /// lock) cannot race a rename/delete and a failure still removes only the
@@ -1755,30 +1787,7 @@ pub(crate) async fn import_modpack_reserved<'a>(
     // Sniff the archive format cheaply (one pass over the entry names). The
     // archive is file-backed, so no full copy of the pack is held in memory;
     // the format-specific importer below re-opens the file from disk itself.
-    let format = {
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        let names: Vec<String> = (0..archive.len())
-            .filter_map(|i| {
-                archive
-                    .by_index(i)
-                    .ok()
-                    .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
-            })
-            .collect();
-        if names.iter().any(|n| n == "instance.cfg") {
-            ModpackFormat::Prism
-        } else if names.iter().any(|n| n == "modrinth.index.json") {
-            ModpackFormat::Modrinth
-        } else if names.iter().any(|n| n == "manifest.json") {
-            ModpackFormat::CurseForge
-        } else if names.iter().any(|n| n == "instance.json") {
-            ModpackFormat::ATLauncher
-        } else {
-            return Err(LauncherError::Instance(
-                "Unrecognized modpack format. Supported: Prism/MultiMC (.zip), Modrinth (.mrpack), CurseForge/FTB (.zip), ATLauncher (.zip)".to_string()
-            ));
-        }
-    };
+    let format = detect_modpack_format(path)?;
 
     let (outcome, reservation) = match format {
         ModpackFormat::Prism => {
@@ -5573,6 +5582,26 @@ mod tests {
         let meta = probe_modpack(p.to_str().unwrap()).unwrap();
         assert_eq!(meta.format, ModpackFormat::Prism);
         assert_eq!(meta.name, "My Prism Pack");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn import_format_detection_rejects_archives_over_entry_limit() {
+        let p = temp_probe_zip(
+            "format_entry_limit.zip",
+            &[
+                ("instance.cfg", b"name=Pack\n".as_slice()),
+                ("extra-a.txt", b"a".as_slice()),
+                ("extra-b.txt", b"b".as_slice()),
+            ],
+        );
+        let err = detect_modpack_format_with_limit(p.to_str().unwrap(), 2)
+            .expect_err("archive over the entry limit must be rejected");
+        assert!(err.to_string().contains("too many entries"), "got: {err}");
+        assert_eq!(
+            detect_modpack_format_with_limit(p.to_str().unwrap(), 3).unwrap(),
+            ModpackFormat::Prism
+        );
         let _ = std::fs::remove_file(&p);
     }
 

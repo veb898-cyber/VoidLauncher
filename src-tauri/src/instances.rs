@@ -2669,10 +2669,20 @@ fn read_pack_icon_from_dir(path: &std::path::Path) -> Option<String> {
 }
 
 fn read_pack_icon_from_zip(path: &std::path::Path) -> Option<String> {
+    read_pack_icon_from_zip_with_limit(path, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+fn read_pack_icon_from_zip_with_limit(
+    path: &std::path::Path,
+    entry_limit: usize,
+) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let mut archive = zip::ZipArchive::new(reader).ok()?;
     let total = archive.len();
+    if total > entry_limit {
+        return None;
+    }
 
     // Build a list of entry names first (avoids borrow conflicts)
     let entries: Vec<(String, bool)> = (0..total)
@@ -2868,12 +2878,22 @@ fn read_pack_meta_from_dir(path: &std::path::Path) -> (Option<String>, Option<St
 }
 
 fn read_pack_meta_from_zip(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    read_pack_meta_from_zip_with_limit(path, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+fn read_pack_meta_from_zip_with_limit(
+    path: &std::path::Path,
+    entry_limit: usize,
+) -> (Option<String>, Option<String>) {
     let Ok(file) = std::fs::File::open(path) else {
         return (None, None);
     };
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return (None, None);
     };
+    if archive.len() > entry_limit {
+        return (None, None);
+    }
     let Ok(mcmeta) = archive.by_name("pack.mcmeta") else {
         return (None, None);
     };
@@ -8457,6 +8477,42 @@ version = 'hIibTfxn'
         assert_eq!(read_pack_meta_from_zip(&broken_zip), (None, None));
         assert_eq!(read_pack_meta_from_dir(&dir), (None, None));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_metadata_and_icon_reject_archives_over_entry_limit() {
+        let dir = temp_dir("pack_archive_entry_limit");
+        let icon_zip = dir.join("icon.zip");
+        write_test_zip(
+            &icon_zip,
+            &[
+                ("pack.png", b"fake-png".as_slice()),
+                ("extra-a.txt", b"a".as_slice()),
+                ("extra-b.txt", b"b".as_slice()),
+            ],
+        );
+        assert!(read_pack_icon_from_zip_with_limit(&icon_zip, 2).is_none());
+        assert!(read_pack_icon_from_zip_with_limit(&icon_zip, 3).is_some());
+
+        let meta_zip = dir.join("meta.zip");
+        write_test_zip(
+            &meta_zip,
+            &[
+                (
+                    "pack.mcmeta",
+                    br#"{"pack":{"pack_format":15,"description":"Ok"}}"#.as_slice(),
+                ),
+                ("extra.txt", b"x".as_slice()),
+            ],
+        );
+        assert_eq!(
+            read_pack_meta_from_zip_with_limit(&meta_zip, 1),
+            (None, None)
+        );
+        let (name, description) = read_pack_meta_from_zip_with_limit(&meta_zip, 2);
+        assert_eq!(name, None);
+        assert_eq!(description.as_deref(), Some("Ok"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
