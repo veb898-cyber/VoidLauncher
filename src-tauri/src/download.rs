@@ -10,6 +10,9 @@ use tokio::time::sleep;
 
 const MAX_RETRIES: u32 = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 120;
+/// Shared per-request timeout, also used as the total deadline for a
+/// multi-hop page-asset fetch so redirects cannot multiply the wait.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT_SECS);
 const CONCURRENT_LIMIT: usize = 32;
 
 /// Absolute cap for one artifact written to disk.
@@ -419,7 +422,7 @@ fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
 /// proxy-only mode that would leak traffic outside the proxy.
 fn base_client_builder(proxy: Option<&str>) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(30))

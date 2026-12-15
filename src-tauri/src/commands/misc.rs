@@ -596,6 +596,12 @@ async fn resolve_page_asset_target(
         return Ok((host, vec![ip]));
     }
     let host_lookup = host.clone();
+    // System getaddrinfo runs on Tokio's blocking pool. The whole-request
+    // deadline in `cmd_fetch_page_asset` bounds how long this is awaited and
+    // stops all redirect/request/body work after it expires. Tokio cannot
+    // abort an already-running OS resolver call, so that blocking worker may
+    // finish in the background; it is never allowed to start another hop or
+    // send a request after the deadline.
     let ips = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
         match (host_lookup.as_str(), 443u16).to_socket_addrs() {
@@ -707,29 +713,25 @@ fn page_asset_mime(bytes: &[u8], _url: &reqwest::Url) -> Option<&'static str> {
     None
 }
 
-/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
-/// host and return it as a base64 data URL. The webview honors only the
-/// system proxy without our proxy->direct fallback, so images embedded in
-/// Modrinth/CurseForge markdown often fail to render when loaded directly.
-///
-/// Security invariant: one `reqwest::Url` is the source of truth for the
-/// scheme, hostname, port and userinfo check, for DNS resolution and for the
-/// `resolve()` pin used by the actual request. Redirects repeat the whole
-/// validation/pinning cycle manually.
-#[tauri::command]
-pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String> {
-    const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
-    const MAX_REDIRECTS: usize = 5;
+const PAGE_ASSET_MAX_BYTES: usize = 10 * 1024 * 1024;
+const PAGE_ASSET_MAX_REDIRECTS: usize = 5;
 
-    let mut current = validate_page_asset_url(&url)?;
-
-    // Follow redirects manually so every hop is parsed, DNS-validated and
-    // pinned before the next request goes out. The pinned clients explicitly
-    // disable reqwest's automatic redirect following.
+/// Follow redirects manually so every hop is parsed, DNS-validated and pinned
+/// before the next request goes out. `fetcher` performs one pinned hop; the
+/// production command supplies resolve+send, while tests can inject a local
+/// HTTP responder without weakening URL validation in this loop.
+async fn fetch_page_asset_inner<F, Fut>(
+    raw_url: &str,
+    mut fetcher: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(reqwest::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    let mut current = validate_page_asset_url(raw_url)?;
     let mut response = None;
-    for _ in 0..=MAX_REDIRECTS {
-        let (host, addrs) = resolve_page_asset_target(&current).await?;
-        let resp = send_pinned(&current, &host, &addrs).await?;
+    for _ in 0..=PAGE_ASSET_MAX_REDIRECTS {
+        let resp = fetcher(current.clone()).await?;
         if resp.status().is_redirection() {
             let Some(location) = resp
                 .headers()
@@ -762,7 +764,7 @@ pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String>
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let Some(bytes) = read_capped_body(resp, MAX_ASSET_BYTES).await else {
+    let Some(bytes) = read_capped_body(resp, PAGE_ASSET_MAX_BYTES).await else {
         return Ok(None);
     };
     let Some(mime) = page_asset_mime(&bytes, &final_url) else {
@@ -770,6 +772,51 @@ pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String>
     };
     let b64 = crate::commands::mods::base64_encode_pub(&bytes);
     Ok(Some(format!("data:{};base64,{}", mime, b64)))
+}
+
+/// Run the whole asset fetch (every redirect hop, DNS wait, response headers
+/// and body streaming) under one shared deadline. A timeout is a clean
+/// refusal (`Ok(None)`), never a partial/successful asset. Dropping the
+/// future at the deadline stops all further hops and closes in-flight HTTP
+/// work; an OS `getaddrinfo` call already running in the blocking pool cannot
+/// be cancelled by Tokio and is documented in `resolve_page_asset_target`.
+async fn fetch_page_asset_with_deadline<F, Fut>(
+    raw_url: &str,
+    deadline: std::time::Duration,
+    fetcher: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(reqwest::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    match tokio::time::timeout(deadline, fetch_page_asset_inner(raw_url, fetcher)).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::debug!(
+                target: "launcher",
+                "Page asset request exceeded its total deadline"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
+/// host and return it as a base64 data URL. The webview honors only the
+/// system proxy without our proxy->direct fallback, so images embedded in
+/// Modrinth/CurseForge markdown often fail to render when loaded directly.
+///
+/// Security invariant: one `reqwest::Url` is the source of truth for the
+/// scheme, hostname, port and userinfo check, for DNS resolution and for the
+/// `resolve()` pin used by the actual request. Redirects repeat the whole
+/// validation/pinning cycle manually.
+#[tauri::command]
+pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String> {
+    let fetcher = |current: reqwest::Url| async move {
+        let (host, addrs) = resolve_page_asset_target(&current).await?;
+        send_pinned(&current, &host, &addrs).await
+    };
+    fetch_page_asset_with_deadline(&url, crate::download::REQUEST_TIMEOUT, fetcher).await
 }
 
 #[cfg(test)]
@@ -1108,6 +1155,125 @@ mod page_asset_tests {
             ),
             None
         );
+    }
+
+    fn redirect_response(location: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// Local plain-HTTP responder used only by the injected test fetcher; the
+    /// production fetcher still goes through HTTPS/DNS/SSRF validation.
+    async fn spawn_scripted_server(
+        responses: Vec<(u64, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let task_hits = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = task_hits.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let _ = socket.read(&mut request).await;
+                    let index = hits.fetch_add(1, Ordering::SeqCst);
+                    let (delay_ms, response) = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .expect("at least one scripted response");
+                    if *delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                    }
+                    let _ = socket.write_all(response).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), hits)
+    }
+
+    #[tokio::test]
+    async fn total_deadline_covers_all_redirects_and_returns_none_on_timeout() {
+        let (base, hits) = spawn_scripted_server(vec![(120, redirect_response("/next"))]).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetcher = move |url: reqwest::Url| {
+            let client = client.clone();
+            let target = format!("{base}{}", url.path());
+            async move {
+                client
+                    .get(target)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        let started = std::time::Instant::now();
+        let result = fetch_page_asset_with_deadline(
+            "https://public.example/start",
+            std::time::Duration::from_millis(220),
+            fetcher,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.unwrap().is_none(),
+            "a timed-out asset must be a clean refusal, not success"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(550),
+            "deadline must cover the whole redirect chain, elapsed={elapsed:?}"
+        );
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) < 6,
+            "the full six-request redirect chain must not run"
+        );
+        // Once the deadline aborts the loop, no detached continuation starts
+        // another hop after the call has returned.
+        let hits_at_return = hits.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_at_return,
+            "no further redirect hop may run after timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_within_deadline_still_returns_asset() {
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        let (base, hits) = spawn_scripted_server(vec![
+            (0, redirect_response("/final.png")),
+            (0, response_with_length(png)),
+        ])
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetcher = move |url: reqwest::Url| {
+            let client = client.clone();
+            let target = format!("{base}{}", url.path());
+            async move {
+                client
+                    .get(target)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        let result = fetch_page_asset_with_deadline(
+            "https://public.example/start",
+            std::time::Duration::from_secs(2),
+            fetcher,
+        )
+        .await
+        .unwrap()
+        .expect("asset should be returned");
+        assert!(result.starts_with("data:image/png;base64,"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
 /// Persistence remains `cmd_save_config`; this lets the parent/child switches
