@@ -737,6 +737,23 @@ pub(crate) fn save_instance_reserved(
     instance: &Instance,
     old_name: Option<&str>,
 ) -> Result<()> {
+    save_instance_reserved_with_id_policy(instances_dir, instance, old_name, true)
+}
+
+/// Save a freshly duplicated instance whose target directory already contains
+/// a copy of the source metadata. Unlike a normal save, the caller has
+/// deliberately minted a new identity for this new instance, so the copied
+/// source id must not be preserved.
+fn save_duplicated_instance_reserved(instances_dir: &Path, instance: &Instance) -> Result<()> {
+    save_instance_reserved_with_id_policy(instances_dir, instance, None, false)
+}
+
+fn save_instance_reserved_with_id_policy(
+    instances_dir: &Path,
+    instance: &Instance,
+    old_name: Option<&str>,
+    preserve_existing_id: bool,
+) -> Result<()> {
     validate_instance_dir_name(&instance.name, "Instance name")?;
     if let Some(prev) = old_name {
         validate_instance_dir_name(prev, "Instance name")?;
@@ -745,12 +762,40 @@ pub(crate) fn save_instance_reserved(
     // The id is backend-owned. A save carries the whole metadata object from
     // the UI, so an older/forged payload must not be able to re-key an
     // existing instance (that would detach its playtime). Renames keep the
-    // source id; genuinely new instances get one below.
+    // source id; existing saves keep the on-disk id even without `old_name`;
+    // genuinely new instances get one below.
     let mut instance = instance.clone();
-    if let Some(prev) = old_name {
-        if let Ok(previous) = get_instance(instances_dir, prev) {
-            if !previous.id.trim().is_empty() {
-                instance.id = previous.id;
+    if preserve_existing_id {
+        let source_name = old_name.unwrap_or(&instance.name);
+        let source_metadata_exists = instances_dir
+            .join(source_name)
+            .join("instance.json")
+            .exists()
+            || instances_dir
+                .join(source_name)
+                .join("instance.cfg")
+                .exists();
+        if old_name.is_some() {
+            if instances_dir.join(source_name).exists() {
+                let previous = get_instance(instances_dir, source_name).map_err(|error| {
+                    LauncherError::Instance(format!(
+                        "Cannot read existing instance '{}' before saving: {}",
+                        source_name, error
+                    ))
+                })?;
+                if !previous.id.trim().is_empty() {
+                    instance.id = previous.id;
+                }
+            }
+        } else if source_metadata_exists {
+            let current = get_instance(instances_dir, &instance.name).map_err(|error| {
+                LauncherError::Instance(format!(
+                    "Cannot read existing instance '{}' before saving: {}",
+                    instance.name, error
+                ))
+            })?;
+            if !current.id.trim().is_empty() {
+                instance.id = current.id;
             }
         }
     }
@@ -857,13 +902,16 @@ pub fn save_instance_existing(
     })
 }
 
-/// Editor save: preserve icon and banner from the current on-disk instance.
+/// Editor save: preserve id, icon and banner from the current on-disk
+/// instance.
 ///
 /// The editor sends a complete `Instance` snapshot, potentially taken before a
-/// concurrent icon/banner command. Those two fields are backend-owned media
-/// updated only by [`save_instance_icon`] and [`save_instance_banner`], so a
-/// stale snapshot must not overwrite them. The read and the following write
-/// happen under one instance metadata lock, closing the lost-update window.
+/// concurrent icon/banner command. The id and those two media fields are
+/// backend-owned, so a stale snapshot must not overwrite them. The read and
+/// the following write happen under one instance metadata lock, closing the
+/// lost-update window. A failure to read the existing instance aborts the
+/// save instead of proceeding with a payload that could re-key it or lose its
+/// media.
 pub(crate) fn save_instance_existing_preserving_media(
     instances_dir: &Path,
     instance: &Instance,
@@ -877,11 +925,18 @@ pub(crate) fn save_instance_existing_preserving_media(
     }
     with_instance_metadata_locks(instances_dir, &names, || {
         let current_name = old_name.unwrap_or(&instance.name);
+        let current = get_instance(instances_dir, current_name).map_err(|error| {
+            LauncherError::Instance(format!(
+                "Cannot read existing instance '{}' before saving: {}",
+                current_name, error
+            ))
+        })?;
         let mut instance = instance.clone();
-        if let Ok(current) = get_instance(instances_dir, current_name) {
-            instance.icon = current.icon;
-            instance.banner = current.banner;
+        if !current.id.trim().is_empty() {
+            instance.id = current.id;
         }
+        instance.icon = current.icon;
+        instance.banner = current.banner;
         run_instance_metadata_test_hook(instances_dir, current_name, "editor-save");
         let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
         save_instance_existing_reserved(instances_dir, &instance, old_name)
@@ -1329,7 +1384,7 @@ pub fn duplicate_instance(
     instance.last_played = None;
     instance.play_time_seconds = 0;
     instance.created_at = Utc::now().to_rfc3339();
-    save_instance_reserved(instances_dir, &instance, None)?;
+    save_duplicated_instance_reserved(instances_dir, &instance)?;
     reservation.commit()?;
     Ok(instance)
 }
@@ -7171,6 +7226,115 @@ version = 'hIibTfxn'
         assert_eq!(saved.icon.as_deref(), Some("new-icon"));
         assert_eq!(saved.banner.as_deref(), Some("old-banner"));
         assert_eq!(saved.notes, "new-notes");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn existing_save_without_old_name_preserves_stable_id_and_media() {
+        let dir = temp_dir("preserve_id_no_old_name");
+        let instances_dir = dir.join("instances");
+        let mut instance = test_instance("Stable", "1.20.1", LoaderType::Vanilla, None);
+        instance.id = "stable-instance-id".into();
+        instance.icon = Some("old-icon".into());
+        instance.banner = Some("old-banner".into());
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        // Store-style editor save: no old_name and a completely empty payload
+        // id must still keep the persisted backend-owned id and media.
+        let mut edited = instance.clone();
+        edited.id.clear();
+        edited.icon = Some("stale-icon".into());
+        edited.banner = Some("stale-banner".into());
+        edited.notes = "edited-notes".into();
+        save_instance_existing_preserving_media(&instances_dir, &edited, None).unwrap();
+        let saved = get_instance(&instances_dir, "Stable").unwrap();
+        assert_eq!(saved.id, "stable-instance-id");
+        assert_eq!(saved.icon.as_deref(), Some("old-icon"));
+        assert_eq!(saved.banner.as_deref(), Some("old-banner"));
+        assert_eq!(saved.notes, "edited-notes");
+
+        // A stale/different payload id must also be ignored for an existing
+        // instance saved with old_name == None.
+        let mut stale = instance.clone();
+        stale.id = "stale-client-id".into();
+        stale.notes = "second-edit".into();
+        save_instance_existing_preserving_media(&instances_dir, &stale, None).unwrap();
+        assert_eq!(
+            get_instance(&instances_dir, "Stable").unwrap().id,
+            "stable-instance-id"
+        );
+
+        // The lower-level save_instance path preserves the id as well when
+        // metadata already exists, even without old_name.
+        let mut direct = instance.clone();
+        direct.id.clear();
+        direct.notes = "direct-save".into();
+        save_instance(&instances_dir, &direct, None).unwrap();
+        let saved = get_instance(&instances_dir, "Stable").unwrap();
+        assert_eq!(saved.id, "stable-instance-id");
+        assert_eq!(saved.notes, "direct-save");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn existing_save_fails_on_unreadable_metadata_without_overwriting() {
+        let dir = temp_dir("preserve_id_read_error");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Corrupt", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        let json_path = instance.config_file(&instances_dir);
+        let corrupt = b"{ definitely not json".to_vec();
+        std::fs::write(&json_path, &corrupt).unwrap();
+
+        let mut payload = instance.clone();
+        payload.id.clear();
+        payload.notes = "must-not-write".into();
+        let err = save_instance_existing_preserving_media(&instances_dir, &payload, None)
+            .expect_err("unreadable current metadata must abort the save");
+        assert!(err.to_string().contains("Cannot read existing instance"));
+
+        payload.id = "other-id".into();
+        let err = save_instance(&instances_dir, &payload, None)
+            .expect_err("direct existing save must also abort on unreadable metadata");
+        assert!(err.to_string().contains("Cannot read existing instance"));
+        assert_eq!(
+            std::fs::read(&json_path).unwrap(),
+            corrupt,
+            "failed saves must not overwrite unreadable metadata"
+        );
+
+        // Missing metadata inside an existing directory is also not a valid
+        // "new instance" creation path for editor saves.
+        let orphan_dir = instances_dir.join("Orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let mut orphan = test_instance("Orphan", "1.20.1", LoaderType::Vanilla, None);
+        orphan.id.clear();
+        assert!(save_instance_existing_preserving_media(&instances_dir, &orphan, None).is_err());
+        assert!(!orphan.config_file(&instances_dir).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn new_instance_save_still_creates_and_persists_an_id() {
+        let dir = temp_dir("new_instance_save_id");
+        let instances_dir = dir.join("instances");
+        let mut fresh = test_instance("Fresh", "1.20.1", LoaderType::Vanilla, None);
+        fresh.id.clear();
+        save_instance(&instances_dir, &fresh, None).unwrap();
+        let saved = get_instance(&instances_dir, "Fresh").unwrap();
+        assert!(
+            !saved.id.is_empty(),
+            "new instance must receive a stable id"
+        );
+        assert_eq!(saved.name, "Fresh");
+
+        let created = Instance::new("CreatedFresh", "1.20.1", LoaderType::Vanilla, None);
+        let launches = crate::launch_state::LaunchRegistry::new();
+        create_instance(&instances_dir, &created, &launches).unwrap();
+        assert_eq!(
+            get_instance(&instances_dir, "CreatedFresh").unwrap().id,
+            created.id
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
