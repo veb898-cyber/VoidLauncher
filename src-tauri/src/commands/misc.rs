@@ -237,69 +237,292 @@ pub async fn cmd_read_image_file(path: String) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
-/// host and return it as a base64 data URL. The webview honors only the
-/// system proxy without our proxy->direct fallback, so images embedded in
-/// Modrinth/CurseForge markdown often fail to render when loaded directly.
-/// SSRF guard: the URL must be http(s), and both the original and the final
-/// redirect host must resolve to a PUBLIC address (loopback / private /
-/// link-local targets are refused). Response is capped at 10 MB.
-#[tauri::command]
-/// Extract the host portion of a URL. Handles IPv6 literals in brackets
-/// (with or without a port), a trailing port, and userinfo (`user@host`).
-/// Returns `None` when there is no parseable host.
-///
-/// Security note: we deliberately parse independently of `url`'s URL crate
-/// semantics here so the SSRF guard can never be confused by scheme or
-/// authority edge cases that a URL parser might normalise differently.
-fn extract_host(url: &str) -> Option<String> {
-    let rest = url.split("://").nth(1)?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    // Strip userinfo if present.
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-
-    // Bracketed IPv6 literal, e.g. `[::1]` or `[2001:db8::1]:8080`.
-    if host_port.starts_with('[') {
-        let close = host_port.find(']')?;
-        let host = &host_port[1..close];
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_string())
-        }
-    } else {
-        // IPv4 / hostname, possibly with a port.
-        let host = host_port.split(':').next()?;
-        if host.is_empty() {
-            None
-        } else {
-            Some(host.to_string())
-        }
+/// Reject URL text that can make a hand-written authority parser disagree
+/// with the WHATWG parser. Backslashes are normalised to `/` by `url` and
+/// control characters are stripped/ignored by some URL consumers, so both are
+/// refused before the URL reaches `Url::parse`.
+fn reject_ambiguous_url_text(raw: &str) -> Result<(), String> {
+    if raw
+        .chars()
+        .any(|character| character == '\\' || character.is_control())
+    {
+        return Err("URL contains characters that can change host parsing".to_string());
     }
+    Ok(())
+}
+
+/// Validate the parsed URL used by the page-asset fetcher. The caller must
+/// obtain the hostname and port from this same `Url` object for DNS validation
+/// and IP pinning — never from a second hand-written parse.
+fn validate_page_asset_url_object(url: &reqwest::Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("Only https URLs are allowed".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL must not contain a username or password".to_string());
+    }
+    if url.host_str().is_none() {
+        return Err("URL has no host".to_string());
+    }
+    // An explicit :443 is equivalent to no port; every other port is refused
+    // so an allowlisted/public hostname cannot address an unrelated service.
+    if url.port().is_some_and(|port| port != 443) {
+        return Err("Only the standard HTTPS port 443 is allowed".to_string());
+    }
+    Ok(())
+}
+
+fn validate_page_asset_url(raw: &str) -> Result<reqwest::Url, String> {
+    // Check the raw input, not the trimmed form: a control character at
+    // either edge is still an ambiguous URL source.
+    reject_ambiguous_url_text(raw)?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("URL is empty".to_string());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
+    validate_page_asset_url_object(&url)?;
+    Ok(url)
+}
+
+/// Hostname (or IP literal) from the already validated URL, with IPv6
+/// brackets removed. This exact string is used for DNS resolution and for
+/// reqwest's `resolve()` pinning.
+fn page_asset_host(url: &reqwest::Url) -> Result<String, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL has no host".to_string())?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err("URL has no host".to_string());
+    }
+    Ok(host.to_string())
+}
+
+/// Match an IPv4 address against a CIDR prefix using bit operations.
+fn ipv4_in(v4: &std::net::Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    debug_assert!(prefix <= 32);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    let network = u32::from(std::net::Ipv4Addr::new(
+        network[0], network[1], network[2], network[3],
+    ));
+    (u32::from(*v4) & mask) == (network & mask)
+}
+
+/// Match an IPv6 address against a CIDR prefix using bit operations.
+fn ipv6_in(v6: &std::net::Ipv6Addr, network: [u16; 8], prefix: u8) -> bool {
+    debug_assert!(prefix <= 128);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    };
+    let network = u128::from(std::net::Ipv6Addr::new(
+        network[0], network[1], network[2], network[3], network[4], network[5], network[6],
+        network[7],
+    ));
+    (u128::from(*v6) & mask) == (network & mask)
+}
+
+/// Extract the IPv4 address embedded in the well-known NAT64 prefix
+/// `64:ff9b::/96`. Other IPv4/IPv6 translation prefixes have a different or
+/// variable layout and are handled conservatively below.
+fn nat64_well_known_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if !ipv6_in(v6, [0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96) {
+        return None;
+    }
+    let octets = v6.octets();
+    Some(std::net::Ipv4Addr::new(
+        octets[12], octets[13], octets[14], octets[15],
+    ))
+}
+
+/// Special-purpose IPv6 ranges that must not be treated as ordinary public
+/// destinations. IPv4-mapped and IPv4-compatible (including NAT64's embedded
+/// IPv4) are handled in [`is_public_ip`] before this predicate so their
+/// embedded address is judged by IPv4 rules.
+///
+/// Policy notes:
+/// - `2001::/23` is blocked as a whole. IANA marks its broad entry
+///   Destination=False/Globally-Reachable=False unless a more specific
+///   allocation applies. The specific globally reachable entries are protocol
+///   anycast (PCP/TURN/DNS-SD), AMT, AS112, ORCHIDv2 and DETs — not ordinary
+///   HTTPS content hosts — so allowing them would only widen the SSRF surface.
+///   Teredo (`2001::/32`) and benchmarking (`2001:2::/48`) are inside this
+///   block; documentation (`2001:db8::/32`) is a separate prefix and is
+///   blocked explicitly below.
+/// - `2002::/16` (6to4) is refused as a whole. It is a deprecated relay
+///   mechanism, the registry does not mark it globally reachable, and
+///   accepting it would require trusting relay behavior for embedded IPv4.
+/// - `2620:4f:8000::/48` (AS112) is globally reachable special-purpose space
+///   inside the `2620::/23` allocation and is not blocked.
+/// - `64:ff9b::/96` is decoded and its IPv4 is checked with the IPv4 policy.
+///   Every other address in the enclosing `64:ff9b::/32` translation space is
+///   refused: `64:ff9b:1::/48` is local-use with no single embedded-IPv4
+///   position, and the remaining subprefixes are not ordinary global unicast.
+fn is_v6_reserved(v6: &std::net::Ipv6Addr) -> bool {
+    ipv6_in(v6, [0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 32) // translation space
+        || ipv6_in(v6, [0x0100, 0, 0, 0, 0, 0, 0, 0], 64) // 100::/64 discard-only
+        || ipv6_in(v6, [0x0100, 0, 0, 1, 0, 0, 0, 0], 64) // 100:0:0:1::/64 dummy
+        || ipv6_in(v6, [0x2001, 0, 0, 0, 0, 0, 0, 0], 23) // IETF protocol assignments
+        || ipv6_in(v6, [0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32) // documentation
+        || ipv6_in(v6, [0x2002, 0, 0, 0, 0, 0, 0, 0], 16) // 6to4 (deprecated relay)
+        || ipv6_in(v6, [0x3fff, 0, 0, 0, 0, 0, 0, 0], 20) // documentation
+        || ipv6_in(v6, [0x5f00, 0, 0, 0, 0, 0, 0, 0], 16) // SRv6 SIDs
+}
+
+/// IANA IPv6 Global Unicast Address Space allocations with status `ALLOCATED`.
+///
+/// Source: <https://www.iana.org/assignments/ipv6-unicast-address-assignments/>
+/// Registry last updated: 2025-10-10.
+///
+/// The table lists blocks allocated to the RIRs and IETF/IANA. It does not mean
+/// that every individual address inside a block is assigned to an end host,
+/// routable or safe. This list is used only to reject address space that IANA
+/// has not allocated and keeps reserved for future allocation.
+///
+/// Update this list only after re-checking the CSV:
+/// <https://www.iana.org/assignments/ipv6-unicast-address-assignments/ipv6-unicast-address-assignments.csv>
+/// Include rows with `Status = ALLOCATED` only; `RESERVED` rows must stay out.
+/// The special-purpose denylist in [`is_v6_reserved`] still applies on top.
+const IANA_ALLOCATED_GLOBAL_UNICAST_V6: &[([u16; 8], u8)] = &[
+    // 2001::/16
+    ([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 23), // 2001::/23
+    ([0x2001, 0x0200, 0, 0, 0, 0, 0, 0], 23), // 2001:200::/23
+    ([0x2001, 0x0400, 0, 0, 0, 0, 0, 0], 23), // 2001:400::/23
+    ([0x2001, 0x0600, 0, 0, 0, 0, 0, 0], 23), // 2001:600::/23
+    ([0x2001, 0x0800, 0, 0, 0, 0, 0, 0], 22), // 2001:800::/22
+    ([0x2001, 0x0c00, 0, 0, 0, 0, 0, 0], 23), // 2001:c00::/23
+    ([0x2001, 0x0e00, 0, 0, 0, 0, 0, 0], 23), // 2001:e00::/23
+    ([0x2001, 0x1200, 0, 0, 0, 0, 0, 0], 23), // 2001:1200::/23
+    ([0x2001, 0x1400, 0, 0, 0, 0, 0, 0], 22), // 2001:1400::/22
+    ([0x2001, 0x1800, 0, 0, 0, 0, 0, 0], 23), // 2001:1800::/23
+    ([0x2001, 0x1a00, 0, 0, 0, 0, 0, 0], 23), // 2001:1a00::/23
+    ([0x2001, 0x1c00, 0, 0, 0, 0, 0, 0], 22), // 2001:1c00::/22
+    ([0x2001, 0x2000, 0, 0, 0, 0, 0, 0], 19), // 2001:2000::/19
+    ([0x2001, 0x4000, 0, 0, 0, 0, 0, 0], 23), // 2001:4000::/23
+    ([0x2001, 0x4200, 0, 0, 0, 0, 0, 0], 23), // 2001:4200::/23
+    ([0x2001, 0x4400, 0, 0, 0, 0, 0, 0], 23), // 2001:4400::/23
+    ([0x2001, 0x4600, 0, 0, 0, 0, 0, 0], 23), // 2001:4600::/23
+    ([0x2001, 0x4800, 0, 0, 0, 0, 0, 0], 23), // 2001:4800::/23
+    ([0x2001, 0x4a00, 0, 0, 0, 0, 0, 0], 23), // 2001:4a00::/23
+    ([0x2001, 0x4c00, 0, 0, 0, 0, 0, 0], 23), // 2001:4c00::/23
+    ([0x2001, 0x5000, 0, 0, 0, 0, 0, 0], 20), // 2001:5000::/20
+    ([0x2001, 0x8000, 0, 0, 0, 0, 0, 0], 19), // 2001:8000::/19
+    ([0x2001, 0xa000, 0, 0, 0, 0, 0, 0], 20), // 2001:a000::/20
+    ([0x2001, 0xb000, 0, 0, 0, 0, 0, 0], 20), // 2001:b000::/20
+    // 2002::/16 and 2003::/16
+    ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16), // 2002::/16 (6to4, still denylisted)
+    ([0x2003, 0, 0, 0, 0, 0, 0, 0], 18), // 2003::/18
+    // 2400::/12 .. 2c00::/12
+    ([0x2400, 0, 0, 0, 0, 0, 0, 0], 12), // 2400::/12
+    ([0x2410, 0, 0, 0, 0, 0, 0, 0], 12), // 2410::/12
+    ([0x2600, 0, 0, 0, 0, 0, 0, 0], 12), // 2600::/12
+    ([0x2610, 0, 0, 0, 0, 0, 0, 0], 23), // 2610::/23
+    ([0x2620, 0, 0, 0, 0, 0, 0, 0], 23), // 2620::/23
+    ([0x2630, 0, 0, 0, 0, 0, 0, 0], 12), // 2630::/12
+    ([0x2800, 0, 0, 0, 0, 0, 0, 0], 12), // 2800::/12
+    ([0x2a00, 0, 0, 0, 0, 0, 0, 0], 12), // 2a00::/12
+    ([0x2a10, 0, 0, 0, 0, 0, 0, 0], 12), // 2a10::/12
+    ([0x2c00, 0, 0, 0, 0, 0, 0, 0], 12), // 2c00::/12
+];
+
+/// AS112 direct-delegation block `2620:4f:8000::/48`.
+///
+/// `2620:4f:8000::/48` is a globally reachable IANA special-purpose
+/// allocation. It is contained within the broader RIR allocation
+/// `2620::/23`, so the corresponding `ALLOCATED` row already covers it. The
+/// explicit constant documents and preserves the intended AS112 policy
+/// independently of the broader allocation list. Update only after re-checking
+/// the special-purpose registry.
+const IANA_AS112_GLOBAL_UNICAST_V6: ([u16; 8], u8) = ([0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0], 48);
+
+/// True when `v6` belongs to an IANA Global Unicast allocation with status
+/// `ALLOCATED`, or to the explicitly preserved AS112 special-purpose block.
+///
+/// AS112 `2620:4f:8000::/48` is contained within `2620::/23`, so the
+/// `ALLOCATED` check already accepts it. The explicit branch documents and
+/// preserves the intended AS112 policy independently of the broader RIR row.
+///
+/// `ALLOCATED` means the block has been assigned to an RIR/IETF; it does not
+/// prove that an individual address is registered, routable or safe. Callers
+/// must still apply [`is_v6_reserved`].
+fn is_iana_allocated_global_unicast(v6: &std::net::Ipv6Addr) -> bool {
+    let (as112_network, as112_prefix) = IANA_AS112_GLOBAL_UNICAST_V6;
+    ipv6_in(v6, as112_network, as112_prefix)
+        || IANA_ALLOCATED_GLOBAL_UNICAST_V6
+            .iter()
+            .any(|(network, prefix)| ipv6_in(v6, *network, *prefix))
 }
 
 /// True when `ip` is a routable public address. Every private / loopback /
 /// link-local / unspecified / broadcast / multicast / reserved address is
 /// rejected — this is the SSRF hard-line predicate.
 ///
-/// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`) and IPv4-compatible
-/// forms (`::127.0.0.1`) are unwrapped to their embedded IPv4 and judged by
-/// IPv4 rules, so a private IPv4 smuggled through the IPv6 namespace cannot
-/// bypass the guard.
+/// IPv4-mapped IPv6 addresses (e.g. `::ffff:127.0.0.1`), legacy IPv4-compatible
+/// forms (`::127.0.0.1`) and the well-known NAT64 prefix are unwrapped to their
+/// embedded IPv4 and judged by IPv4 rules, so a private IPv4 smuggled through
+/// the IPv6 namespace cannot bypass the guard. Those representations are
+/// handled before the Global Unicast check because they intentionally live
+/// outside `2000::/3`.
+///
+/// Every remaining IPv6 destination must belong to the IANA Global Unicast
+/// block `2000::/3` and to at least one `ALLOCATED` range. Unlisted space is
+/// reserved by IANA for future allocation. The special-purpose denylist is
+/// still applied inside allocated space: neither membership test is a safety
+/// guarantee.
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    // Unwrap IPv4-mapped / IPv4-compatible IPv6 addresses and re-check as v4.
     if let std::net::IpAddr::V6(v6) = ip {
+        // IPv4-mapped addresses (`::ffff:0:0/96`) and the legacy
+        // IPv4-compatible `::/96` form carry an IPv4 destination.
         if let Some(v4) = v6.to_ipv4_mapped() {
             return is_public_ip(std::net::IpAddr::V4(v4));
         }
-        // `::127.0.0.1`, `::10.0.0.1`, etc. (IPv4-compatible form, now legacy
-        // but still accepted by some stacks) — inspect the trailing 4 bytes.
-        if v6.segments()[..4].iter().all(|&s| s == 0) {
+        if ipv6_in(&v6, [0, 0, 0, 0, 0, 0, 0, 0], 96) {
             let octets = v6.octets();
-            let v4 = std::net::Ipv4Addr::new(octets[4], octets[5], octets[6], octets[7]);
+            let v4 = std::net::Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
             return is_public_ip(std::net::IpAddr::V4(v4));
         }
+        // The rest of `::/64` is not an IPv4-compatible address; it is
+        // unspecified/reserved space and must not become a public destination
+        // merely because its low 32 bits happen to look like a public IPv4.
+        if ipv6_in(&v6, [0, 0, 0, 0, 0, 0, 0, 0], 64) {
+            return false;
+        }
+        if let Some(v4) = nat64_well_known_ipv4(&v6) {
+            return is_public_ip(std::net::IpAddr::V4(v4));
+        }
+        // Ordinary IPv6 destinations must be inside the IANA Global Unicast
+        // block `2000::/3`. IPv4-mapped, IPv4-compatible and NAT64 forms were
+        // handled above because they intentionally fall outside this range.
+        if !ipv6_in(&v6, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
+            return false;
+        }
+        // `2000::/3` contains large ranges that IANA has not allocated and
+        // keeps reserved. Only blocks listed as ALLOCATED are ordinary public
+        // destinations; the denylist is applied afterwards.
+        if !is_iana_allocated_global_unicast(&v6) {
+            return false;
+        }
+        if is_v6_reserved(&v6) {
+            return false;
+        }
+
+        let seg = v6.segments();
+        let unique_local = (seg[0] & 0xfe00) == 0xfc00;
+        let link_local = (seg[0] & 0xffc0) == 0xfe80;
+        return !(v6.is_loopback()
+            || v6.is_multicast()
+            || v6.is_unspecified()
+            || unique_local
+            || link_local);
     }
 
     match ip {
@@ -312,209 +535,747 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_unspecified())
         }
-        std::net::IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            let unique_local = (seg[0] & 0xfe00) == 0xfc00;
-            let link_local = (seg[0] & 0xffc0) == 0xfe80;
-            // `v6.is_unicast_link_local()` covers fe80::/10; the 2001:db8::
-            // documentation range and the 2001::/32 Teredo range are neither
-            // routable to the public internet nor something we should fetch.
-            let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
-            let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
-            !(v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                || unique_local
-                || link_local
-                || documentation
-                || teredo)
-        }
+        std::net::IpAddr::V6(_) => unreachable!("IPv6 was handled above"),
     }
 }
 
-/// Additional deprecated / documentation / globally-reserved IPv4 ranges the
-/// stdlib's `is_private`/`is_link_local` do not cover for SSRF purposes:
-///   192.0.0.0/24  (IETF protocol assignments, incl. 192.0.0.170/171)
-///   192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24  (documentation)
-///   198.18.0.0/15 (benchmarking)
-///   240.0.0.0/4   (reserved / future use)
-fn is_v4_reserved(v4: &std::net::Ipv4Addr) -> bool {
-    let o = v4.octets();
-    match o[0] {
-        192 => {
-            o[1] == 0 && (o[2] == 0 || o[2] == 2) // 192.0.0.0/24 + 192.0.2.0/24 documentation
-        }
-        198 => {
-            (o[1] == 18 || o[1] == 19)   // 198.18.0.0/15 benchmarking
-            || (o[1] == 51 && o[2] == 100)  // 198.51.100.0/24 documentation
-            || (o[1] == 0 && o[2] == 0)
-        } // 198.0.0.0 reserved block (198.0.0.0/8 partly)
-        203 => o[1] == 0 && o[2] == 113, // 203.0.113.0/24 documentation
-        240..=255 => true,               // 240.0.0.0/4 reserved
-        _ => false,
-    }
-}
-
-/// Resolve a URL's host and decide whether it points at a purely public
-/// address. IP literals (v4 and v6) are judged directly; hostnames are
-/// resolved to all of their addresses and every one must be public (if any
-/// single address is private/local the host is refused) — this catches a
-/// hostname that resolves to 127.0.0.1 or a private NAT range.
+/// Additional IPv4 special-purpose / documentation / reserved ranges. This is
+/// deliberately conservative for SSRF: the destination must be ordinary global
+/// unicast, not a local, service, documentation, benchmarking or relay address.
 ///
-/// Returns the host name plus the validated addresses so the caller can PIN
-/// them for the actual request. Without pinning there is a DNS-rebinding
-/// TOCTOU: the name could resolve to a public IP here and to a private one
-/// microseconds later, when `reqwest` resolves it again for the fetch.
-async fn resolve_public_host(url: &str) -> Result<(String, Vec<std::net::IpAddr>), String> {
-    let host = extract_host(url).ok_or_else(|| "Invalid URL".to_string())?;
+/// `192.0.0.0/24` is blocked as a whole even though IANA grants more specific
+/// globally reachable roles to `.9`/`.10`; this broader existing policy is kept
+/// and is stricter than the registry.
+///
+/// `192.31.196.0/24`, `192.52.193.0/24` and `192.175.48.0/24` are globally
+/// reachable special-purpose allocations and remain allowed as public
+/// destinations. `198.0.0.0/24` is an existing, broader-than-IANA guard kept
+/// for compatibility with the previous policy; the rest of `198.0.0.0/16` is
+/// ordinary public space unless covered by a specific IANA special-purpose
+/// range (for example `198.18.0.0/15` benchmarking and
+/// `198.51.100.0/24` documentation).
+fn is_v4_reserved(v4: &std::net::Ipv4Addr) -> bool {
+    ipv4_in(v4, [0, 0, 0, 0], 8) // 0.0.0.0/8 "this network"
+        || ipv4_in(v4, [100, 64, 0, 0], 10) // 100.64.0.0/10 shared address space
+        || ipv4_in(v4, [192, 0, 0, 0], 24) // IETF protocol assignments
+        || ipv4_in(v4, [192, 0, 2, 0], 24) // TEST-NET-1
+        || ipv4_in(v4, [192, 88, 99, 0], 24) // deprecated 6to4 relay anycast
+        || ipv4_in(v4, [198, 0, 0, 0], 24) // existing conservative /24 guard
+        || ipv4_in(v4, [198, 18, 0, 0], 15) // benchmarking
+        || ipv4_in(v4, [198, 51, 100, 0], 24) // TEST-NET-2
+        || ipv4_in(v4, [203, 0, 113, 0], 24) // TEST-NET-3
+        || ipv4_in(v4, [240, 0, 0, 0], 4) // reserved / future use
+}
+
+/// Every DNS answer of a page-asset host must be a public address. A mixed
+/// answer is rejected outright: accepting only the public entries would leave
+/// the hostname free to choose a private address when the OS/reqwest resolves
+/// it again.
+fn validate_page_asset_addrs(addrs: &[std::net::IpAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("Host resolved to no addresses".to_string());
+    }
+    if !addrs.iter().all(|ip| is_public_ip(*ip)) {
+        return Err("Refusing to fetch from a private address".to_string());
+    }
+    Ok(())
+}
+
+/// Resolve the hostname taken from the already validated URL and return the
+/// exact hostname plus the validated addresses for reqwest pinning. IP
+/// literals are checked directly; hostnames are resolved to all of their
+/// addresses. No second hand-written host extraction is involved.
+async fn resolve_page_asset_target(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::IpAddr>), String> {
+    let host = page_asset_host(url)?;
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return if is_public_ip(ip) {
-            Ok((host, vec![ip]))
-        } else {
-            Err("Refusing to fetch from a private address".to_string())
-        };
+        if !is_public_ip(ip) {
+            return Err("Refusing to fetch from a private address".to_string());
+        }
+        return Ok((host, vec![ip]));
     }
     let host_lookup = host.clone();
+    // System getaddrinfo runs on Tokio's blocking pool. The whole-request
+    // deadline in `cmd_fetch_page_asset` bounds how long this is awaited and
+    // stops all redirect/request/body work after it expires. Tokio cannot
+    // abort an already-running OS resolver call, so that blocking worker may
+    // finish in the background; it is never allowed to start another hop or
+    // send a request after the deadline.
     let ips = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
         match (host_lookup.as_str(), 443u16).to_socket_addrs() {
             Ok(addrs) => {
-                let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
-                if ips.is_empty() {
-                    return Err("Host resolved to no addresses".to_string());
-                }
+                let ips: Vec<std::net::IpAddr> = addrs.map(|addr| addr.ip()).collect();
+                validate_page_asset_addrs(&ips)?;
                 Ok(ips)
             }
-            Err(e) => Err(e.to_string()),
+            Err(error) => Err(error.to_string()),
         }
     })
     .await
-    .map_err(|e| e.to_string())??;
-    if !ips.iter().all(|ip| is_public_ip(*ip)) {
-        return Err("Refusing to fetch from a private address".to_string());
-    }
+    .map_err(|error| error.to_string())??;
     Ok((host, ips))
 }
 
+/// Resolve one redirect Location against the current URL and validate it with
+/// the same parser as the initial URL. The raw Location is checked before
+/// joining so a backslash/control character cannot be normalised away by the
+/// URL crate before it reaches the request.
+fn page_asset_redirect(current: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    reject_ambiguous_url_text(location)?;
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("Empty redirect location".to_string());
+    }
+    let next = current
+        .join(location)
+        .map_err(|_| "Invalid redirect location".to_string())?;
+    validate_page_asset_url_object(&next)?;
+    Ok(next)
+}
+
 /// GET a URL through a client that pins `host` to the validated `addrs`.
-/// Mirrors the global "proxy, then direct on network failure" behavior —
-/// but both clients keep the pin, so the fallback cannot re-resolve DNS.
+///
+/// The client choice is made before the request: an HTTP proxy cannot enforce
+/// a locally validated IP for a hostname (the proxy resolves the CONNECT
+/// target again), so that path falls back to a direct pinned connection unless
+/// proxy-only mode forbids it. SOCKS4/5 use local DNS and therefore keep the
+/// pin, and IP-literal targets cannot be rebound at all.
 async fn send_pinned(
-    url: &str,
+    url: &reqwest::Url,
     host: &str,
     addrs: &[std::net::IpAddr],
 ) -> Result<reqwest::Response, String> {
-    let client = crate::download::pinned_http_client(host, addrs).map_err(|e| e.to_string())?;
-    match client.get(url).send().await {
-        Ok(r) => Ok(r),
-        Err(e) => {
-            if crate::download::proxy_enabled()
-                && !crate::download::proxy_only_enabled()
-                && crate::download::active_proxy_raw().is_some()
-            {
-                let direct = crate::download::pinned_http_client_direct(host, addrs)
-                    .map_err(|e2| e2.to_string())?;
-                match direct.get(url).send().await {
-                    Ok(r) => Ok(r),
-                    Err(_) => Err(e.to_string()),
-                }
-            } else {
-                Err(e.to_string())
-            }
-        }
-    }
+    let client = crate::download::page_asset_pinned_client(host, addrs)
+        .map_err(|error| error.to_string())?;
+    client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String> {
-    const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
-    const MAX_REDIRECTS: usize = 5;
+/// Read a response body with a hard streaming cap. Unlike `Response::bytes()`
+/// this never buffers more than `max_bytes`: a chunked or lying server cannot
+/// force an allocation above the cap, and a broken stream is a clean refusal.
+async fn read_capped_body(resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    use futures::StreamExt;
 
-    let url = url.trim().to_string();
-    if !url.starts_with("https://") {
-        return Err("Only https URLs are allowed".into());
+    if let Some(length) = resp.content_length() {
+        if length > max_bytes as u64 {
+            return None;
+        }
     }
+    let capacity = resp.content_length().unwrap_or(0).min(max_bytes as u64) as usize;
+    let mut body = Vec::with_capacity(capacity);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                tracing::debug!(
+                    target: "launcher",
+                    "Page asset stream failed: {}",
+                    error
+                );
+                return None;
+            }
+        };
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
 
-    // Follow redirects manually so EVERY hop's host is validated and pinned
-    // before the request goes out (reqwest would follow them itself without
-    // our IP pinning, re-opening the rebinding window).
-    let mut current = url.clone();
+/// Classify a fetched page asset from its actual bytes. Only raster formats
+/// that the launcher's WebView2 renderer is expected to display are accepted;
+/// SVG/XML content and URL extensions are never trusted as a MIME source.
+fn page_asset_mime(bytes: &[u8], _url: &reqwest::Url) -> Option<&'static str> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    // Anything else, including SVG, XML-like content, AVIF, BMP and unknown
+    // data, is rejected. In particular, a `.png`/`.webp`/... extension is not
+    // enough: the signature must confirm the type.
+    None
+}
+
+const PAGE_ASSET_MAX_BYTES: usize = 10 * 1024 * 1024;
+const PAGE_ASSET_MAX_REDIRECTS: usize = 5;
+
+/// Follow redirects manually so every hop is parsed, DNS-validated and pinned
+/// before the next request goes out. `fetcher` performs one pinned hop; the
+/// production command supplies resolve+send, while tests can inject a local
+/// HTTP responder without weakening URL validation in this loop.
+async fn fetch_page_asset_inner<F, Fut>(
+    raw_url: &str,
+    mut fetcher: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(reqwest::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    let mut current = validate_page_asset_url(raw_url)?;
     let mut response = None;
-    for _ in 0..=MAX_REDIRECTS {
-        let (host, addrs) = resolve_public_host(&current).await?;
-        let resp = send_pinned(&current, &host, &addrs).await?;
+    for _ in 0..=PAGE_ASSET_MAX_REDIRECTS {
+        let resp = fetcher(current.clone()).await?;
         if resp.status().is_redirection() {
             let Some(location) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|value| value.to_str().ok())
             else {
                 return Ok(None);
             };
-            let Ok(base) = reqwest::Url::parse(&current) else {
-                return Ok(None);
+            let next = match page_asset_redirect(&current, location) {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "launcher",
+                        "Refused page asset redirect: {}",
+                        error
+                    );
+                    return Ok(None);
+                }
             };
-            let Ok(next) = base.join(location) else {
-                return Ok(None);
-            };
-            if next.scheme() != "https" {
-                return Ok(None);
-            }
-            current = next.to_string();
+            current = next;
             continue;
         }
-        response = Some(resp);
+        response = Some((resp, current));
         break;
     }
-    let Some(resp) = response else {
+    let Some((resp, final_url)) = response else {
         // Too many redirects — give up quietly like other non-fatal cases.
         return Ok(None);
     };
     if !resp.status().is_success() {
         return Ok(None);
     }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_ASSET_BYTES {
-            return Ok(None);
-        }
-    }
-    let bytes = match resp.bytes().await {
-        Ok(b) if b.len() <= MAX_ASSET_BYTES => b,
-        _ => return Ok(None),
+    let Some(bytes) = read_capped_body(resp, PAGE_ASSET_MAX_BYTES).await else {
+        return Ok(None);
     };
-
-    // Sniff the MIME type from magic bytes; fall back to the extension.
-    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png"
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif"
-    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        "image/svg+xml"
-    } else {
-        match current
-            .split('?')
-            .next()
-            .and_then(|p| p.rsplit('.').next())
-            .unwrap_or("")
-        {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "svg" => "image/svg+xml",
-            "avif" => "image/avif",
-            _ => return Ok(None),
-        }
+    let Some(mime) = page_asset_mime(&bytes, &final_url) else {
+        return Ok(None);
     };
     let b64 = crate::commands::mods::base64_encode_pub(&bytes);
     Ok(Some(format!("data:{};base64,{}", mime, b64)))
 }
 
-/// Apply the proxy policy from the still-unsaved Network settings values.
+/// Run the whole asset fetch (every redirect hop, DNS wait, response headers
+/// and body streaming) under one shared deadline. A timeout is a clean
+/// refusal (`Ok(None)`), never a partial/successful asset. Dropping the
+/// future at the deadline stops all further hops and closes in-flight HTTP
+/// work; an OS `getaddrinfo` call already running in the blocking pool cannot
+/// be cancelled by Tokio and is documented in `resolve_page_asset_target`.
+async fn fetch_page_asset_with_deadline<F, Fut>(
+    raw_url: &str,
+    deadline: std::time::Duration,
+    fetcher: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(reqwest::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    match tokio::time::timeout(deadline, fetch_page_asset_inner(raw_url, fetcher)).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::debug!(
+                target: "launcher",
+                "Page asset request exceeded its total deadline"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Fetch a description-page asset (screenshot, banner, badge) from ANY public
+/// host and return it as a base64 data URL. The webview honors only the
+/// system proxy without our proxy->direct fallback, so images embedded in
+/// Modrinth/CurseForge markdown often fail to render when loaded directly.
+///
+/// Security invariant: one `reqwest::Url` is the source of truth for the
+/// scheme, hostname, port and userinfo check, for DNS resolution and for the
+/// `resolve()` pin used by the actual request. Redirects repeat the whole
+/// validation/pinning cycle manually.
+#[tauri::command]
+pub async fn cmd_fetch_page_asset(url: String) -> Result<Option<String>, String> {
+    let fetcher = |current: reqwest::Url| async move {
+        let (host, addrs) = resolve_page_asset_target(&current).await?;
+        send_pinned(&current, &host, &addrs).await
+    };
+    fetch_page_asset_with_deadline(&url, crate::download::REQUEST_TIMEOUT, fetcher).await
+}
+
+#[cfg(test)]
+mod page_asset_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn public_v4() -> std::net::IpAddr {
+        "8.8.8.8".parse().unwrap()
+    }
+
+    fn public_v6() -> std::net::IpAddr {
+        "2606:4700:4700::1111".parse().unwrap()
+    }
+
+    fn private_v4() -> std::net::IpAddr {
+        "127.0.0.1".parse().unwrap()
+    }
+
+    fn mapped_private_v6() -> std::net::IpAddr {
+        "::ffff:127.0.0.1".parse().unwrap()
+    }
+
+    #[test]
+    fn rejects_ssrf_shaped_initial_urls() {
+        for bad in [
+            r"https://internal.corp\@public.example/x",
+            r"https://public.example\@127.0.0.1/x",
+            "https://user@public.example/x",
+            "https://user:password@public.example/x",
+            "https://public.example:8443/x",
+            "http://public.example/x",
+            "https://public.example/\u{0}",
+        ] {
+            assert!(
+                validate_page_asset_url(bad).is_err(),
+                "URL must be rejected before any request: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_normal_https_and_explicit_443() {
+        for good in [
+            "https://public.example/logo.png",
+            "https://public.example:443/logo.png",
+            "https://public.example/path?query=1#fragment",
+            "https://[2606:4700:4700::1111]/logo.png",
+        ] {
+            assert!(
+                validate_page_asset_url(good).is_ok(),
+                "valid page-asset URL was rejected: {good}"
+            );
+        }
+        let url = validate_page_asset_url("https://[2606:4700:4700::1111]/x").unwrap();
+        assert_eq!(page_asset_host(&url).unwrap(), "2606:4700:4700::1111");
+        let url = validate_page_asset_url("https://public.example/x").unwrap();
+        assert_eq!(page_asset_host(&url).unwrap(), "public.example");
+    }
+
+    #[tokio::test]
+    async fn rejects_private_and_mapped_ip_literals_without_dns() {
+        for raw in [
+            "https://127.0.0.1/x",
+            "https://10.0.0.1/x",
+            "https://192.168.1.1/x",
+            "https://169.254.1.1/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+        ] {
+            let url = validate_page_asset_url(raw).unwrap();
+            assert!(
+                resolve_page_asset_target(&url).await.is_err(),
+                "private IP literal must be refused: {raw}"
+            );
+        }
+        let url = validate_page_asset_url("https://8.8.8.8/x").unwrap();
+        let (host, addrs) = resolve_page_asset_target(&url).await.unwrap();
+        assert_eq!(host, "8.8.8.8");
+        assert_eq!(addrs, vec![public_v4()]);
+    }
+
+    #[test]
+    fn address_policy_rejects_empty_mixed_and_private_dns_answers() {
+        assert!(validate_page_asset_addrs(&[]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v4()]).is_ok());
+        assert!(validate_page_asset_addrs(&[public_v4(), public_v6()]).is_ok());
+        assert!(validate_page_asset_addrs(&[public_v4(), private_v4()]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v6(), mapped_private_v6()]).is_err());
+        assert!(validate_page_asset_addrs(&[public_v4(), "100.64.0.1".parse().unwrap(),]).is_err());
+        assert!(
+            validate_page_asset_addrs(&[public_v6(), "64:ff9b::a9fe:a9fe".parse().unwrap(),])
+                .is_err()
+        );
+        // A public IPv4 answer must not make a forbidden IPv6 answer usable.
+        assert!(validate_page_asset_addrs(&[public_v4(), "1::1".parse().unwrap()]).is_err());
+        // IPv6 answers outside Global Unicast poison the whole validated set.
+        assert!(validate_page_asset_addrs(&[public_v6(), "fe00::1".parse().unwrap()]).is_err());
+        // Global Unicast but IANA-unallocated space is also refused.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2000::1".parse().unwrap()]).is_err());
+        assert!(validate_page_asset_addrs(&[
+            public_v6(),
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+        ])
+        .is_err());
+        // An ALLOCATED range that the special-purpose denylist blocks is
+        // still refused as part of a DNS answer set.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2001:db8::1".parse().unwrap()]).is_err());
+        // A fully valid allocated mix remains accepted.
+        assert!(validate_page_asset_addrs(&[public_v4(), "2001:200::1".parse().unwrap(),]).is_ok());
+    }
+
+    #[test]
+    fn redirects_revalidate_scheme_host_port_and_userinfo() {
+        let base = reqwest::Url::parse("https://public.example/start").unwrap();
+        for good in [
+            "/logo.png",
+            "https://public.example/logo.png",
+            "//public.example/logo.png",
+            "?image=logo.png",
+        ] {
+            assert!(
+                page_asset_redirect(&base, good).is_ok(),
+                "valid redirect was rejected: {good}"
+            );
+        }
+        for bad in [
+            "http://public.example/logo.png",
+            "https://user@public.example/logo.png",
+            "https://public.example:8443/logo.png",
+            r"https://public.example\@127.0.0.1/logo.png",
+            "https://public.example/\u{0}",
+        ] {
+            assert!(
+                page_asset_redirect(&base, bad).is_err(),
+                "unsafe redirect was accepted: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_ip_is_refused_before_request() {
+        let base = reqwest::Url::parse("https://public.example/start").unwrap();
+        for location in ["https://127.0.0.1/x", "https://[::1]/x"] {
+            let next = page_asset_redirect(&base, location).unwrap();
+            assert!(
+                resolve_page_asset_target(&next).await.is_err(),
+                "redirect target must be refused: {location}"
+            );
+        }
+    }
+
+    async fn spawn_http_response(response: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(&response).await;
+            let _ = socket.shutdown().await;
+        });
+        format!("http://{address}/asset")
+    }
+
+    fn response_with_length(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn chunked_response(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        for chunk in chunks {
+            response.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        response
+    }
+
+    async fn fetch_response(url: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn streams_small_body_within_limit() {
+        let url = spawn_http_response(response_with_length(b"PNG!")).await;
+        let response = fetch_response(&url).await;
+        assert_eq!(
+            read_capped_body(response, 1024).await.as_deref(),
+            Some(b"PNG!".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_content_length_above_limit_before_body() {
+        let url = spawn_http_response(response_with_length(&vec![b'x'; 2048])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_chunked_body_without_content_length_above_limit() {
+        let first = vec![b'a'; 900];
+        let second = vec![b'b'; 900];
+        let url = spawn_http_response(chunked_response(&[&first, &second])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_single_oversized_chunk_without_buffering_it() {
+        let chunk = vec![b'z'; 4096];
+        let url = spawn_http_response(chunked_response(&[&chunk])).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_body_as_a_clean_failure() {
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        response.extend_from_slice(b"short");
+        let url = spawn_http_response(response).await;
+        let response = fetch_response(&url).await;
+        assert!(read_capped_body(response, 1024).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_streaming_caps_are_each_enforced() {
+        let mut urls = Vec::new();
+        for size in [2048usize, 4096, 8192] {
+            urls.push(spawn_http_response(response_with_length(&vec![b'x'; size])).await);
+        }
+        let responses = futures::future::join_all(urls.iter().map(|url| fetch_response(url))).await;
+        let bodies = futures::future::join_all(
+            responses
+                .into_iter()
+                .map(|response| read_capped_body(response, 1024)),
+        )
+        .await;
+        assert!(bodies.iter().all(Option::is_none));
+    }
+
+    fn page_asset_test_url(path: &str) -> reqwest::Url {
+        reqwest::Url::parse(&format!("https://example.com/{path}")).unwrap()
+    }
+
+    #[test]
+    fn page_asset_mime_accepts_only_proven_raster_signatures() {
+        assert_eq!(
+            page_asset_mime(
+                b"\x89PNG\r\n\x1a\npayload",
+                &page_asset_test_url("image.png")
+            ),
+            Some("image/png")
+        );
+        assert_eq!(
+            page_asset_mime(&[0xFF, 0xD8, 0xFF, 0xE0], &page_asset_test_url("image.jpg")),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            page_asset_mime(b"GIF87apayload", &page_asset_test_url("image.gif")),
+            Some("image/gif")
+        );
+        assert_eq!(
+            page_asset_mime(b"GIF89apayload", &page_asset_test_url("image.gif")),
+            Some("image/gif")
+        );
+        assert_eq!(
+            page_asset_mime(
+                b"RIFF\x00\x00\x00\x00WEBPpayload",
+                &page_asset_test_url("image.webp")
+            ),
+            Some("image/webp")
+        );
+    }
+
+    #[test]
+    fn page_asset_mime_rejects_svg_xml_and_unknown_formats() {
+        for bytes in [
+            b"<svg></svg>".as_slice(),
+            b"<?xml version=\"1.0\"?><svg></svg>".as_slice(),
+            b"<html><script>alert(1)</script></html>".as_slice(),
+            b"BM....".as_slice(),
+            b"\x00\x00\x00\x18ftypavif".as_slice(),
+            b"".as_slice(),
+            b"GIF8".as_slice(),
+            b"\x89PNG".as_slice(),
+        ] {
+            assert_eq!(
+                page_asset_mime(bytes, &page_asset_test_url("image.png")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn page_asset_mime_uses_signature_not_extension() {
+        assert_eq!(
+            page_asset_mime(
+                b"\x89PNG\r\n\x1a\npayload",
+                &page_asset_test_url("image.svg")
+            ),
+            Some("image/png")
+        );
+        assert_eq!(
+            page_asset_mime(b"<svg></svg>", &page_asset_test_url("image.png")),
+            None
+        );
+        assert_eq!(
+            page_asset_mime(b"<svg></svg>", &page_asset_test_url("image.svg")),
+            None
+        );
+        assert_eq!(
+            page_asset_mime(
+                b"\x00\x00\x00\x18ftypavif",
+                &page_asset_test_url("image.avif")
+            ),
+            None
+        );
+    }
+
+    fn redirect_response(location: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// Local plain-HTTP responder used only by the injected test fetcher; the
+    /// production fetcher still goes through HTTPS/DNS/SSRF validation.
+    async fn spawn_scripted_server(
+        responses: Vec<(u64, Vec<u8>)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let task_hits = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = task_hits.clone();
+                let responses = responses.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let _ = socket.read(&mut request).await;
+                    let index = hits.fetch_add(1, Ordering::SeqCst);
+                    let (delay_ms, response) = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .expect("at least one scripted response");
+                    if *delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                    }
+                    let _ = socket.write_all(response).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{address}"), hits)
+    }
+
+    #[tokio::test]
+    async fn total_deadline_covers_all_redirects_and_returns_none_on_timeout() {
+        let (base, hits) = spawn_scripted_server(vec![(120, redirect_response("/next"))]).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetcher = move |url: reqwest::Url| {
+            let client = client.clone();
+            let target = format!("{base}{}", url.path());
+            async move {
+                client
+                    .get(target)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        let started = std::time::Instant::now();
+        let result = fetch_page_asset_with_deadline(
+            "https://public.example/start",
+            std::time::Duration::from_millis(220),
+            fetcher,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.unwrap().is_none(),
+            "a timed-out asset must be a clean refusal, not success"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(550),
+            "deadline must cover the whole redirect chain, elapsed={elapsed:?}"
+        );
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) < 6,
+            "the full six-request redirect chain must not run"
+        );
+        // Once the deadline aborts the loop, no detached continuation starts
+        // another hop after the call has returned.
+        let hits_at_return = hits.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_at_return,
+            "no further redirect hop may run after timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_within_deadline_still_returns_asset() {
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        let (base, hits) = spawn_scripted_server(vec![
+            (0, redirect_response("/final.png")),
+            (0, response_with_length(png)),
+        ])
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetcher = move |url: reqwest::Url| {
+            let client = client.clone();
+            let target = format!("{base}{}", url.path());
+            async move {
+                client
+                    .get(target)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        };
+        let result = fetch_page_asset_with_deadline(
+            "https://public.example/start",
+            std::time::Duration::from_secs(2),
+            fetcher,
+        )
+        .await
+        .unwrap()
+        .expect("asset should be returned");
+        assert!(result.starts_with("data:image/png;base64,"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
 /// Persistence remains `cmd_save_config`; this lets the parent/child switches
 /// take effect immediately while the user is editing them.
 #[tauri::command]
@@ -1139,8 +1900,7 @@ mod open_folder_tests {
 
 #[cfg(test)]
 mod ssrf_tests {
-    use super::extract_host;
-    use super::is_public_ip;
+    use super::{is_iana_allocated_global_unicast, is_public_ip};
     use std::net::IpAddr;
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
@@ -1149,72 +1909,8 @@ mod ssrf_tests {
     fn v6(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
-
-    // ==================== host extraction ====================
-
-    #[test]
-    fn extract_host_plain_hostname() {
-        assert_eq!(
-            extract_host("https://cdn.example.com/img.png"),
-            Some("cdn.example.com".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_with_port() {
-        assert_eq!(
-            extract_host("https://cdn.example.com:8443/img.png"),
-            Some("cdn.example.com".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv4() {
-        assert_eq!(
-            extract_host("https://127.0.0.1/x"),
-            Some("127.0.0.1".into())
-        );
-        assert_eq!(
-            extract_host("https://192.168.1.5:80/x"),
-            Some("192.168.1.5".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv6_literal() {
-        assert_eq!(extract_host("https://[::1]/x"), Some("::1".into()));
-        assert_eq!(
-            extract_host("https://[2001:db8::1]/x"),
-            Some("2001:db8::1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_ipv6_literal_with_port() {
-        assert_eq!(extract_host("https://[::1]:8080/x"), Some("::1".into()));
-        assert_eq!(
-            extract_host("https://[fe80::1]:8443/x"),
-            Some("fe80::1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_strips_userinfo() {
-        assert_eq!(
-            extract_host("https://user@example.com/x"),
-            Some("example.com".into())
-        );
-        assert_eq!(
-            extract_host("https://a:b@127.0.0.1/x"),
-            Some("127.0.0.1".into())
-        );
-    }
-
-    #[test]
-    fn extract_host_missing_or_malformed() {
-        assert_eq!(extract_host("https:///x"), None);
-        assert_eq!(extract_host("not-a-url"), None);
-        assert_eq!(extract_host("https://[::1"), None); // unterminated bracket
+    fn v6_addr(s: &str) -> std::net::Ipv6Addr {
+        s.parse().unwrap()
     }
 
     // ==================== IPv4 addresses ====================
@@ -1224,6 +1920,10 @@ mod ssrf_tests {
         assert!(is_public_ip(v4(8, 8, 8, 8)));
         assert!(is_public_ip(v4(93, 184, 216, 34)));
         assert!(is_public_ip(v4(1, 1, 1, 1)));
+        // Globally reachable special-purpose allocations are still public.
+        assert!(is_public_ip(v4(192, 31, 196, 1)));
+        assert!(is_public_ip(v4(192, 52, 193, 1)));
+        assert!(is_public_ip(v4(192, 175, 48, 1)));
     }
 
     #[test]
@@ -1274,6 +1974,95 @@ mod ssrf_tests {
         assert!(!is_public_ip(v4(250, 0, 0, 1)));
     }
 
+    #[test]
+    fn ipv4_198_legacy_slash_24_guard_and_public_boundaries() {
+        // Only the historical 198.0.0.0/24 guard remains blocked. The rest
+        // of 198.0.0.0/16 is ordinary public space outside specific IANA
+        // ranges such as 198.18.0.0/15 and 198.51.100.0/24.
+        assert!(is_public_ip(v4(197, 255, 255, 255)));
+        assert!(!is_public_ip(v4(198, 0, 0, 0)));
+        assert!(!is_public_ip(v4(198, 0, 0, 1)));
+        assert!(!is_public_ip(v4(198, 0, 0, 255)));
+        assert!(is_public_ip(v4(198, 0, 1, 0)));
+        assert!(is_public_ip(v4(198, 0, 1, 1)));
+        assert!(is_public_ip(v4(198, 1, 0, 0)));
+        assert!(is_public_ip(v4(198, 1, 0, 1)));
+        assert!(is_public_ip(v4(198, 0, 255, 255)));
+        // Neighbouring public and documented/benchmarking blocks stay correct.
+        assert!(is_public_ip(v4(198, 17, 255, 255)));
+        assert!(!is_public_ip(v4(198, 18, 0, 0)));
+        assert!(!is_public_ip(v4(198, 51, 100, 0)));
+    }
+
+    #[test]
+    fn ipv4_this_network_and_shared_space_are_private() {
+        // 0.0.0.0/8 "this network"
+        assert!(!is_public_ip(v4(0, 0, 0, 0)));
+        assert!(!is_public_ip(v4(0, 1, 2, 3)));
+        assert!(!is_public_ip(v4(0, 255, 255, 255)));
+        assert!(is_public_ip(v4(1, 0, 0, 0)));
+
+        // 100.64.0.0/10 shared address space
+        assert!(is_public_ip(v4(100, 63, 255, 255)));
+        assert!(!is_public_ip(v4(100, 64, 0, 0)));
+        assert!(!is_public_ip(v4(100, 64, 0, 1)));
+        assert!(!is_public_ip(v4(100, 100, 100, 100)));
+        assert!(!is_public_ip(v4(100, 127, 255, 254)));
+        assert!(!is_public_ip(v4(100, 127, 255, 255)));
+        assert!(is_public_ip(v4(100, 128, 0, 0)));
+        assert!(is_public_ip(v4(100, 128, 0, 1)));
+    }
+
+    #[test]
+    fn ipv4_deprecated_relay_and_conservative_ietf_block() {
+        // 192.88.99.0/24 deprecated 6to4 relay anycast (incl. .2/32)
+        assert!(is_public_ip(v4(192, 88, 98, 255)));
+        assert!(!is_public_ip(v4(192, 88, 99, 0)));
+        assert!(!is_public_ip(v4(192, 88, 99, 2)));
+        assert!(!is_public_ip(v4(192, 88, 99, 255)));
+        assert!(is_public_ip(v4(192, 88, 100, 0)));
+
+        // 192.0.0.0/24 stays blocked as a whole. IANA gives .9/.10 a more
+        // specific globally reachable role, but the existing SSRF policy is
+        // deliberately stricter for this protocol-assignment block.
+        assert!(is_public_ip(v4(191, 255, 255, 255)));
+        assert!(!is_public_ip(v4(192, 0, 0, 0)));
+        assert!(!is_public_ip(v4(192, 0, 0, 9)));
+        assert!(!is_public_ip(v4(192, 0, 0, 10)));
+        assert!(!is_public_ip(v4(192, 0, 0, 170)));
+        assert!(!is_public_ip(v4(192, 0, 0, 255)));
+        assert!(is_public_ip(v4(192, 0, 1, 0)));
+    }
+
+    #[test]
+    fn ipv4_documentation_and_benchmarking_boundaries() {
+        assert!(is_public_ip(v4(192, 0, 1, 255)));
+        assert!(!is_public_ip(v4(192, 0, 2, 0)));
+        assert!(!is_public_ip(v4(192, 0, 2, 255)));
+        assert!(is_public_ip(v4(192, 0, 3, 0)));
+
+        assert!(is_public_ip(v4(198, 17, 255, 255)));
+        assert!(!is_public_ip(v4(198, 18, 0, 0)));
+        assert!(!is_public_ip(v4(198, 19, 255, 255)));
+        assert!(is_public_ip(v4(198, 20, 0, 0)));
+
+        assert!(is_public_ip(v4(198, 51, 99, 255)));
+        assert!(!is_public_ip(v4(198, 51, 100, 0)));
+        assert!(!is_public_ip(v4(198, 51, 100, 255)));
+        assert!(is_public_ip(v4(198, 51, 101, 0)));
+
+        assert!(is_public_ip(v4(203, 0, 112, 255)));
+        assert!(!is_public_ip(v4(203, 0, 113, 0)));
+        assert!(!is_public_ip(v4(203, 0, 113, 255)));
+        assert!(is_public_ip(v4(203, 0, 114, 0)));
+
+        // 239/8 is multicast, so the first ordinary public predecessor of
+        // 240.0.0.0/4 does not exist.
+        assert!(!is_public_ip(v4(239, 255, 255, 255)));
+        assert!(!is_public_ip(v4(240, 0, 0, 0)));
+        assert!(!is_public_ip(v4(255, 255, 255, 255)));
+    }
+
     // ==================== IPv6 addresses ====================
 
     #[test]
@@ -1302,6 +2091,9 @@ mod ssrf_tests {
     #[test]
     fn ipv6_documentation_and_teredo_are_private() {
         assert!(!is_public_ip(v6("2001:db8::1")));
+        assert!(!is_public_ip(v6("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:db7:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:db9::1")));
         // Teredo 2001::/32 relays reachable private addresses
         assert!(!is_public_ip(v6("2001:0000:4136:e378:8000:63bf:3fff:fdd2")));
     }
@@ -1309,8 +2101,345 @@ mod ssrf_tests {
     #[test]
     fn public_ipv6_is_public() {
         assert!(is_public_ip(v6("2606:4700:4700::64"))); // Cloudflare
+        assert!(is_public_ip(v6("2606:4700:4700::1111"))); // Cloudflare DNS
         assert!(is_public_ip(v6("2a00:1450:4001:812::200e"))); // Google
         assert!(is_public_ip(v6("2001:4860:4860::8888")));
+        // AS112 is a globally reachable special-purpose allocation.
+        assert!(is_public_ip(v6("2620:4f:8000::1")));
+    }
+
+    #[test]
+    fn ipv6_outside_global_unicast_is_refused() {
+        // Outside `2000::/3`, even when no special-purpose entry matches.
+        // `::1` is additionally an IPv4-compatible form handled earlier.
+        assert!(!is_public_ip(v6("::1")));
+        assert!(!is_public_ip(v6("1::1")));
+        assert!(!is_public_ip(v6("1000::1")));
+        assert!(!is_public_ip(v6("1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("4000::1")));
+        assert!(!is_public_ip(v6("5fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("6000::1")));
+        assert!(!is_public_ip(v6("5f00::1")));
+        assert!(!is_public_ip(v6("fe00::1")));
+        assert!(!is_public_ip(v6("fec0::1")));
+
+        // Global Unicast membership alone is not sufficient: IANA-unallocated
+        // space inside 2000::/3 is reserved for future allocation.
+        assert!(!is_public_ip(v6("2000::1")));
+        assert!(!is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("3ffe::1")));
+        assert!(!is_public_ip(v6("3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+    }
+
+    #[test]
+    fn ipv6_iana_allocated_range_is_required() {
+        // IANA RESERVED rows and gaps between ALLOCATED rows.
+        for rejected in [
+            "2d00::1",
+            "2e00::1",
+            "3000::1",
+            "3e00::1",
+            "3f00::1",
+            "2000::1",
+            "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3ffe::1",
+            "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff::1",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:1000::1", // between 2001:e00::/23 and 2001:1200::/23
+            "2001:4e00::1", // between 2001:4c00::/23 and 2001:5000::/20
+            "2003:4000::1", // after 2003::/18
+            "2610:200::1",  // after 2610::/23, before 2620::/23
+            "2a20::1",      // after 2a10::/12
+            "2c10::1",      // after 2c00::/12
+        ] {
+            assert!(
+                !is_public_ip(v6(rejected)),
+                "{rejected} must not be treated as public"
+            );
+        }
+
+        // Representative addresses from real ALLOCATED rows that also pass
+        // the special-purpose denylist.
+        for allowed in [
+            "2001:200::1",
+            "2001:400::1",
+            "2001:600::1",
+            "2001:800::1",
+            "2003::1",
+            "2400::1",
+            "2410::1",
+            "2600::1",
+            "2610::1",
+            "2620::1",
+            "2630::1",
+            "2800::1",
+            "2a00::1",
+            "2a10::1",
+            "2c00::1",
+        ] {
+            assert!(
+                is_public_ip(v6(allowed)),
+                "{allowed} must be treated as public"
+            );
+        }
+
+        // ALLOCATED rows that the existing denylist still refuses.
+        assert!(!is_public_ip(v6("2001::1"))); // 2001::/23
+        assert!(!is_public_ip(v6("2001:db8::1"))); // documentation in 2001:c00::/23
+        assert!(!is_public_ip(v6("2002::1"))); // 6to4
+
+        // AS112 is an IANA special-purpose allocation and stays allowed.
+        assert!(is_public_ip(v6("2620:4f:8000::1")));
+    }
+
+    #[test]
+    fn iana_allocated_global_unicast_matches_registry() {
+        // One representative address for every ALLOCATED row in the
+        // 2025-10-10 IANA CSV (36 rows, including 2001::/23 and 2002::/16).
+        for allowed in [
+            "2001::1",
+            "2001:200::1",
+            "2001:400::1",
+            "2001:600::1",
+            "2001:800::1",
+            "2001:c00::1",
+            "2001:e00::1",
+            "2001:1200::1",
+            "2001:1400::1",
+            "2001:1800::1",
+            "2001:1a00::1",
+            "2001:1c00::1",
+            "2001:2000::1",
+            "2001:4000::1",
+            "2001:4200::1",
+            "2001:4400::1",
+            "2001:4600::1",
+            "2001:4800::1",
+            "2001:4a00::1",
+            "2001:4c00::1",
+            "2001:5000::1",
+            "2001:8000::1",
+            "2001:a000::1",
+            "2001:b000::1",
+            "2002::1",
+            "2003::1",
+            "2400::1",
+            "2410::1",
+            "2600::1",
+            "2610::1",
+            "2620::1",
+            "2630::1",
+            "2800::1",
+            "2a00::1",
+            "2a10::1",
+            "2c00::1",
+        ] {
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(allowed)),
+                "{allowed} must match an IANA ALLOCATED prefix"
+            );
+        }
+
+        // RESERVED rows and unlisted space are not allocated.
+        for rejected in [
+            "2000::1",
+            "2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:1000::1",
+            "2001:4e00::1",
+            "2003:4000::1",
+            "23ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2610:200::1",
+            "2640::1",
+            "2810::1",
+            "2a20::1",
+            "2c10::1",
+            "2d00::1",
+            "2e00::1",
+            "3000::1",
+            "3800::1",
+            "3c00::1",
+            "3e00::1",
+            "3f00::1",
+            "3f80::1",
+            "3fc0::1",
+            "3fe0::1",
+            "3ff0::1",
+            "3ff8::1",
+            "3ffc::1",
+            "3ffe::1",
+            "3fff::1",
+            "3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(
+                !is_iana_allocated_global_unicast(&v6_addr(rejected)),
+                "{rejected} must not match an IANA ALLOCATED prefix"
+            );
+        }
+
+        // The narrow special-purpose exception is documented separately.
+        assert!(is_iana_allocated_global_unicast(&v6_addr(
+            "2620:4f:8000::1"
+        )));
+    }
+
+    #[test]
+    fn iana_allocated_prefix_boundaries_are_exact() {
+        // (first, last, before, after, before_allocated, after_allocated).
+        // Neighbours are checked against the whole table: a neighbour may
+        // belong to another ALLOCATED row.
+        for (first, last, before, after, before_allocated, after_allocated) in [
+            (
+                "2001:200::",
+                "2001:3ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2001:400::",
+                true,
+                true,
+            ),
+            (
+                "2003::",
+                "2003:3fff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2003:4000::",
+                true,
+                false,
+            ),
+            (
+                "2400::",
+                "240f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "23ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2410::",
+                false,
+                true,
+            ),
+            (
+                "2610::",
+                "2610:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "260f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2610:200::",
+                true,
+                false,
+            ),
+            (
+                "2a10::",
+                "2a1f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2a0f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2a20::",
+                true,
+                false,
+            ),
+            (
+                "2c00::",
+                "2c0f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2bff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "2c10::",
+                false,
+                false,
+            ),
+        ] {
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(first)),
+                "{first} is the first address of an ALLOCATED prefix"
+            );
+            assert!(
+                is_iana_allocated_global_unicast(&v6_addr(last)),
+                "{last} is the last address of an ALLOCATED prefix"
+            );
+            assert_eq!(
+                is_iana_allocated_global_unicast(&v6_addr(before)),
+                before_allocated,
+                "{before} allocation status"
+            );
+            assert_eq!(
+                is_iana_allocated_global_unicast(&v6_addr(after)),
+                after_allocated,
+                "{after} allocation status"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_translation_prefixes_follow_ipv4_policy() {
+        // Well-known NAT64 prefix carries an IPv4 destination. Private,
+        // loopback and reserved IPv4 must not become public via NAT64.
+        assert!(!is_public_ip(v6("64:ff9b::"))); // 0.0.0.0
+        assert!(!is_public_ip(v6("64:ff9b::a9fe:a9fe"))); // 169.254.169.254
+        assert!(!is_public_ip(v6("64:ff9b::7f00:1"))); // 127.0.0.1
+        assert!(!is_public_ip(v6("64:ff9b::c0a8:101"))); // 192.168.1.1
+        assert!(!is_public_ip(v6("64:ff9b::6440:1"))); // 100.64.0.1
+        assert!(!is_public_ip(v6("64:ff9b::ffff:ffff"))); // 255.255.255.255
+        assert!(is_public_ip(v6("64:ff9b::808:808"))); // 8.8.8.8
+
+        // Local-use and the rest of the translation /32 are refused.
+        assert!(!is_public_ip(v6("64:ff9b:1::1")));
+        assert!(!is_public_ip(v6("64:ff9b:1:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("64:ff9b:0:1::1")));
+        assert!(!is_public_ip(v6("64:ff9b:2::1")));
+        // Not the well-known translation space and outside Global Unicast.
+        assert!(!is_public_ip(v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff")));
+    }
+
+    #[test]
+    fn ipv6_discard_and_dummy_prefixes_are_private() {
+        assert!(!is_public_ip(v6("100::1")));
+        assert!(!is_public_ip(v6("100::ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("100:0:0:1::1")));
+        assert!(!is_public_ip(v6("100:0:0:1:ffff:ffff:ffff:ffff")));
+        // 100:0:0:2::/64 is not the discard or dummy prefix, but it is
+        // outside Global Unicast and is still refused.
+        assert!(!is_public_ip(v6("100:0:0:2::1")));
+    }
+
+    #[test]
+    fn ipv6_ietf_protocol_assignments_are_private() {
+        // The whole 2001::/23 is conservatively refused, including the
+        // specific globally reachable protocol/anycast exceptions.
+        assert!(!is_public_ip(v6("2001::1")));
+        assert!(!is_public_ip(v6("2001:1::1")));
+        assert!(!is_public_ip(v6("2001:1::2")));
+        assert!(!is_public_ip(v6("2001:1::3")));
+        assert!(!is_public_ip(v6("2001:2::1")));
+        assert!(!is_public_ip(v6("2001:3::1")));
+        assert!(!is_public_ip(v6("2001:4:112::1")));
+        assert!(!is_public_ip(v6("2001:10::1")));
+        assert!(!is_public_ip(v6("2001:20::1")));
+        assert!(!is_public_ip(v6("2001:30::1")));
+        assert!(!is_public_ip(v6("2001:db8::1")));
+        assert!(!is_public_ip(v6("2001::1")));
+        assert!(!is_public_ip(v6("2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Outside the /23 but not allocated by IANA.
+        assert!(!is_public_ip(v6("2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2001:200::1")));
+        assert!(is_public_ip(v6("2001:4860:4860::8888")));
+    }
+
+    #[test]
+    fn ipv6_6to4_is_refused() {
+        assert!(!is_public_ip(v6("2002::1")));
+        assert!(!is_public_ip(v6("2002:c0a8:0101::1")));
+        assert!(!is_public_ip(v6("2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // 2001:ffff is not 6to4 but is outside every IANA allocation;
+        // 2003:: is inside the ALLOCATED 2003::/18 block.
+        assert!(!is_public_ip(v6("2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(is_public_ip(v6("2003::1")));
+    }
+
+    #[test]
+    fn ipv6_documentation_and_srv6_sid_boundaries() {
+        // 3ffe::/16 is RESERVED and 3fff::/20 is documentation.
+        assert!(!is_public_ip(v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("3fff::1")));
+        assert!(!is_public_ip(v6("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        // Outside the documentation /20 but still unallocated in the IANA table.
+        assert!(!is_public_ip(v6("3fff:1000::1")));
+
+        // 5f00::/16 is a special-purpose SRv6 block. Its neighbours are
+        // outside Global Unicast and are refused by the positive range check.
+        assert!(!is_public_ip(v6("5eff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("5f00::1")));
+        assert!(!is_public_ip(v6("5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assert!(!is_public_ip(v6("5f01::1")));
     }
 
     // ==================== IPv4-mapped / IPv4-compatible IPv6 ====================
@@ -1327,6 +2456,8 @@ mod ssrf_tests {
         assert!(!is_public_ip(v6("::ffff:c0a8:0101")));
         assert!(!is_public_ip(v6("::ffff:10.0.0.1")));
         assert!(!is_public_ip(v6("::ffff:0a00:0001")));
+        assert!(!is_public_ip(v6("::ffff:100.64.0.1")));
+        assert!(!is_public_ip(v6("::ffff:0.1.2.3")));
     }
 
     #[test]
@@ -1341,6 +2472,11 @@ mod ssrf_tests {
         // IPv4 is a loopback / private address.
         assert!(!is_public_ip(v6("::127.0.0.1")));
         assert!(!is_public_ip(v6("::192.168.0.1")));
+        assert!(!is_public_ip(v6("::100.64.0.1")));
         assert!(!is_public_ip(v6("::ffff:0:127.0.0.1")));
+        // Only the exact ::/96 IPv4-compatible form embeds IPv4. A low
+        // 32-bit pattern in the wider ::/64 must not be mistaken for it.
+        assert!(!is_public_ip(v6("::1:2:3:4")));
+        assert!(is_public_ip(v6("::8.8.8.8")));
     }
 }

@@ -10,6 +10,9 @@ use tokio::time::sleep;
 
 const MAX_RETRIES: u32 = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 120;
+/// Shared per-request timeout, also used as the total deadline for a
+/// multi-hop page-asset fetch so redirects cannot multiply the wait.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT_SECS);
 const CONCURRENT_LIMIT: usize = 32;
 
 /// Absolute cap for one artifact written to disk.
@@ -419,7 +422,7 @@ fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
 /// proxy-only mode that would leak traffic outside the proxy.
 fn base_client_builder(proxy: Option<&str>) -> Result<reqwest::ClientBuilder> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .timeout(REQUEST_TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(30))
@@ -448,25 +451,9 @@ fn base_client_builder(proxy: Option<&str>) -> Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
-/// Build a client that pins `host` to the given pre-validated IP addresses
-/// (DNS-rebinding protection: the name is never re-resolved). Redirects are
-/// NOT followed automatically — the caller validates and pins each hop.
-/// Uses the configured proxy.
-pub(crate) fn pinned_http_client(
-    host: &str,
-    addrs: &[std::net::IpAddr],
-) -> Result<reqwest::Client> {
-    let proxy = proxy_client_url()?;
-    Ok(finish_pinned_client(
-        base_client_builder(proxy.as_deref())?,
-        host,
-        addrs,
-    )?)
-}
-
-/// Same as [`pinned_http_client`] but bypasses the proxy — the "proxy ->
-/// direct" retry path for pinned requests. Refuses to build a direct client
-/// while proxy-only mode is enabled.
+/// Direct pinned client. Refuses to build it while proxy-only mode is
+/// enabled; callers that legitimately need a proxy must use a proxy scheme
+/// whose DNS resolution stays local (SOCKS4/5).
 pub(crate) fn pinned_http_client_direct(
     host: &str,
     addrs: &[std::net::IpAddr],
@@ -481,18 +468,244 @@ pub(crate) fn pinned_http_client_direct(
     )?)
 }
 
+/// Convert the validated target into the socket addresses reqwest must use.
+/// IP literals pin to themselves (including IPv6) so even reqwest's SOCKS
+/// local-DNS path never falls through to a system resolver. Hostnames get the
+/// complete validated answer set; an empty set creates no override.
+fn pinned_dns_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Option<Vec<std::net::SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(vec![std::net::SocketAddr::new(ip, 443)]);
+    }
+    if addrs.is_empty() {
+        return None;
+    }
+    Some(
+        addrs
+            .iter()
+            .map(|addr| std::net::SocketAddr::new(*addr, 443))
+            .collect(),
+    )
+}
+
+/// Key reqwest uses for a DNS override. Hostnames and IPv4 use the bare host,
+/// but reqwest's SOCKS local-DNS path calls `http::Uri::host()` (via
+/// `http::uri::Authority::host()`), which returns IPv6 literals wrapped in
+/// brackets. Registering the pinned literal under that exact bracket form
+/// makes the SOCKS path use the validated address without a second DNS lookup.
+fn pinned_dns_domain(host: &str) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]")
+    } else {
+        host.to_string()
+    }
+}
+
 fn finish_pinned_client(
     mut builder: reqwest::ClientBuilder,
     host: &str,
     addrs: &[std::net::IpAddr],
 ) -> reqwest::Result<reqwest::Client> {
     builder = builder.redirect(reqwest::redirect::Policy::none());
-    for addr in addrs {
-        // The port from the URL overrides this one when explicit; https URLs
-        // without a port use 443 anyway.
-        builder = builder.resolve(host, std::net::SocketAddr::new(*addr, 443));
+    // reqwest replaces the whole map entry for a hostname on every
+    // `resolve()`/`resolve_to_addrs()` call. One call with the complete
+    // validated set is required; looping over `resolve()` would retain only
+    // the last address and silently undo the DNS-rebinding protection.
+    if let Some(socket_addrs) = pinned_dns_addrs(host, addrs) {
+        let domain = pinned_dns_domain(host);
+        builder = builder.resolve_to_addrs(&domain, &socket_addrs);
     }
     builder.build()
+}
+
+#[cfg(test)]
+mod pinning_tests {
+    use super::{page_asset_proxy_plan, pinned_dns_addrs, pinned_dns_domain, PageAssetProxyPlan};
+    use std::net::{IpAddr, SocketAddr};
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn socket(text: &str) -> SocketAddr {
+        SocketAddr::new(ip(text), 443)
+    }
+
+    #[test]
+    fn one_address_is_kept() {
+        let addrs = pinned_dns_addrs("cdn.example.com", &[ip("8.8.8.8")]).unwrap();
+        assert_eq!(addrs, vec![socket("8.8.8.8")]);
+        assert_eq!(pinned_dns_domain("cdn.example.com"), "cdn.example.com");
+    }
+
+    #[test]
+    fn two_ipv4_addresses_are_all_kept() {
+        let addrs = pinned_dns_addrs("cdn.example.com", &[ip("8.8.8.8"), ip("1.1.1.1")]).unwrap();
+        assert_eq!(addrs, vec![socket("8.8.8.8"), socket("1.1.1.1")]);
+    }
+
+    #[test]
+    fn mixed_ipv4_and_ipv6_addresses_are_all_kept() {
+        let addrs = pinned_dns_addrs(
+            "cdn.example.com",
+            &[ip("8.8.8.8"), ip("2606:4700:4700::1111"), ip("1.1.1.1")],
+        )
+        .unwrap();
+        assert_eq!(
+            addrs,
+            vec![
+                socket("8.8.8.8"),
+                socket("2606:4700:4700::1111"),
+                socket("1.1.1.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ip_literals_pin_to_themselves_and_ipv6_uses_bracketed_key() {
+        assert_eq!(
+            pinned_dns_addrs("8.8.8.8", &[]).unwrap(),
+            vec![socket("8.8.8.8")]
+        );
+        assert_eq!(pinned_dns_domain("8.8.8.8"), "8.8.8.8");
+        assert_eq!(
+            pinned_dns_addrs("2606:4700:4700::1111", &[]).unwrap(),
+            vec![socket("2606:4700:4700::1111")]
+        );
+        assert_eq!(
+            pinned_dns_domain("2606:4700:4700::1111"),
+            "[2606:4700:4700::1111]"
+        );
+    }
+
+    #[test]
+    fn empty_address_set_does_not_create_an_override() {
+        assert!(pinned_dns_addrs("cdn.example.com", &[]).is_none());
+    }
+
+    #[test]
+    fn page_asset_proxy_plan_handles_literals_and_proxy_only_modes() {
+        assert_eq!(
+            page_asset_proxy_plan("cdn.example.com", "socks5", true),
+            PageAssetProxyPlan::UseConfiguredProxy
+        );
+        assert_eq!(
+            page_asset_proxy_plan("8.8.8.8", "socks5", true),
+            PageAssetProxyPlan::UseConfiguredProxy
+        );
+        assert_eq!(
+            page_asset_proxy_plan("2606:4700:4700::1111", "socks5", false),
+            PageAssetProxyPlan::DirectPinnedFallback,
+            "reqwest's SOCKS path cannot carry a bracketed IPv6 literal safely"
+        );
+        assert_eq!(
+            page_asset_proxy_plan("2606:4700:4700::1111", "socks5", true),
+            PageAssetProxyPlan::RefuseSocksIpv6LiteralProxyOnly
+        );
+        assert_eq!(
+            page_asset_proxy_plan("cdn.example.com", "http", false),
+            PageAssetProxyPlan::DirectPinnedFallback
+        );
+        assert_eq!(
+            page_asset_proxy_plan("cdn.example.com", "http", true),
+            PageAssetProxyPlan::RefuseHttpProxyOnly
+        );
+        assert_eq!(
+            page_asset_proxy_plan("8.8.8.8", "http", true),
+            PageAssetProxyPlan::UseConfiguredProxy
+        );
+    }
+}
+
+/// How a page-asset client should be routed for one validated target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageAssetProxyPlan {
+    UseConfiguredProxy,
+    DirectPinnedFallback,
+    RefuseHttpProxyOnly,
+    RefuseSocksIpv6LiteralProxyOnly,
+}
+
+/// Choose the proxy route without touching the network.
+///
+/// An HTTP proxy resolves the CONNECT target itself, so a hostname pin cannot
+/// be enforced through it and non-strict mode falls back to a direct pinned
+/// client. SOCKS4/5 use reqwest's local-DNS path, which is pinned through the
+/// overridden resolver for hostnames and IPv4 literals.
+///
+/// IPv6 literals are different: reqwest 0.12/hyper-util 0.1's SOCKS path wraps
+/// the literal in brackets twice (the DNS override key and the SOCKS v5
+/// `Address::Domain` string), so the proxy receives an invalid bracketed
+/// "domain" instead of an IPv6 ATYP. There is no public reqwest API to fix the
+/// hyper-util handshake; routing it through SOCKS would silently fail or
+/// risk a second resolver lookup. In non-strict mode fall back to direct,
+/// which connects to the already validated literal with no DNS at all; in
+/// proxy-only mode fail closed instead of bypassing the proxy.
+fn page_asset_proxy_plan(host: &str, scheme: &str, proxy_only: bool) -> PageAssetProxyPlan {
+    let local_dns_proxy = matches!(scheme, "socks4" | "socks5");
+    let literal_host = host.parse::<std::net::IpAddr>().is_ok();
+    let ipv6_literal = host.parse::<std::net::Ipv6Addr>().is_ok();
+    if local_dns_proxy && ipv6_literal {
+        return if proxy_only {
+            PageAssetProxyPlan::RefuseSocksIpv6LiteralProxyOnly
+        } else {
+            PageAssetProxyPlan::DirectPinnedFallback
+        };
+    }
+    if local_dns_proxy || literal_host {
+        return PageAssetProxyPlan::UseConfiguredProxy;
+    }
+    if proxy_only {
+        PageAssetProxyPlan::RefuseHttpProxyOnly
+    } else {
+        PageAssetProxyPlan::DirectPinnedFallback
+    }
+}
+
+/// Client for page-description assets.
+///
+/// Security invariant: hostnames through SOCKS are pinned by the full
+/// validated DNS answer set; IPv4 literals are pinned to themselves; IPv6
+/// literals never use reqwest's broken bracketed SOCKS path (direct pinned
+/// fallback or fail-closed proxy-only; see [`page_asset_proxy_plan`]).
+pub(crate) fn page_asset_pinned_client(
+    host: &str,
+    addrs: &[std::net::IpAddr],
+) -> Result<reqwest::Client> {
+    let Some(proxy_url) = proxy_client_url()? else {
+        return pinned_http_client_direct(host, addrs);
+    };
+    let scheme = proxy_url
+        .split("://")
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match page_asset_proxy_plan(host, &scheme, proxy_only_enabled()) {
+        PageAssetProxyPlan::UseConfiguredProxy => {
+            let builder = base_client_builder(Some(&proxy_url))?;
+            Ok(finish_pinned_client(builder, host, addrs)?)
+        }
+        PageAssetProxyPlan::DirectPinnedFallback => {
+            tracing::debug!(
+                target: "launcher",
+                "Page asset request uses a direct pinned connection: the configured proxy cannot preserve/forward this validated target"
+            );
+            pinned_http_client_direct(host, addrs)
+        }
+        PageAssetProxyPlan::RefuseHttpProxyOnly => Err(LauncherError::Download(
+            "Page assets cannot be fetched through this HTTP proxy while keeping the validated IP; \
+             direct access is disabled by proxy-only mode"
+                .to_string(),
+        )),
+        PageAssetProxyPlan::RefuseSocksIpv6LiteralProxyOnly => Err(LauncherError::Download(
+            "IPv6-literal page assets cannot be fetched through a SOCKS proxy in proxy-only mode; \
+             close proxy-only mode to use a direct pinned connection"
+                .to_string(),
+        )),
+    }
 }
 
 /// Proxy URL configured in the settings (None = no explicit proxy).
@@ -4408,6 +4621,174 @@ pub(crate) mod tests {
             addr: format!("127.0.0.1:{}", port),
             hits,
         }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum CapturedSocksTarget {
+        Ip(std::net::IpAddr, u16),
+        Domain,
+    }
+
+    /// Minimal SOCKS5 listener that records the CONNECT destination and then
+    /// rejects the connection, so tests can prove which address reqwest used
+    /// without requiring any real TLS/public network connection.
+    async fn spawn_socks5_capture() -> (String, tokio::sync::oneshot::Receiver<CapturedSocksTarget>)
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut greeting = [0u8; 2];
+            if socket.read_exact(&mut greeting).await.is_err()
+                || greeting[0] != 5
+                || greeting[1] == 0
+            {
+                return;
+            }
+            let mut methods = vec![0u8; greeting[1] as usize];
+            if socket.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            if socket.write_all(&[5, 0]).await.is_err() {
+                return;
+            }
+            let mut request = [0u8; 4];
+            if socket.read_exact(&mut request).await.is_err() || request[0] != 5 || request[1] != 1
+            {
+                return;
+            }
+            let target = match request[3] {
+                1 => {
+                    let mut addr = [0u8; 4];
+                    let mut port = [0u8; 2];
+                    if socket.read_exact(&mut addr).await.is_err()
+                        || socket.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    CapturedSocksTarget::Ip(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(addr)),
+                        u16::from_be_bytes(port),
+                    )
+                }
+                3 => {
+                    let mut len = [0u8; 1];
+                    if socket.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut host = vec![0u8; len[0] as usize];
+                    let mut port = [0u8; 2];
+                    if socket.read_exact(&mut host).await.is_err()
+                        || socket.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = (host, port);
+                    CapturedSocksTarget::Domain
+                }
+                4 => {
+                    let mut addr = [0u8; 16];
+                    let mut port = [0u8; 2];
+                    if socket.read_exact(&mut addr).await.is_err()
+                        || socket.read_exact(&mut port).await.is_err()
+                    {
+                        return;
+                    }
+                    CapturedSocksTarget::Ip(
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(addr)),
+                        u16::from_be_bytes(port),
+                    )
+                }
+                _ => return,
+            };
+            let _ = tx.send(target);
+            // General SOCKS failure: no TLS handshake or outbound target
+            // connection is needed for the test.
+            let _ = socket.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("127.0.0.1:{port}"), rx)
+    }
+
+    async fn capture_page_asset_socks_target(
+        host: &str,
+        pinned_ip: std::net::IpAddr,
+    ) -> CapturedSocksTarget {
+        let (raw, rx) = spawn_socks5_capture().await;
+        apply_test_proxy(true, false, Some(raw.clone()), true);
+        *PROXY_RESOLVED
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = Some((raw.clone(), Some(format!("socks5://{raw}"))));
+        let client =
+            page_asset_pinned_client(host, &[pinned_ip]).expect("build SOCKS pinned client");
+        let url = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("https://[{host}]/asset.png")
+        } else {
+            format!("https://{host}/asset.png")
+        };
+        let url = reqwest::Url::parse(&url).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.get(url).send())
+            .await
+            .expect("request through mock SOCKS proxy must finish");
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("SOCKS capture timed out")
+            .expect("SOCKS target channel closed")
+    }
+
+    #[tokio::test]
+    async fn page_asset_socks_ipv6_literal_avoids_the_bracketed_socks_path() {
+        let _guard = PROXY_TEST_LOCK.lock().await;
+        let _reset = ProxyTestReset;
+        let raw = "127.0.0.1:9".to_string();
+        let ip: std::net::IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let seed_cache = |raw: &str| {
+            *PROXY_RESOLVED
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap() = Some((raw.to_string(), Some(format!("socks5://{raw}"))));
+        };
+
+        apply_test_proxy(true, false, Some(raw.clone()), true);
+        seed_cache(&raw);
+        let err = page_asset_pinned_client("2606:4700:4700::1111", &[ip])
+            .expect_err("proxy-only SOCKS IPv6 literal must fail closed");
+        assert!(err.to_string().contains("IPv6-literal"), "got: {err}");
+
+        apply_test_proxy(true, false, Some(raw), false);
+        seed_cache("127.0.0.1:9");
+        let client = page_asset_pinned_client("2606:4700:4700::1111", &[ip])
+            .expect("non-strict mode uses a direct pinned IPv6 client");
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn page_asset_socks_ipv4_literal_is_sent_as_pinned_ipv4() {
+        let _guard = PROXY_TEST_LOCK.lock().await;
+        let _reset = ProxyTestReset;
+        let ip: std::net::IpAddr = "8.8.4.4".parse().unwrap();
+        assert_eq!(
+            capture_page_asset_socks_target("8.8.4.4", ip).await,
+            CapturedSocksTarget::Ip(ip, 443)
+        );
+    }
+
+    #[tokio::test]
+    async fn page_asset_socks_hostname_uses_pinned_ip_not_system_dns() {
+        let _guard = PROXY_TEST_LOCK.lock().await;
+        let _reset = ProxyTestReset;
+        let pinned: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        // `.invalid` cannot resolve via system DNS: success here proves the
+        // validated override was used and no second lookup names the host.
+        assert_eq!(
+            capture_page_asset_socks_target("pinned.invalid", pinned).await,
+            CapturedSocksTarget::Ip(pinned, 443)
+        );
     }
 
     /// A proxy that answers every request with a redirect to `location`.

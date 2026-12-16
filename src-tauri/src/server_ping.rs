@@ -316,6 +316,7 @@ async fn measure_ping(stream: &mut TcpStream) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use tokio::net::TcpListener;
 
     #[test]
@@ -430,6 +431,63 @@ mod tests {
         assert_eq!(fields.online, None);
 
         assert!(parse_status("not json").is_none());
+    }
+
+    #[test]
+    fn deeply_nested_json_is_rejected_without_panicking() {
+        let text = format!("{}{}", "[".repeat(2_000), "]".repeat(2_000));
+        assert!(parse_status(&text).is_none());
+    }
+
+    /// Payload from the serde_json `$serde_json::private::RawValue` stack
+    /// overflow advisory (RUSTSEC-2026-0650). At 400 layers this is ~1.7 MiB,
+    /// below the 2 MiB status-string cap used by Minecraft SLP.
+    fn raw_value_payload(layers: usize) -> String {
+        let mut nested = "1".to_string();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    /// Run the crafted payload in a child process. A regression to a vulnerable
+    /// serde_json would overflow the child's stack and abort only that process,
+    /// so the main test runner reports a clean failure instead of dying with
+    /// the stack overflow.
+    #[test]
+    fn serde_json_raw_value_payload_does_not_abort() {
+        const CHILD_ENV: &str = "VL_SERDE_RAW_VALUE_CHILD";
+        const TEST_NAME: &str = "server_ping::tests::serde_json_raw_value_payload_does_not_abort";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let payload = raw_value_payload(400);
+            assert!(payload.len() < MAX_STRING_BYTES);
+            let handle = std::thread::Builder::new()
+                .name("serde-raw-value-child".to_string())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    // The parse result is irrelevant; the assertion is that
+                    // the process survives the crafted input.
+                    let _ = parse_status(&payload);
+                })
+                .expect("spawn the child parser thread");
+            handle.join().expect("child parser thread must not abort");
+            return;
+        }
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("spawn the isolated parser test");
+        assert!(
+            status.success(),
+            "isolated serde_json parser aborted (stack overflow?): {status}"
+        );
     }
 
     /// A one-shot server that answers the status handshake and echoes the
