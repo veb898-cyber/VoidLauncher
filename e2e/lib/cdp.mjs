@@ -37,6 +37,7 @@ export async function connectCdp(port, timeoutMs = 30000, exitReason = null) {
   let nextId = 1;
   let closedError = null;
   const pending = new Map();
+  const eventHandlers = new Map();
   const failPending = (error) => {
     closedError = closedError ?? error;
     for (const [id, entry] of pending) {
@@ -51,7 +52,16 @@ export async function connectCdp(port, timeoutMs = 30000, exitReason = null) {
     } catch {
       return;
     }
-    if (!message.id || !pending.has(message.id)) return;
+    if (!message.id) {
+      const handlers = message.method ? eventHandlers.get(message.method) : null;
+      if (handlers) {
+        for (const handler of handlers) {
+          try { handler(message.params ?? {}); } catch { /* test listener */ }
+        }
+      }
+      return;
+    }
+    if (!pending.has(message.id)) return;
     const { resolve, reject } = pending.get(message.id);
     pending.delete(message.id);
     if (message.error) reject(new Error(JSON.stringify(message.error)));
@@ -215,8 +225,19 @@ export async function connectCdp(port, timeoutMs = 30000, exitReason = null) {
     return path;
   }
 
+  function onEvent(method, handler) {
+    let handlers = eventHandlers.get(method);
+    if (!handlers) {
+      handlers = new Set();
+      eventHandlers.set(method, handlers);
+    }
+    handlers.add(handler);
+    return () => handlers.delete(handler);
+  }
+
   return {
     send,
+    onEvent,
     evaluate,
     waitFor,
     waitForSelector,

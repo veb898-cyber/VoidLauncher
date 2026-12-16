@@ -163,6 +163,10 @@ export async function startProvider() {
     setUpdate(oldHash, version) {
       updates.set(oldHash.toLowerCase(), version);
     },
+    setProjectBody(projectId, body) {
+      const project = projects.get(projectId);
+      if (project) project.body = body;
+    },
     close() {
       return new Promise((resolve) => {
         server.close(resolve);

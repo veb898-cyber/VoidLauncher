@@ -2480,3 +2480,31 @@ mod ssrf_tests {
         assert!(is_public_ip(v6("::8.8.8.8")));
     }
 }
+
+/// Real Rust backend command tests (no JS IPC mock involved). Frontend unit
+/// tests and the E2E IPC bridge simulate `cmd_fetch_page_asset` responses to
+/// exercise the Markdown UI contract; these tests execute the actual command
+/// validation path before any network request is made.
+#[cfg(test)]
+mod page_asset_backend_tests {
+    use super::cmd_fetch_page_asset;
+
+    #[tokio::test]
+    async fn rejects_non_https_and_private_ip_literals_before_network() {
+        for url in [
+            "http://example.com/image.png",
+            "file:///C:/Windows/win.ini",
+            "https:///missing-host.png",
+            "https://127.0.0.1/image.png",
+            "https://[::1]/image.png",
+            "https://10.0.0.1/image.png",
+            "https://192.168.1.1/image.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://198.18.0.1/benchmark.png",
+            "https://[2001:db8::1]/doc.png",
+        ] {
+            let result = cmd_fetch_page_asset(url.to_string()).await;
+            assert!(result.is_err(), "real backend must reject {url}");
+        }
+    }
+}
