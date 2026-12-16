@@ -2233,7 +2233,8 @@ async fn update_curseforge(
             .map_err(|e| format!("Cannot reopen pack archive: {}", e))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
-        let mut extract_budget = crate::import::ExtractBudget::new();
+        crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
+        let extract_budget = crate::import::ExtractBudget::new();
         crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let mut entry = archive
@@ -2256,7 +2257,7 @@ async fn update_curseforge(
                 continue;
             }
             check_safe_relative(rel).map_err(|e| e.to_string())?;
-            write_extracted_budgeted(&stage_ov, rel, &mut entry, &mut extract_budget)
+            write_extracted_budgeted(&stage_ov, rel, &mut entry, &extract_budget)
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -2357,6 +2358,7 @@ fn stage_repair_overrides(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
     let mut installs = Vec::new();
     for i in 0..archive.len() {
@@ -2416,6 +2418,7 @@ fn stage_mrpack_repair_overrides(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
 
     // Windows treats paths case-insensitively (and strips trailing dots/spaces),
@@ -2874,6 +2877,7 @@ fn stage_mrpack_overrides(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
     let mut base_budget = operation_budget.layer();
     let mut client_budget = operation_budget.layer();
@@ -2927,6 +2931,7 @@ fn read_embedded_files(
         std::fs::File::open(zip_path).map_err(|e| format!("Cannot open pack archive: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Cannot read pack archive: {}", e))?;
+    crate::import::check_archive_duplicate_names(&archive).map_err(|e| e.to_string())?;
     crate::import::check_archive_entry_count(archive.len()).map_err(|e| e.to_string())?;
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
     for i in 0..archive.len() {

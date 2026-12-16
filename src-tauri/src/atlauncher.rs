@@ -732,12 +732,17 @@ pub async fn install_atlauncher_pack(
 
     let semaphore = Arc::new(Semaphore::new(4));
     let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // All four parallel download/extract workers share one operation budget:
+    // byte/file/path limits and destination claims cover the whole pack, not
+    // four independent per-mod budgets.
+    let operation_budget = Arc::new(crate::import::ExtractBudget::new());
     let mut tasks = Vec::with_capacity(total);
     for m in client_mods {
         let sem = semaphore.clone();
         let completed = completed.clone();
         let mc_dir = mc_dir.clone();
         let app_owned = app.cloned();
+        let operation_budget = operation_budget.clone();
         let m = m.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.map_err(|e| format!("Semaphore error: {}", e))?;
@@ -793,7 +798,20 @@ pub async fn install_atlauncher_pack(
                 }
                 return Ok::<(), String>(());
             }
-let client = crate::download::global_http_client()
+            if !is_extract {
+                let relative = dest
+                    .strip_prefix(&mc_dir)
+                    .map_err(|_| "ATLauncher destination escaped the instance".to_string())?;
+                let relative = relative
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                operation_budget
+                    .claim_path(&relative)
+                    .map_err(|e| format!("ATLauncher destination conflict for {}: {e}", m.name))?;
+            }
+            let client = crate::download::global_http_client()
                 .map_err(|e| format!("HTTP client error: {}", e))?;
             let result = download_atl_mod(&m, &dest, &client).await;
             match result {
@@ -806,9 +824,12 @@ let client = crate::download::global_http_client()
                         let stage_result = (|| -> std::result::Result<(), String> {
                             std::fs::create_dir_all(&staging)
                                 .map_err(|e| format!("Cannot create extraction staging: {e}"))?;
-                            let mut budget = crate::import::ExtractBudget::new();
                             crate::import::atl_extract_mod_archive(
-                                &dest, &spec, &staging, &mc_dir, &mut budget,
+                                &dest,
+                                &spec,
+                                &staging,
+                                &mc_dir,
+                                &operation_budget,
                             )
                             .map_err(|e| e.to_string())
                         })();

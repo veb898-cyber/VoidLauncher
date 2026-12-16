@@ -302,9 +302,16 @@ static EXTRACT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Reject archives with an unreasonable number of entries before allocating
 /// per-entry metadata or iterating them.
 pub(crate) fn check_archive_entry_count(count: usize) -> Result<()> {
-    if count > MAX_ARCHIVE_ENTRIES {
+    check_archive_entry_count_with_limit(count, MAX_ARCHIVE_ENTRIES)
+}
+
+/// Limit-parameterised form of [`check_archive_entry_count`], used by tests
+/// that cannot build a full 100k-entry archive. Production callers must pass
+/// [`MAX_ARCHIVE_ENTRIES`].
+pub(crate) fn check_archive_entry_count_with_limit(count: usize, limit: usize) -> Result<()> {
+    if count > limit {
         return Err(LauncherError::Instance(format!(
-            "Archive contains too many entries ({count}, limit {MAX_ARCHIVE_ENTRIES})"
+            "Archive contains too many entries ({count}, limit {limit})"
         )));
     }
     Ok(())
@@ -346,34 +353,43 @@ struct ExtractResources {
 }
 
 impl ExtractResources {
-    fn reserve_bytes(&self, entry_bytes: u64, entry_limit: u64) -> Result<()> {
-        if entry_bytes > entry_limit {
+    /// Atomically reserve `additional` bytes after checking both the
+    /// per-entry cumulative size and the operation-wide total. The counters
+    /// are updated while holding the shared lock, so concurrent extractors
+    /// cannot oversubscribe the total with a separate reserve/commit window.
+    fn reserve_bytes(&mut self, additional: u64, entry_total: u64, entry_limit: u64) -> Result<()> {
+        if entry_total > entry_limit {
             return Err(LauncherError::Instance(format!(
                 "Archive entry exceeds the safe extraction limit ({} bytes)",
                 entry_limit
             )));
         }
-        if self.total.saturating_add(entry_bytes) > self.total_limit {
+        if self.total.saturating_add(additional) > self.total_limit {
             return Err(LauncherError::Instance(
                 "Archive extraction exceeds the safe total limit".to_string(),
             ));
         }
+        self.total = self.total.saturating_add(additional);
         Ok(())
     }
 
-    fn reserve_file(&self) -> Result<()> {
+    fn release_bytes(&mut self, bytes: u64) {
+        self.total = self.total.saturating_sub(bytes);
+    }
+
+    fn reserve_file(&mut self) -> Result<()> {
         if self.files >= self.files_limit {
             return Err(LauncherError::Instance(format!(
                 "Archive extraction exceeds the safe file count limit ({})",
                 self.files_limit
             )));
         }
+        self.files = self.files.saturating_add(1);
         Ok(())
     }
 
-    fn commit(&mut self, bytes: u64) {
-        self.total = self.total.saturating_add(bytes);
-        self.files = self.files.saturating_add(1);
+    fn release_file(&mut self) {
+        self.files = self.files.saturating_sub(1);
     }
 }
 
@@ -381,11 +397,16 @@ impl ExtractResources {
 /// shared resource counters. Layered overrides create a fresh layer (empty
 /// `paths`) with `layer()`, so a base/client overlap is allowed while the
 /// global byte/file/path limits still apply to the sum of both layers.
+///
+/// The operation budget can be shared directly across concurrent workers
+/// (`ExtractBudget` is `Send + Sync`): byte/file counters are mutated under
+/// one mutex atomically with their limit checks, and each path-claim registry
+/// has its own mutex so duplicate destination detection is race-free.
 #[derive(Debug)]
 pub(crate) struct ExtractBudget {
     resources: Arc<Mutex<ExtractResources>>,
     entry_limit: u64,
-    paths: HashSet<String>,
+    paths: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ExtractBudget {
@@ -419,7 +440,7 @@ impl ExtractBudget {
                 path_bytes_limit,
             })),
             entry_limit,
-            paths: HashSet::new(),
+            paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -428,7 +449,7 @@ impl ExtractBudget {
         Self {
             resources: Arc::clone(&self.resources),
             entry_limit: self.entry_limit,
-            paths: HashSet::new(),
+            paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -438,7 +459,7 @@ impl ExtractBudget {
         Self {
             resources: Arc::clone(&self.resources),
             entry_limit,
-            paths: HashSet::new(),
+            paths: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -449,10 +470,15 @@ impl ExtractBudget {
     /// such as files listed in an mrpack index, while remaining independent of
     /// each other so a client override may legitimately replace a base file.
     pub(crate) fn layer_with_existing_claims(&self) -> Self {
+        let existing = self
+            .paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         Self {
             resources: Arc::clone(&self.resources),
             entry_limit: self.entry_limit,
-            paths: self.paths.clone(),
+            paths: Arc::new(Mutex::new(existing)),
         }
     }
 
@@ -462,7 +488,13 @@ impl ExtractBudget {
         })
     }
 
-    pub(crate) fn claim_path(&mut self, relative: &str) -> Result<()> {
+    fn paths(&self) -> Result<std::sync::MutexGuard<'_, HashSet<String>>> {
+        self.paths
+            .lock()
+            .map_err(|_| LauncherError::Instance("Archive extraction path lock failed".to_string()))
+    }
+
+    pub(crate) fn claim_path(&self, relative: &str) -> Result<()> {
         if relative.len() > MAX_EXTRACT_PATH_LEN {
             return Err(LauncherError::Instance(format!(
                 "Archive destination path is too long ({} bytes, limit {})",
@@ -475,13 +507,12 @@ impl ExtractBudget {
                 "Invalid or empty archive destination path: {relative}"
             ))
         })?;
-        if self.paths.contains(&key)
-            || self
-                .paths
+        let mut paths = self.paths()?;
+        if paths.contains(&key)
+            || paths
                 .iter()
                 .any(|path| key.starts_with(&format!("{path}/")))
-            || self
-                .paths
+            || paths
                 .iter()
                 .any(|path| path.starts_with(&format!("{key}/")))
         {
@@ -501,7 +532,7 @@ impl ExtractBudget {
         }
         resources.path_bytes = next_path_bytes;
         drop(resources);
-        self.paths.insert(key);
+        paths.insert(key);
         Ok(())
     }
 
@@ -509,22 +540,37 @@ impl ExtractBudget {
         self.resources()?.reserve_file()
     }
 
-    fn reserve_bytes(&self, entry_bytes: u64) -> Result<()> {
-        self.resources()?
-            .reserve_bytes(entry_bytes, self.entry_limit)
+    fn release_file(&self) {
+        if let Ok(mut resources) = self.resources.lock() {
+            resources.release_file();
+        }
     }
 
-    fn commit(&mut self, bytes: u64) {
+    fn reserve_bytes_for_entry(&self, additional: u64, entry_total: u64) -> Result<()> {
+        self.resources()?
+            .reserve_bytes(additional, entry_total, self.entry_limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_bytes(&self, entry_bytes: u64) -> Result<()> {
+        self.reserve_bytes_for_entry(entry_bytes, entry_bytes)
+    }
+
+    fn release_bytes(&self, bytes: u64) {
         if let Ok(mut resources) = self.resources.lock() {
-            resources.commit(bytes);
+            resources.release_bytes(bytes);
         }
     }
 
     /// Account for a non-streamed payload (embedded pack content) as one file.
-    pub(crate) fn consume_bytes(&mut self, bytes: u64) -> Result<()> {
+    /// Both counters are reserved atomically before the payload is retained;
+    /// a rejected byte limit releases the file reservation again.
+    pub(crate) fn consume_bytes(&self, bytes: u64) -> Result<()> {
         self.reserve_file()?;
-        self.reserve_bytes(bytes)?;
-        self.commit(bytes);
+        if let Err(error) = self.reserve_bytes_for_entry(bytes, bytes) {
+            self.release_file();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -549,19 +595,23 @@ fn extraction_temp_path(target: &Path) -> PathBuf {
 
 #[cfg(test)]
 pub(crate) fn write_extracted(base: &Path, entry_name: &str, reader: &mut dyn Read) -> Result<()> {
-    let mut budget = ExtractBudget::new();
-    write_extracted_budgeted(base, entry_name, reader, &mut budget)
+    let budget = ExtractBudget::new();
+    write_extracted_budgeted(base, entry_name, reader, &budget)
 }
 
 /// Stream one entry to disk with actual-byte limits and a destination
 /// collision guard. The file is written to a sibling temp path and renamed
 /// only after the entire entry passed the budget, so a rejected entry never
 /// leaves a partial file in the instance.
+///
+/// Bytes and the file-count slot are reserved atomically before/while writing
+/// and rolled back together on any failure, so concurrent extraction workers
+/// sharing this budget cannot overshoot its limits or leak counts.
 pub(crate) fn write_extracted_budgeted(
     base: &Path,
     entry_name: &str,
     reader: &mut dyn Read,
-    budget: &mut ExtractBudget,
+    budget: &ExtractBudget,
 ) -> Result<()> {
     check_safe_relative(entry_name)?;
     let target = base.join(entry_name);
@@ -574,7 +624,6 @@ pub(crate) fn write_extracted_budgeted(
         )));
     }
     budget.claim_path(entry_name)?;
-    budget.reserve_file()?;
     ensure_no_reparse_points(base, &target)?;
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -582,8 +631,10 @@ pub(crate) fn write_extracted_budgeted(
     // Re-check after directory creation: a component could have appeared as a
     // junction between the first check and `create_dir_all`.
     ensure_no_reparse_points(base, &target)?;
+    budget.reserve_file()?;
     let temp = extraction_temp_path(&target);
     let mut written = 0u64;
+    let mut reserved = 0u64;
     let result = (|| -> Result<()> {
         let file = std::fs::File::create(&temp)?;
         let mut out = std::io::BufWriter::new(file);
@@ -594,7 +645,9 @@ pub(crate) fn write_extracted_budgeted(
                 break;
             }
             written = written.saturating_add(read as u64);
-            budget.reserve_bytes(written)?;
+            let additional = written.saturating_sub(reserved);
+            budget.reserve_bytes_for_entry(additional, written)?;
+            reserved = written;
             out.write_all(&buffer[..read])?;
         }
         out.flush()?;
@@ -602,11 +655,12 @@ pub(crate) fn write_extracted_budgeted(
         std::fs::rename(&temp, &target)?;
         Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = result {
+        budget.release_bytes(reserved);
+        budget.release_file();
         let _ = std::fs::remove_file(&temp);
-        return result;
+        return Err(error);
     }
-    budget.commit(written);
     Ok(())
 }
 
@@ -728,18 +782,19 @@ pub(crate) fn write_override_sidecar(mc_dir: &Path, relative: &str, provider: &s
 
 /// Extract every entry of a zip archive into `dest`, rejecting zip-slip paths.
 pub(crate) fn extract_zip_to_dir(zip_path: &Path, dest: &Path) -> Result<()> {
-    let mut budget = ExtractBudget::new();
-    extract_zip_to_dir_budgeted(zip_path, dest, &mut budget)
+    let budget = ExtractBudget::new();
+    extract_zip_to_dir_budgeted(zip_path, dest, &budget)
 }
 
 /// Extract every entry into `dest` using the caller's shared budget/layer.
 pub(crate) fn extract_zip_to_dir_budgeted(
     zip_path: &Path,
     dest: &Path,
-    budget: &mut ExtractBudget,
+    budget: &ExtractBudget,
 ) -> Result<()> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
+    check_archive_duplicate_names(&archive)?;
     check_archive_entry_count(archive.len())?;
     for i in 0..archive.len() {
         let mut entry = archive
@@ -1435,24 +1490,89 @@ pub(crate) fn curseforge_overrides_prefix(manifest: &serde_json::Value) -> Resul
     Ok(format!("{}/", normalised))
 }
 
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for one ZIP entry that is read into memory as text metadata
+/// (`instance.cfg`, `mmc-pack.json`, CurseForge `manifest.json`, Modrinth
+/// `modrinth.index.json`). Real manifests are far below this even for very
+/// large packs; the cap only rejects hostile/overnight metadata.
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
-fn read_zip_entry_text<R: Read + ?Sized>(
-    entry: &mut zip::read::ZipFile<'_, R>,
+/// Reject archives whose parsed central directory contains duplicate names.
+///
+/// `zip::ZipArchive::new` reads the central directory and stores entries in
+/// a name-keyed map, so duplicate names would silently collapse to one entry
+/// (the later record wins) and could make detection/extraction disagree with
+/// other ZIP readers. `has_duplicate_names()` exposes that condition from the
+/// zip crate itself. This deliberately does not hand-parse raw ZIP local
+/// file headers: `ZipArchive::new` ignores local headers, so an archive that
+/// hides extra data from its central directory is outside what this check can
+/// see; all entry names/paths are still validated individually and extraction
+/// budgets bound the bytes actually produced.
+pub(crate) fn check_archive_duplicate_names<R: Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+) -> Result<()> {
+    if archive.has_duplicate_names() {
+        return Err(LauncherError::Instance(
+            "Archive contains duplicate entry names in its central directory".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_limited_text<R: Read>(
+    reader: R,
+    declared_size: u64,
     limit: u64,
-) -> Option<String> {
-    if entry.size() > limit {
-        return None;
+) -> std::result::Result<String, String> {
+    // Trust nothing about the declared size: reject early when it already
+    // exceeds the cap, then enforce the cap on the bytes actually read.
+    if declared_size > limit {
+        return Err(format!(
+            "entry declares {declared_size} bytes, limit is {limit}"
+        ));
     }
     let mut text = String::new();
-    (&mut *entry)
+    reader
         .take(limit + 1)
         .read_to_string(&mut text)
-        .ok()?;
+        .map_err(|e| format!("cannot read entry: {e}"))?;
     if text.len() as u64 > limit {
-        return None;
+        return Err(format!("entry content exceeds the {limit} byte limit"));
     }
-    Some(text)
+    Ok(text)
+}
+
+/// Read one ZIP entry as UTF-8 text with a hard byte cap. Both the declared
+/// uncompressed size and the actual decompressed size are checked, so a
+/// forged central directory cannot bypass the limit.
+pub(crate) fn read_zip_entry_text<R: Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    limit: u64,
+) -> std::result::Result<String, String> {
+    let declared_size = entry.size();
+    read_limited_text(&mut *entry, declared_size, limit)
+}
+
+/// Read one named ZIP entry as UTF-8 text with a clear, contextual error.
+/// Used by probe/import paths that must not turn a bounded-read failure into
+/// an empty/default manifest.
+fn read_manifest_entry<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    entry_name: &str,
+    limit: u64,
+    label: &str,
+) -> Result<Option<String>> {
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| LauncherError::Instance(format!("Cannot open {label} in archive: {e}")))?;
+        if entry.name().ok().as_deref() != Some(entry_name) {
+            continue;
+        }
+        let text = read_zip_entry_text(&mut entry, limit)
+            .map_err(|e| LauncherError::Instance(format!("Cannot read {label}: {e}")))?;
+        return Ok(Some(text));
+    }
+    Ok(None)
 }
 
 /// Detect modpack format from a zip file by peeking at known manifest files.
@@ -1463,6 +1583,7 @@ pub fn probe_modpack(path: &str) -> Result<ModpackMetadata> {
         .map_err(|e| LauncherError::Instance(format!("Cannot read file: {}", e)))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| LauncherError::Instance(format!("Invalid archive: {}", e)))?;
+    check_archive_duplicate_names(&archive)?;
     check_archive_entry_count(archive.len())?;
 
     let names: Vec<String> = (0..archive.len())
@@ -1476,15 +1597,15 @@ pub fn probe_modpack(path: &str) -> Result<ModpackMetadata> {
 
     // Check Prism/MultiMC
     if names.iter().any(|n| n == "instance.cfg") {
-        let mut cfg = String::new();
-        for i in 0..archive.len() {
-            if let Ok(mut entry) = archive.by_index(i) {
-                if entry.name().ok().as_deref() == Some("instance.cfg") {
-                    cfg = read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-                    break;
-                }
-            }
-        }
+        let cfg = read_manifest_entry(
+            &mut archive,
+            "instance.cfg",
+            MAX_MANIFEST_BYTES,
+            "instance.cfg",
+        )?
+        .ok_or_else(|| {
+            LauncherError::Instance("Prism archive is missing instance.cfg".to_string())
+        })?;
         let name = cfg
             .lines()
             .find_map(|l| l.trim().strip_prefix("name="))
@@ -1502,16 +1623,15 @@ pub fn probe_modpack(path: &str) -> Result<ModpackMetadata> {
 
     // Check Modrinth .mrpack
     if names.iter().any(|n| n == "modrinth.index.json") {
-        let mut index_str = String::new();
-        for i in 0..archive.len() {
-            if let Ok(mut entry) = archive.by_index(i) {
-                if entry.name().ok().as_deref() == Some("modrinth.index.json") {
-                    index_str =
-                        read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-                    break;
-                }
-            }
-        }
+        let index_str = read_manifest_entry(
+            &mut archive,
+            "modrinth.index.json",
+            MAX_MANIFEST_BYTES,
+            "modrinth.index.json",
+        )?
+        .ok_or_else(|| {
+            LauncherError::Instance("Modrinth archive is missing modrinth.index.json".to_string())
+        })?;
         if let Ok(index) = serde_json::from_str::<serde_json::Value>(&index_str) {
             let name = index["name"].as_str().unwrap_or("imported").to_string();
             let summary = index["summary"].as_str().map(|s| s.to_string());
@@ -1535,16 +1655,15 @@ pub fn probe_modpack(path: &str) -> Result<ModpackMetadata> {
 
     // Check CurseForge / FTB (manifest.json with minecraft block)
     if names.iter().any(|n| n == "manifest.json") {
-        let mut manifest_str = String::new();
-        for i in 0..archive.len() {
-            if let Ok(mut entry) = archive.by_index(i) {
-                if entry.name().ok().as_deref() == Some("manifest.json") {
-                    manifest_str =
-                        read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-                    break;
-                }
-            }
-        }
+        let manifest_str = read_manifest_entry(
+            &mut archive,
+            "manifest.json",
+            MAX_MANIFEST_BYTES,
+            "manifest.json",
+        )?
+        .ok_or_else(|| {
+            LauncherError::Instance("CurseForge archive is missing manifest.json".to_string())
+        })?;
         if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_str) {
             let name = manifest["name"].as_str().unwrap_or("imported").to_string();
             let summary = manifest["overrides"].as_str().map(|s| s.to_string());
@@ -1573,16 +1692,15 @@ pub fn probe_modpack(path: &str) -> Result<ModpackMetadata> {
 
     // Check ATLauncher (instance.json with "@library" / components)
     if names.iter().any(|n| n == "instance.json") {
-        let mut inst_str = String::new();
-        for i in 0..archive.len() {
-            if let Ok(mut entry) = archive.by_index(i) {
-                if entry.name().ok().as_deref() == Some("instance.json") {
-                    inst_str =
-                        read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-                    break;
-                }
-            }
-        }
+        let inst_str = read_manifest_entry(
+            &mut archive,
+            "instance.json",
+            MAX_MANIFEST_BYTES,
+            "instance.json",
+        )?
+        .ok_or_else(|| {
+            LauncherError::Instance("ATLauncher archive is missing instance.json".to_string())
+        })?;
         if let Ok(inst) = serde_json::from_str::<serde_json::Value>(&inst_str) {
             let name = inst["name"].as_str().unwrap_or("imported").to_string();
             let mc = inst["minecraftVersion"].as_str().or_else(|| {
@@ -1706,6 +1824,39 @@ pub async fn import_modpack(
     Ok(outcome)
 }
 
+/// Sniff the pack format from entry names, enforcing the archive entry limit
+/// before collecting/iterating them.
+fn detect_modpack_format(path: &str) -> Result<ModpackFormat> {
+    detect_modpack_format_with_limit(path, MAX_ARCHIVE_ENTRIES)
+}
+
+fn detect_modpack_format_with_limit(path: &str, entry_limit: usize) -> Result<ModpackFormat> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    check_archive_duplicate_names(&archive)?;
+    check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
+        })
+        .collect();
+    if names.iter().any(|n| n == "instance.cfg") {
+        Ok(ModpackFormat::Prism)
+    } else if names.iter().any(|n| n == "modrinth.index.json") {
+        Ok(ModpackFormat::Modrinth)
+    } else if names.iter().any(|n| n == "manifest.json") {
+        Ok(ModpackFormat::CurseForge)
+    } else if names.iter().any(|n| n == "instance.json") {
+        Ok(ModpackFormat::ATLauncher)
+    } else {
+        Err(LauncherError::Instance(
+            "Unrecognized modpack format. Supported: Prism/MultiMC (.zip), Modrinth (.mrpack), CurseForge/FTB (.zip), ATLauncher (.zip)".to_string()
+        ))
+    }
+}
+
 /// Import a pack and keep the name/directory reservation alive. Command
 /// callers use this variant so post-import preparation (loader, assets, pack
 /// lock) cannot race a rename/delete and a failure still removes only the
@@ -1728,30 +1879,7 @@ pub(crate) async fn import_modpack_reserved<'a>(
     // Sniff the archive format cheaply (one pass over the entry names). The
     // archive is file-backed, so no full copy of the pack is held in memory;
     // the format-specific importer below re-opens the file from disk itself.
-    let format = {
-        let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-        let names: Vec<String> = (0..archive.len())
-            .filter_map(|i| {
-                archive
-                    .by_index(i)
-                    .ok()
-                    .and_then(|entry| entry.name().ok().map(|name| name.into_owned()))
-            })
-            .collect();
-        if names.iter().any(|n| n == "instance.cfg") {
-            ModpackFormat::Prism
-        } else if names.iter().any(|n| n == "modrinth.index.json") {
-            ModpackFormat::Modrinth
-        } else if names.iter().any(|n| n == "manifest.json") {
-            ModpackFormat::CurseForge
-        } else if names.iter().any(|n| n == "instance.json") {
-            ModpackFormat::ATLauncher
-        } else {
-            return Err(LauncherError::Instance(
-                "Unrecognized modpack format. Supported: Prism/MultiMC (.zip), Modrinth (.mrpack), CurseForge/FTB (.zip), ATLauncher (.zip)".to_string()
-            ));
-        }
-    };
+    let format = detect_modpack_format(path)?;
 
     let (outcome, reservation) = match format {
         ModpackFormat::Prism => {
@@ -2881,10 +3009,11 @@ fn extract_mrpack_layers(
 ) -> Result<MrpackLayers> {
     let mut extracted_any = false;
     let mut embedded: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut embedded_budget = operation_budget.layer_with_entry_limit(MAX_EMBEDDED_BYTES);
-    let mut server_override_budget = operation_budget.layer();
-    let mut client_override_budget = operation_budget.layer();
+    let embedded_budget = operation_budget.layer_with_entry_limit(MAX_EMBEDDED_BYTES);
+    let server_override_budget = operation_budget.layer();
+    let client_override_budget = operation_budget.layer();
     let mut override_keys: HashSet<String> = HashSet::new();
+    check_archive_duplicate_names(archive)?;
     check_archive_entry_count(archive.len())?;
 
     for client_layer in [false, true] {
@@ -2917,9 +3046,9 @@ fn extract_mrpack_layers(
                     std::fs::create_dir_all(mc_dir.join(relative))?;
                 } else {
                     let budget = if client_layer {
-                        &mut client_override_budget
+                        &client_override_budget
                     } else {
-                        &mut server_override_budget
+                        &server_override_budget
                     };
                     write_extracted_budgeted(mc_dir, relative, &mut entry, budget)?;
                     write_override_sidecar(mc_dir, relative, "modrinth");
@@ -2973,26 +3102,17 @@ pub(crate) async fn import_mrpack(
 
     // File-backed archive: the pack is not buffered in memory.
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    check_archive_duplicate_names(&archive)?;
     check_archive_entry_count(archive.len())?;
 
     // Read index
-    let mut index_str = String::new();
-    let mut found = false;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| LauncherError::Instance(e.to_string()))?;
-        if entry.name().ok().as_deref() == Some("modrinth.index.json") {
-            index_str = read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return Err(LauncherError::Instance(
-            "Missing modrinth.index.json".to_string(),
-        ));
-    }
+    let index_str = read_manifest_entry(
+        &mut archive,
+        "modrinth.index.json",
+        MAX_MANIFEST_BYTES,
+        "modrinth.index.json",
+    )?
+    .ok_or_else(|| LauncherError::Instance("Missing modrinth.index.json".to_string()))?;
     let index: serde_json::Value = serde_json::from_str(&index_str)?;
     let mc_version = index["dependencies"]["minecraft"]
         .as_str()
@@ -3327,7 +3447,7 @@ pub(crate) async fn install_curseforge_file(
     // (or another manifest entry) must be reported, not silently overwrite it.
     if let Some(claims) = claims {
         let rel = format!("{}/{}", class.folder(), cf_file.file_name);
-        let mut guard = claims.lock().map_err(|_| {
+        let guard = claims.lock().map_err(|_| {
             (
                 display.clone(),
                 "Destination registry lock failed".to_string(),
@@ -3483,24 +3603,17 @@ pub(crate) async fn import_curseforge_pack(
 
     // File-backed archive: the pack is not buffered in memory.
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    check_archive_duplicate_names(&archive)?;
     check_archive_entry_count(archive.len())?;
 
     // Read manifest
-    let mut manifest_str = String::new();
-    let mut found = false;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| LauncherError::Instance(e.to_string()))?;
-        if entry.name().ok().as_deref() == Some("manifest.json") {
-            manifest_str = read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return Err(LauncherError::Instance("Missing manifest.json".to_string()));
-    }
+    let manifest_str = read_manifest_entry(
+        &mut archive,
+        "manifest.json",
+        MAX_MANIFEST_BYTES,
+        "manifest.json",
+    )?
+    .ok_or_else(|| LauncherError::Instance("Missing manifest.json".to_string()))?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest_str)?;
     let mc_version = manifest["minecraft"]["version"]
         .as_str()
@@ -3545,7 +3658,7 @@ pub(crate) async fn import_curseforge_pack(
     let overrides_prefix = curseforge_overrides_prefix(&manifest)?;
 
     // Extract overrides/ with path traversal protection
-    let mut extract_budget = ExtractBudget::new();
+    let extract_budget = ExtractBudget::new();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -3565,7 +3678,7 @@ pub(crate) async fn import_curseforge_pack(
             if entry.is_dir() {
                 std::fs::create_dir_all(mc_dir.join(relative))?;
             } else {
-                write_extracted_budgeted(&mc_dir, relative, &mut entry, &mut extract_budget)?;
+                write_extracted_budgeted(&mc_dir, relative, &mut entry, &extract_budget)?;
                 write_override_sidecar(&mc_dir, relative, "curseforge");
             }
         }
@@ -4049,9 +4162,10 @@ pub(crate) fn atl_extract_mod_archive(
     spec: &AtlModSpec,
     staging: &Path,
     mc_dir: &Path,
-    final_budget: &mut ExtractBudget,
+    final_budget: &ExtractBudget,
 ) -> Result<()> {
     let mut nested = zip::ZipArchive::new(std::fs::File::open(source)?)?;
+    check_archive_duplicate_names(&nested)?;
     check_archive_entry_count(nested.len())?;
     let (destination_prefix, folder): (&str, Vec<String>) = match spec.kind {
         AtlModKind::Extract => {
@@ -4135,42 +4249,36 @@ fn import_atlauncher_pack(
 ) -> Result<Instance> {
     // File-backed archive: the pack is not buffered in memory.
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    check_archive_duplicate_names(&archive)?;
     check_archive_entry_count(archive.len())?;
 
-    // Read instance.json for metadata
-    let mut inst_str = String::new();
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| LauncherError::Instance(e.to_string()))?;
-        if entry.name().ok().as_deref() == Some("instance.json") {
-            inst_str = read_zip_entry_text(&mut entry, MAX_MANIFEST_BYTES).unwrap_or_default();
-            break;
-        }
-    }
-
-    let mut mod_specs = Vec::new();
-    let (mc_version, loader, loader_version);
-    if let Ok(inst) = serde_json::from_str::<serde_json::Value>(&inst_str) {
-        mod_specs = atl_mod_specs(&inst);
-        mc_version = inst["minecraftVersion"]
-            .as_str()
-            .or_else(|| {
-                inst["component"]
-                    .as_array()
-                    .and_then(|c| c.iter().find(|x| x["type"] == "minecraft"))
-                    .and_then(|x| x["version"].as_str())
-            })
-            .unwrap_or("1.20.1")
-            .to_string();
-        let detected = atl_loader_from_instance_json(&inst, &mc_version);
-        loader = detected.0;
-        loader_version = detected.1;
-    } else {
-        mc_version = "1.20.1".to_string();
-        loader = LoaderType::Vanilla;
-        loader_version = None;
-    }
+    // Read instance.json for metadata. A bounded-read failure (oversized,
+    // invalid UTF-8, corrupt entry) is a clear import error; it must not
+    // silently fall back to a default 1.20.1 Vanilla instance.
+    let inst_str = read_manifest_entry(
+        &mut archive,
+        "instance.json",
+        MAX_MANIFEST_BYTES,
+        "instance.json",
+    )?
+    .ok_or_else(|| {
+        LauncherError::Instance("ATLauncher pack is missing instance.json".to_string())
+    })?;
+    let inst: serde_json::Value = serde_json::from_str(&inst_str).map_err(|error| {
+        LauncherError::Instance(format!("Invalid ATLauncher instance.json: {error}"))
+    })?;
+    let mod_specs = atl_mod_specs(&inst);
+    let mc_version = inst["minecraftVersion"]
+        .as_str()
+        .or_else(|| {
+            inst["component"]
+                .as_array()
+                .and_then(|c| c.iter().find(|x| x["type"] == "minecraft"))
+                .and_then(|x| x["version"].as_str())
+        })
+        .unwrap_or("1.20.1")
+        .to_string();
+    let (loader, loader_version) = atl_loader_from_instance_json(&inst, &mc_version);
 
     validate_import_versions(&mc_version, loader_version.as_deref())?;
 
@@ -4191,7 +4299,7 @@ fn import_atlauncher_pack(
     // Each nested archive has its own path-claim registry only where needed;
     // final destination paths all live in `final_budget` so conflicts between
     // archives and outer files are still rejected.
-    let mut final_budget = ExtractBudget::new();
+    let final_budget = ExtractBudget::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -4210,13 +4318,13 @@ fn import_atlauncher_pack(
                 // file itself is consumed.
                 let source = staging.join(format!("source-{i}.zip"));
                 atl_copy_entry_to_file(&mut entry, &source, MAX_EXTRACT_ENTRY_BYTES)?;
-                atl_extract_mod_archive(&source, spec, &staging, &mc_dir, &mut final_budget)?;
+                atl_extract_mod_archive(&source, spec, &staging, &mc_dir, &final_budget)?;
                 let _ = std::fs::remove_file(&source);
                 continue;
             }
         }
 
-        write_extracted_budgeted(&mc_dir, &entry_name, &mut entry, &mut final_budget)?;
+        write_extracted_budgeted(&mc_dir, &entry_name, &mut entry, &final_budget)?;
         write_override_sidecar(&mc_dir, &entry_name, "atlauncher");
     }
 
@@ -4346,6 +4454,47 @@ mod tests {
     }
 
     #[test]
+    fn limited_text_reader_rejects_declared_oversize_without_reading() {
+        struct PanicReader;
+        impl Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("an entry that declares an oversized payload must not be read");
+            }
+        }
+        let err = read_limited_text(PanicReader, 11, 10).unwrap_err();
+        assert!(err.contains("declares 11 bytes"), "got: {err}");
+    }
+
+    #[test]
+    fn limited_text_reader_enforces_actual_size_not_declared_size() {
+        // A forged archive can declare 0 bytes while the stream yields more.
+        let reader = std::io::Cursor::new(vec![b'a'; 11]);
+        let err = read_limited_text(reader, 0, 10).unwrap_err();
+        assert!(err.contains("exceeds the 10 byte limit"), "got: {err}");
+
+        let reader = std::io::Cursor::new(vec![b'a'; 10]);
+        let text = read_limited_text(reader, 0, 10).unwrap();
+        assert_eq!(text.len(), 10);
+    }
+
+    #[test]
+    fn limited_text_reader_reports_invalid_utf8() {
+        let reader = std::io::Cursor::new(vec![0xff, 0xfe]);
+        assert!(read_limited_text(reader, 2, 10).is_err());
+    }
+
+    #[test]
+    fn archive_entry_count_limit_matches_the_production_constant() {
+        assert!(
+            check_archive_entry_count_with_limit(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRIES).is_ok()
+        );
+        assert!(
+            check_archive_entry_count_with_limit(MAX_ARCHIVE_ENTRIES + 1, MAX_ARCHIVE_ENTRIES)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn safe_relative_rejects_absolute_and_drive_paths() {
         assert!(check_safe_relative("/etc/passwd").is_err());
         assert!(check_safe_relative("\\Windows\\system32").is_err());
@@ -4370,12 +4519,7 @@ mod tests {
         dir
     }
 
-    fn extract_bytes(
-        base: &Path,
-        budget: &mut ExtractBudget,
-        name: &str,
-        bytes: &[u8],
-    ) -> Result<()> {
+    fn extract_bytes(base: &Path, budget: &ExtractBudget, name: &str, bytes: &[u8]) -> Result<()> {
         write_extracted_budgeted(base, name, &mut std::io::Cursor::new(bytes), budget)
     }
 
@@ -4421,11 +4565,11 @@ mod tests {
     #[test]
     fn extraction_budget_counts_actual_bytes_and_rejects_over_total() {
         let dir = extraction_test_dir("total");
-        let mut budget = ExtractBudget::with_limits(10, 6);
-        extract_bytes(&dir, &mut budget, "mods/a.jar", &[1u8; 5]).unwrap();
-        extract_bytes(&dir, &mut budget, "mods/b.jar", &[2u8; 5]).unwrap();
+        let budget = ExtractBudget::with_limits(10, 6);
+        extract_bytes(&dir, &budget, "mods/a.jar", &[1u8; 5]).unwrap();
+        extract_bytes(&dir, &budget, "mods/b.jar", &[2u8; 5]).unwrap();
         assert_eq!(budget.total(), 10);
-        assert!(extract_bytes(&dir, &mut budget, "mods/c.jar", &[3u8; 1]).is_err());
+        assert!(extract_bytes(&dir, &budget, "mods/c.jar", &[3u8; 1]).is_err());
         assert!(dir.join("mods/a.jar").is_file());
         assert!(dir.join("mods/b.jar").is_file());
         assert!(!dir.join("mods/c.jar").exists());
@@ -4438,8 +4582,8 @@ mod tests {
         let target = dir.join("mods").join("foo.jar");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, b"old-content").unwrap();
-        let mut budget = ExtractBudget::with_limits(100, 5);
-        let error = extract_bytes(&dir, &mut budget, "mods/foo.jar", &[9u8; 6]).unwrap_err();
+        let budget = ExtractBudget::with_limits(100, 5);
+        let error = extract_bytes(&dir, &budget, "mods/foo.jar", &[9u8; 6]).unwrap_err();
         assert!(error.to_string().contains("limit"), "got: {error}");
         assert_eq!(std::fs::read(&target).unwrap(), b"old-content");
         assert!(
@@ -4452,9 +4596,9 @@ mod tests {
     #[test]
     fn extraction_rejects_case_insensitive_destination_collisions() {
         let dir = extraction_test_dir("case");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        extract_bytes(&dir, &mut budget, "mods/Foo.jar", b"first").unwrap();
-        let error = extract_bytes(&dir, &mut budget, "mods/foo.jar", b"second").unwrap_err();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        extract_bytes(&dir, &budget, "mods/Foo.jar", b"first").unwrap();
+        let error = extract_bytes(&dir, &budget, "mods/foo.jar", b"second").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
         assert_eq!(std::fs::read(dir.join("mods/Foo.jar")).unwrap(), b"first");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4463,12 +4607,12 @@ mod tests {
     #[test]
     fn override_prefixes_cannot_silently_overwrite_the_same_destination() {
         let dir = extraction_test_dir("prefix-collision");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
+        let budget = ExtractBudget::with_limits(1000, 1000);
         let first = extract_mrpack_override("overrides/mods/Foo.jar").expect("first override");
         let second =
             extract_mrpack_override("client-overrides/mods/foo.jar").expect("second override");
-        extract_bytes(&dir, &mut budget, first, b"first").unwrap();
-        let error = extract_bytes(&dir, &mut budget, second, b"second").unwrap_err();
+        extract_bytes(&dir, &budget, first, b"first").unwrap();
+        let error = extract_bytes(&dir, &budget, second, b"second").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
         assert_eq!(std::fs::read(dir.join("mods/Foo.jar")).unwrap(), b"first");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4477,10 +4621,10 @@ mod tests {
     #[test]
     fn index_and_override_paths_share_one_collision_registry() {
         let dir = extraction_test_dir("index-vs-override");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
+        let budget = ExtractBudget::with_limits(1000, 1000);
         // The override is extracted first; the MRPACK/CF index path is claimed
         // before downloads start, against the same registry.
-        extract_bytes(&dir, &mut budget, "mods/Foo.jar", b"override").unwrap();
+        extract_bytes(&dir, &budget, "mods/Foo.jar", b"override").unwrap();
         let error = budget.claim_path("mods/foo.jar").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
         assert_eq!(
@@ -4496,8 +4640,8 @@ mod tests {
         let target = dir.join("mods").join("foo.jar");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, b"old").unwrap();
-        let mut budget = ExtractBudget::with_limits(100, 100);
-        extract_bytes(&dir, &mut budget, "mods/foo.jar", b"new-content").unwrap();
+        let budget = ExtractBudget::with_limits(100, 100);
+        extract_bytes(&dir, &budget, "mods/foo.jar", b"new-content").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new-content");
         assert!(temp_extract_files(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4524,8 +4668,8 @@ mod tests {
             return;
         }
 
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        let error = extract_bytes(&base, &mut budget, "mods/example.jar", b"payload").unwrap_err();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        let error = extract_bytes(&base, &budget, "mods/example.jar", b"payload").unwrap_err();
         assert!(error.to_string().contains("reparse point"), "got: {error}");
         assert!(
             !outside.join("example.jar").exists(),
@@ -4550,8 +4694,8 @@ mod tests {
             return;
         }
 
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        extract_bytes(&dir, &mut budget, "mods/link.jar", b"new").unwrap();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        extract_bytes(&dir, &budget, "mods/link.jar", b"new").unwrap();
         assert_eq!(std::fs::read(&link).unwrap(), b"new");
         assert_eq!(
             std::fs::read(&original).unwrap(),
@@ -4597,11 +4741,11 @@ mod tests {
     #[test]
     fn extraction_collapses_dot_segments_and_windows_trailing_dots() {
         let dir = extraction_test_dir("dot-segments");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        extract_bytes(&dir, &mut budget, "mods/Foo.jar", b"first").unwrap();
-        let error = extract_bytes(&dir, &mut budget, "mods/./Foo.jar", b"second").unwrap_err();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        extract_bytes(&dir, &budget, "mods/Foo.jar", b"first").unwrap();
+        let error = extract_bytes(&dir, &budget, "mods/./Foo.jar", b"second").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
-        let error = extract_bytes(&dir, &mut budget, "mods/Foo.jar.", b"third").unwrap_err();
+        let error = extract_bytes(&dir, &budget, "mods/Foo.jar.", b"third").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
         assert_eq!(std::fs::read(dir.join("mods/Foo.jar")).unwrap(), b"first");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4610,9 +4754,9 @@ mod tests {
     #[test]
     fn extraction_rejects_duplicate_and_file_directory_conflicts() {
         let dir = extraction_test_dir("dir-conflict");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        extract_bytes(&dir, &mut budget, "mods/A", b"file").unwrap();
-        let error = extract_bytes(&dir, &mut budget, "mods/A/inner.txt", b"nested").unwrap_err();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        extract_bytes(&dir, &budget, "mods/A", b"file").unwrap();
+        let error = extract_bytes(&dir, &budget, "mods/A/inner.txt", b"nested").unwrap_err();
         assert!(error.to_string().contains("conflicting"), "got: {error}");
         assert_eq!(std::fs::read(dir.join("mods/A")).unwrap(), b"file");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4621,9 +4765,9 @@ mod tests {
     #[test]
     fn extraction_allows_independent_paths() {
         let dir = extraction_test_dir("independent");
-        let mut budget = ExtractBudget::with_limits(1000, 1000);
-        extract_bytes(&dir, &mut budget, "mods/a.jar", b"a").unwrap();
-        extract_bytes(&dir, &mut budget, "config/b.cfg", b"b").unwrap();
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        extract_bytes(&dir, &budget, "mods/a.jar", b"a").unwrap();
+        extract_bytes(&dir, &budget, "config/b.cfg", b"b").unwrap();
         assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"a");
         assert_eq!(std::fs::read(dir.join("config/b.cfg")).unwrap(), b"b");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4631,13 +4775,137 @@ mod tests {
 
     #[test]
     fn embedded_style_budget_uses_actual_bytes_not_declared_size() {
-        let mut budget = ExtractBudget::with_limits(10, 6);
+        let budget = ExtractBudget::with_limits(10, 6);
         budget.reserve_bytes(5).unwrap();
-        budget.commit(5);
         budget.reserve_bytes(5).unwrap();
-        budget.commit(5);
         assert!(budget.reserve_bytes(1).is_err());
+        assert_eq!(budget.total(), 10);
         assert!(ExtractBudget::with_limits(100, 5).reserve_bytes(6).is_err());
+    }
+
+    #[test]
+    fn extract_budget_reservations_are_atomic_under_shared_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        // Total-byte reservation: 8 workers each try to reserve 6 of a 10-byte
+        // budget at the same time; only one can win.
+        let bytes_budget = Arc::new(ExtractBudget::with_all_limits(10, 6, 100, 1000));
+        let barrier = Arc::new(Barrier::new(8));
+        let byte_wins = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let budget = Arc::clone(&bytes_budget);
+                let barrier = Arc::clone(&barrier);
+                let wins = Arc::clone(&byte_wins);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if budget.reserve_bytes(6).is_ok() {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(byte_wins.load(Ordering::SeqCst), 1);
+        assert_eq!(bytes_budget.total(), 6);
+
+        // File-count reservation: limit 3, 8 concurrent reservations -> 3.
+        let files_budget = Arc::new(ExtractBudget::with_all_limits(1000, 1000, 3, 1000));
+        let barrier = Arc::new(Barrier::new(8));
+        let file_wins = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let budget = Arc::clone(&files_budget);
+                let barrier = Arc::clone(&barrier);
+                let wins = Arc::clone(&file_wins);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if budget.reserve_file().is_ok() {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(file_wins.load(Ordering::SeqCst), 3);
+        assert_eq!(files_budget.files(), 3);
+
+        // Path claims: same destination claimed concurrently by 8 workers.
+        let claim_budget = Arc::new(ExtractBudget::with_limits(1000, 1000));
+        let barrier = Arc::new(Barrier::new(8));
+        let claim_wins = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let budget = Arc::clone(&claim_budget);
+                let barrier = Arc::clone(&barrier);
+                let wins = Arc::clone(&claim_wins);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if budget.claim_path("mods/same.jar").is_ok() {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(claim_wins.load(Ordering::SeqCst), 1);
+
+        // Path-metadata budget is updated atomically with the claim check:
+        // six 5-byte keys cost 6 bytes each, so a 12-byte limit admits 2.
+        let path_bytes_budget = Arc::new(ExtractBudget::with_all_limits(1000, 1000, 1000, 12));
+        let barrier = Arc::new(Barrier::new(8));
+        let path_wins = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let budget = Arc::clone(&path_bytes_budget);
+                let barrier = Arc::clone(&barrier);
+                let wins = Arc::clone(&path_wins);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if budget.claim_path(&format!("file{i}")).is_ok() {
+                        wins.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(path_wins.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_extraction_shares_total_and_rolls_back_failed_reservations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let base = extraction_test_dir("shared_extract");
+        let budget = Arc::new(ExtractBudget::with_limits(8, 8));
+        let barrier = Arc::new(Barrier::new(4));
+        let successes = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let dir = base.join(format!("worker-{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let budget = Arc::clone(&budget);
+                let barrier = Arc::clone(&barrier);
+                let successes = Arc::clone(&successes);
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result =
+                        extract_bytes(&dir, budget.as_ref(), &format!("mods/w{i}.jar"), &[7u8; 4]);
+                    if result.is_ok() {
+                        successes.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(successes.load(Ordering::SeqCst), 2, "4+4 fits twice in 8");
+        assert_eq!(budget.total(), 8);
+        assert_eq!(budget.files(), 2);
+        let written_files: usize = (0..4)
+            .filter(|i| base.join(format!("worker-{i}/mods/w{i}.jar")).is_file())
+            .count();
+        assert_eq!(written_files, 2);
+        for i in 0..4 {
+            assert!(temp_extract_files(&base.join(format!("worker-{i}"))).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn open_probe_zip(entries: &[(&str, &[u8])], name: &str) -> (PathBuf, std::fs::File) {
@@ -4762,8 +5030,8 @@ mod tests {
             &[("safe.txt", b"safe"), ("../escaped.txt", b"evil")],
         );
         let dest = layered_test_dir("traversal_extract");
-        let mut budget = ExtractBudget::with_limits(100, 100);
-        let error = extract_zip_to_dir_budgeted(&zip, &dest, &mut budget).unwrap_err();
+        let budget = ExtractBudget::with_limits(100, 100);
+        let error = extract_zip_to_dir_budgeted(&zip, &dest, &budget).unwrap_err();
         assert!(
             !error.to_string().is_empty(),
             "a traversal entry must produce a clean error"
@@ -4784,8 +5052,8 @@ mod tests {
             &[("mods/A.jar", b"one"), ("mods/./A.jar", b"two")],
         );
         let dest = layered_test_dir("duplicate_extract");
-        let mut budget = ExtractBudget::with_limits(100, 100);
-        let error = extract_zip_to_dir_budgeted(&zip, &dest, &mut budget).unwrap_err();
+        let budget = ExtractBudget::with_limits(100, 100);
+        let error = extract_zip_to_dir_budgeted(&zip, &dest, &budget).unwrap_err();
         assert!(
             error.to_string().contains("Duplicate or conflicting"),
             "got: {error}"
@@ -4817,7 +5085,7 @@ mod tests {
 
     #[test]
     fn path_metadata_limit_bounds_attacker_controlled_names() {
-        let mut budget = ExtractBudget::with_all_limits(1000, 1000, 1000, 8);
+        let budget = ExtractBudget::with_all_limits(1000, 1000, 1000, 8);
         let err = budget.claim_path("config/long-name.toml").unwrap_err();
         assert!(err.to_string().contains("path metadata"), "got: {err}");
     }
@@ -5450,6 +5718,258 @@ mod tests {
         path
     }
 
+    /// Build a valid one-entry zip, then duplicate its central-directory
+    /// record so the parsed archive has duplicate names (the zip writer
+    /// itself forbids creating them directly).
+    fn duplicate_central_directory_zip(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file(entry_name, opts).unwrap();
+        writer.write_all(data).unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == b"PK\x05\x06")
+            .expect("end of central directory");
+        let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+        assert_eq!(entries, 1);
+        let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+        let cd_offset =
+            u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        assert_eq!(cd_offset + cd_size, eocd);
+        let mut duplicate = bytes[..eocd].to_vec();
+        duplicate.extend_from_slice(&bytes[cd_offset..eocd]);
+        let mut eocd_record = bytes[eocd..].to_vec();
+        eocd_record[8..10].copy_from_slice(&2u16.to_le_bytes());
+        eocd_record[10..12].copy_from_slice(&2u16.to_le_bytes());
+        eocd_record[12..16].copy_from_slice(&((cd_size * 2) as u32).to_le_bytes());
+        eocd_record[16..20].copy_from_slice(&(cd_offset as u32).to_le_bytes());
+        duplicate.extend_from_slice(&eocd_record);
+        bytes = duplicate;
+        bytes
+    }
+
+    #[test]
+    fn duplicate_zip_entry_names_are_rejected() {
+        let zip = std::env::temp_dir().join(format!(
+            "vl_duplicate_names_{}_{}.zip",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(
+            &zip,
+            duplicate_central_directory_zip("instance.json", br#"{"name":"Pack"}"#),
+        )
+        .unwrap();
+        let err = probe_modpack(zip.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+        let err = detect_modpack_format(zip.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+
+        let dest = layered_test_dir("duplicate_names");
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        let err = extract_zip_to_dir_budgeted(&zip, &dest, &budget).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+        assert!(!dest.join("instance.json").exists());
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_file(&zip);
+    }
+
+    #[test]
+    fn bounded_manifest_read_errors_are_propagated_not_defaulted() {
+        for (name, entry) in [
+            ("prism_bad_utf8.zip", "instance.cfg"),
+            ("mrpack_bad_utf8.mrpack", "modrinth.index.json"),
+            ("cf_bad_utf8.zip", "manifest.json"),
+            ("atl_bad_utf8.zip", "instance.json"),
+        ] {
+            let zip = temp_probe_zip(name, &[(entry, &[0xff, 0xfe, 0x00])]);
+            let err = probe_modpack(zip.to_str().unwrap()).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains(entry), "{entry} error was not clear: {text}");
+            assert!(
+                text.contains("Cannot read"),
+                "{entry} bounded read error was swallowed: {text}"
+            );
+            let _ = std::fs::remove_file(&zip);
+        }
+
+        let oversized = "a".repeat(MAX_MANIFEST_BYTES as usize + 1);
+        let zip = temp_probe_zip(
+            "atl_oversized.zip",
+            &[("instance.json", oversized.as_bytes())],
+        );
+        let err = probe_modpack(zip.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("instance.json"), "got: {err}");
+        assert!(err.to_string().contains("limit"), "got: {err}");
+        let _ = std::fs::remove_file(&zip);
+    }
+
+    #[test]
+    fn atlauncher_import_reports_invalid_instance_json_and_keeps_optional_defaults() {
+        let dir = layered_test_dir("atl_bad_metadata");
+        let instances_dir = dir.join("instances");
+        std::fs::create_dir_all(&instances_dir).unwrap();
+        let zip = temp_probe_zip(
+            "atl_invalid_instance_json.zip",
+            &[("instance.json", &[0xff, 0xfe])],
+        );
+        let err =
+            import_atlauncher_pack(&instances_dir, zip.to_str().unwrap(), "Bad Meta").unwrap_err();
+        assert!(err.to_string().contains("instance.json"), "got: {err}");
+        assert!(!instances_dir.join("Bad Meta").exists());
+        let _ = std::fs::remove_file(&zip);
+
+        // Missing optional metadata fields still use their legitimate defaults.
+        let zip = temp_probe_zip(
+            "atl_minimal_instance_json.zip",
+            &[("instance.json", br#"{"name":"Minimal"}"#)],
+        );
+        let instance =
+            import_atlauncher_pack(&instances_dir, zip.to_str().unwrap(), "ATL Minimal").unwrap();
+        assert_eq!(instance.mc_version, "1.20.1");
+        assert_eq!(instance.loader, LoaderType::Vanilla);
+        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_atl_extracts_share_budget_and_destination_claims() {
+        use std::sync::Barrier;
+
+        let dir = layered_test_dir("atl_concurrent_budget");
+        let mc_dir = dir.join("mc");
+        std::fs::create_dir_all(&mc_dir).unwrap();
+        let staging_a = dir.join("stage-a");
+        let staging_b = dir.join("stage-b");
+        std::fs::create_dir_all(&staging_a).unwrap();
+        std::fs::create_dir_all(&staging_b).unwrap();
+        let zip_a = temp_probe_zip(
+            &format!("atl_shared_a_{}.zip", uuid::Uuid::new_v4().simple()),
+            &[("payload/same.jar", b"aaaa")],
+        );
+        let zip_b = temp_probe_zip(
+            &format!("atl_shared_b_{}.zip", uuid::Uuid::new_v4().simple()),
+            &[("payload/same.jar", b"bbbb")],
+        );
+        let budget = ExtractBudget::with_limits(1000, 1000);
+        let spec = AtlModSpec {
+            names: vec!["extract.zip".into()],
+            kind: AtlModKind::Extract,
+            extract_to: Some("mods".into()),
+            extract_folder: Some("payload".into()),
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let zip_a_ref = zip_a.as_path();
+        let zip_b_ref = zip_b.as_path();
+        let spec_ref = &spec;
+        let staging_a_ref = staging_a.as_path();
+        let staging_b_ref = staging_b.as_path();
+        let mc_dir_ref = mc_dir.as_path();
+        let budget_ref = &budget;
+        let (result_a, result_b) = std::thread::scope(|scope| {
+            let barrier_a = Arc::clone(&barrier);
+            let barrier_b = Arc::clone(&barrier);
+            let handle_a = scope.spawn(move || {
+                barrier_a.wait();
+                atl_extract_mod_archive(zip_a_ref, spec_ref, staging_a_ref, mc_dir_ref, budget_ref)
+            });
+            let handle_b = scope.spawn(move || {
+                barrier_b.wait();
+                atl_extract_mod_archive(zip_b_ref, spec_ref, staging_b_ref, mc_dir_ref, budget_ref)
+            });
+            (handle_a.join().unwrap(), handle_b.join().unwrap())
+        });
+        let failures = [result_a.as_ref(), result_b.as_ref()]
+            .iter()
+            .filter(|result| result.is_err())
+            .count();
+        assert_eq!(
+            failures, 1,
+            "shared destination claim must reject one extract"
+        );
+        let error = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .unwrap()
+            .to_string();
+        assert!(error.contains("Duplicate or conflicting"), "got: {error}");
+        assert_eq!(budget.total(), 4);
+        assert_eq!(budget.files(), 1);
+        let published = mc_dir.join("mods/same.jar");
+        assert!(published.is_file());
+        let content = std::fs::read(&published).unwrap();
+        assert!(content == b"aaaa" || content == b"bbbb");
+
+        // Different paths still share the operation-wide total limit: 4+4
+        // bytes against a 5-byte total allows only one of them to publish.
+        let staging_c = dir.join("stage-c");
+        let staging_d = dir.join("stage-d");
+        std::fs::create_dir_all(&staging_c).unwrap();
+        std::fs::create_dir_all(&staging_d).unwrap();
+        let zip_c = temp_probe_zip(
+            &format!("atl_shared_c_{}.zip", uuid::Uuid::new_v4().simple()),
+            &[("payload/c.jar", b"cccc")],
+        );
+        let zip_d = temp_probe_zip(
+            &format!("atl_shared_d_{}.zip", uuid::Uuid::new_v4().simple()),
+            &[("payload/d.jar", b"dddd")],
+        );
+        let tight_budget = ExtractBudget::with_limits(5, 5);
+        let barrier = Arc::new(Barrier::new(2));
+        let zip_c_ref = zip_c.as_path();
+        let zip_d_ref = zip_d.as_path();
+        let staging_c_ref = staging_c.as_path();
+        let staging_d_ref = staging_d.as_path();
+        let tight_budget_ref = &tight_budget;
+        let (result_c, result_d) = std::thread::scope(|scope| {
+            let barrier_c = Arc::clone(&barrier);
+            let barrier_d = Arc::clone(&barrier);
+            let handle_c = scope.spawn(move || {
+                barrier_c.wait();
+                atl_extract_mod_archive(
+                    zip_c_ref,
+                    spec_ref,
+                    staging_c_ref,
+                    mc_dir_ref,
+                    tight_budget_ref,
+                )
+            });
+            let handle_d = scope.spawn(move || {
+                barrier_d.wait();
+                atl_extract_mod_archive(
+                    zip_d_ref,
+                    spec_ref,
+                    staging_d_ref,
+                    mc_dir_ref,
+                    tight_budget_ref,
+                )
+            });
+            (handle_c.join().unwrap(), handle_d.join().unwrap())
+        });
+        let failures = [result_c.as_ref(), result_d.as_ref()]
+            .iter()
+            .filter(|result| result.is_err())
+            .count();
+        assert_eq!(failures, 1, "shared total budget must reject one extract");
+        let error = result_c
+            .err()
+            .or_else(|| result_d.err())
+            .unwrap()
+            .to_string();
+        assert!(error.contains("total limit"), "got: {error}");
+        assert_eq!(tight_budget.total(), 4);
+        let c_published = mc_dir.join("mods/c.jar").is_file();
+        let d_published = mc_dir.join("mods/d.jar").is_file();
+        assert_ne!(c_published, d_published, "only one extract may publish");
+        for zip in [zip_a, zip_b, zip_c, zip_d] {
+            let _ = std::fs::remove_file(zip);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn probe_rejects_non_zip_bytes() {
         let p = std::env::temp_dir().join(format!("vl_probe_bad_{}.zip", std::process::id()));
@@ -5505,6 +6025,26 @@ mod tests {
         let meta = probe_modpack(p.to_str().unwrap()).unwrap();
         assert_eq!(meta.format, ModpackFormat::Prism);
         assert_eq!(meta.name, "My Prism Pack");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn import_format_detection_rejects_archives_over_entry_limit() {
+        let p = temp_probe_zip(
+            "format_entry_limit.zip",
+            &[
+                ("instance.cfg", b"name=Pack\n".as_slice()),
+                ("extra-a.txt", b"a".as_slice()),
+                ("extra-b.txt", b"b".as_slice()),
+            ],
+        );
+        let err = detect_modpack_format_with_limit(p.to_str().unwrap(), 2)
+            .expect_err("archive over the entry limit must be rejected");
+        assert!(err.to_string().contains("too many entries"), "got: {err}");
+        assert_eq!(
+            detect_modpack_format_with_limit(p.to_str().unwrap(), 3).unwrap(),
+            ModpackFormat::Prism
+        );
         let _ = std::fs::remove_file(&p);
     }
 

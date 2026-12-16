@@ -296,6 +296,11 @@ fn read_installer_entry_bytes(installer_path: &Path, relative_path: &str) -> Res
     })?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| LauncherError::ModLoader(format!("Invalid installer JAR: {e}")))?;
+    if archive.has_duplicate_names() {
+        return Err(LauncherError::ModLoader(
+            "Installer JAR contains duplicate entry names".to_string(),
+        ));
+    }
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -306,19 +311,28 @@ fn read_installer_entry_bytes(installer_path: &Path, relative_path: &str) -> Res
         if name != entry_name {
             continue;
         }
-        if entry.size() > MAX_EMBEDDED_LIBRARY_BYTES {
+        let declared_size = entry.size();
+        if declared_size > MAX_EMBEDDED_LIBRARY_BYTES {
             return Err(LauncherError::ModLoader(format!(
                 "Embedded installer entry is too large: {entry_name} ({} bytes)",
-                entry.size()
+                declared_size
             )));
         }
-        let mut payload = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut payload).map_err(|e| {
-            LauncherError::ModLoader(format!(
-                "Failed to read embedded installer entry {entry_name}: {e}"
-            ))
-        })?;
-        if payload.len() as u64 != entry.size() {
+        let mut payload = Vec::with_capacity(declared_size as usize);
+        (&mut entry)
+            .take(MAX_EMBEDDED_LIBRARY_BYTES.saturating_add(1))
+            .read_to_end(&mut payload)
+            .map_err(|e| {
+                LauncherError::ModLoader(format!(
+                    "Failed to read embedded installer entry {entry_name}: {e}"
+                ))
+            })?;
+        if payload.len() as u64 > MAX_EMBEDDED_LIBRARY_BYTES {
+            return Err(LauncherError::ModLoader(format!(
+                "Embedded installer entry is too large: {entry_name}"
+            )));
+        }
+        if payload.len() as u64 != declared_size {
             return Err(LauncherError::ModLoader(format!(
                 "Embedded installer entry has an unexpected size: {entry_name}"
             )));
@@ -826,20 +840,26 @@ pub(crate) fn resolve_artifact_ref(ref_str: &str, libraries_dir: &Path) -> PathB
     artifact_to_path(coord, libraries_dir, ext)
 }
 
-/// Read a text entry from inside a JAR (zip) archive.
+/// Upper bound for installer/JAR metadata text read into memory.
+pub(crate) const MAX_JAR_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a text entry from inside a JAR (zip) archive. The read is bounded on
+/// both declared and actual decompressed bytes; duplicate central-directory
+/// names are rejected as ambiguous.
 pub(crate) fn read_entry_from_jar<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> Option<String> {
+    if archive.has_duplicate_names() {
+        return None;
+    }
     for i in 0..archive.len() {
         if let Ok(mut entry) = archive.by_index(i) {
             let Some(entry_name) = entry.name().ok().map(|name| name.replace('\\', "/")) else {
                 continue;
             };
             if entry_name == name || entry_name.ends_with(&format!("/{}", name)) {
-                let mut content = String::new();
-                entry.read_to_string(&mut content).ok()?;
-                return Some(content);
+                return crate::import::read_zip_entry_text(&mut entry, MAX_JAR_METADATA_BYTES).ok();
             }
         }
     }
@@ -864,7 +884,14 @@ pub(crate) fn extract_entry_from_jar<R: Read + std::io::Seek>(
                 if let Ok(mut file) = std::fs::File::create(dest) {
                     use std::io::Write;
                     let mut buf = Vec::new();
-                    if entry.read_to_end(&mut buf).is_ok() && file.write_all(&buf).is_ok() {
+                    let read_ok = (&mut entry)
+                        .take(MAX_EMBEDDED_LIBRARY_BYTES.saturating_add(1))
+                        .read_to_end(&mut buf)
+                        .is_ok();
+                    if read_ok
+                        && buf.len() as u64 <= MAX_EMBEDDED_LIBRARY_BYTES
+                        && file.write_all(&buf).is_ok()
+                    {
                         return true;
                     }
                 }
@@ -2996,6 +3023,37 @@ mod tests {
                 artifact: Some(artifact(url, sha1)),
             }),
         }
+    }
+
+    #[test]
+    fn jar_metadata_reader_is_bounded_by_actual_content() {
+        let dir = test_dir("metadata_bound");
+        let jar = dir.join("installer.jar");
+        let file = std::fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("install_profile.json", options).unwrap();
+        let huge = format!(
+            "{{\"name\":\"huge\",\"pad\":\"{}\"}}",
+            "x".repeat(MAX_JAR_METADATA_BYTES as usize + 64)
+        );
+        zip.write_all(huge.as_bytes()).unwrap();
+        zip.start_file("small.json", options).unwrap();
+        zip.write_all(br#"{"ok":true}"#).unwrap();
+        zip.finish().unwrap();
+
+        let file = std::fs::File::open(&jar).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert!(
+            read_entry_from_jar(&mut archive, "install_profile.json").is_none(),
+            "oversized installer metadata must not be read unbounded"
+        );
+        assert_eq!(
+            read_entry_from_jar(&mut archive, "small.json").as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

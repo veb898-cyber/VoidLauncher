@@ -767,11 +767,15 @@ fn scan_content(
 /// `None` when the file is not a Fabric mod, declares no loader requirement,
 /// or cannot be read (corrupt archives are reported by `scan_content`).
 fn fabric_loader_dep(jar: &Path) -> Option<Vec<String>> {
+    const MAX_FABRIC_MOD_JSON_BYTES: u64 = 4 * 1024 * 1024;
     let file = std::fs::File::open(jar).ok()?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    if archive.has_duplicate_names() {
+        return None;
+    }
     let mut entry = archive.by_name("fabric.mod.json").ok()?;
-    let mut contents = String::new();
-    entry.read_to_string(&mut contents).ok()?;
+    let contents =
+        crate::import::read_zip_entry_text(&mut entry, MAX_FABRIC_MOD_JSON_BYTES).ok()?;
     let json: serde_json::Value = serde_json::from_str(&contents).ok()?;
     match json.get("depends")?.get("fabricloader")? {
         serde_json::Value::String(s) => Some(vec![s.clone()]),
@@ -2845,6 +2849,22 @@ mod tests {
         assert_eq!(version_satisfies("0.19.3", "~0.15"), None);
         assert_eq!(version_satisfies("0.19.3", "0.19.x"), None);
         assert_eq!(version_satisfies("0.19.3", ""), None);
+    }
+
+    #[test]
+    fn oversized_fabric_mod_json_is_rejected() {
+        let dir = temp_dir("loader_req_oversized");
+        let jar = dir.join("huge.jar");
+        let huge = format!(
+            "{{\"id\":\"huge\",\"flat\":\"{}\"}}",
+            "x".repeat(4 * 1024 * 1024 + 16)
+        );
+        write_fabric_mod_jar(&jar, &huge);
+        assert!(
+            fabric_loader_dep(&jar).is_none(),
+            "oversized fabric.mod.json must not be read unbounded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

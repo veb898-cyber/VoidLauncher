@@ -3,7 +3,6 @@ use super::{LoaderLibrary, LoaderProfile, LoaderVersionPage};
 use crate::error::{LauncherError, Result};
 use crate::versions::maven_to_path;
 use serde::Deserialize;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
@@ -385,22 +384,29 @@ async fn download_installer_inner(
 
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&*jar_bytes))
         .map_err(|e| LauncherError::ModLoader(format!("Invalid NeoForge installer JAR: {}", e)))?;
+    crate::import::check_archive_duplicate_names(&archive)
+        .map_err(|e| LauncherError::ModLoader(format!("Invalid NeoForge installer JAR: {e}")))?;
 
     let mut install_profile_str = String::new();
     let mut version_json_str = String::new();
     for i in 0..archive.len() {
         if let Ok(mut entry) = archive.by_index(i) {
-            if entry.name().ok().as_deref() == Some("install_profile.json") {
-                entry
-                    .read_to_string(&mut install_profile_str)
-                    .map_err(|e| {
-                        LauncherError::ModLoader(format!(
-                            "Failed to read install_profile.json: {}",
-                            e
-                        ))
-                    })?;
-            } else if entry.name().ok().as_deref() == Some("version.json") {
-                entry.read_to_string(&mut version_json_str).map_err(|e| {
+            let is_install_profile = entry.name().ok().as_deref() == Some("install_profile.json");
+            let is_version_json = entry.name().ok().as_deref() == Some("version.json");
+            if is_install_profile {
+                install_profile_str = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| {
+                    LauncherError::ModLoader(format!("Failed to read install_profile.json: {}", e))
+                })?;
+            } else if is_version_json {
+                version_json_str = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| {
                     LauncherError::ModLoader(format!("Failed to read version.json: {}", e))
                 })?;
             }
@@ -1077,6 +1083,31 @@ mod tests {
                 "BINPATCH": { "client": "/data/client.lzma" }
             }
         })
+    }
+
+    #[test]
+    fn install_profile_reader_rejects_oversized_metadata() {
+        let dir = temp_dir("oversized_install_profile");
+        let jar = dir.join("installer.jar");
+        let file = std::fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("install_profile.json", options).unwrap();
+        let huge = format!(
+            "{{\"name\":\"huge\",\"pad\":\"{}\"}}",
+            "x".repeat(crate::import::MAX_MANIFEST_BYTES as usize + 64)
+        );
+        zip.write_all(huge.as_bytes()).unwrap();
+        zip.finish().unwrap();
+
+        let error = read_install_profile_string(&jar).unwrap_err().to_string();
+        assert!(
+            error.contains("Failed to read install_profile.json") || error.contains("missing"),
+            "oversized installer metadata must fail clearly: {error}"
+        );
+        assert!(read_install_profile_from_installer(&jar).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// NeoForge 1.20.1 (the `net.neoforged:forge` fork) must use the MC-prefixed

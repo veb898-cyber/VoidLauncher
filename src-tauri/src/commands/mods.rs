@@ -649,14 +649,16 @@ fn read_pack_name_and_version(path: &std::path::Path) -> Option<(String, String)
     // Fallback to pack.mcmeta's explicit `pack.name` only. In Minecraft
     // `pack.description` is prose, not a title; using it here made the
     // Version column show a sentence instead of the pack name.
+    const MAX_PACK_MCMETA_BYTES: u64 = 1024 * 1024;
     if let Ok(file) = std::fs::File::open(path) {
         if let Ok(mut archive) = zip::ZipArchive::new(file) {
-            if let Ok(mcmeta_file) = archive.by_name("pack.mcmeta") {
-                let bytes: Vec<u8> = std::io::BufReader::new(mcmeta_file)
-                    .bytes()
-                    .filter_map(|b| b.ok())
-                    .collect();
-                if let Ok(content) = String::from_utf8(bytes) {
+            if archive.has_duplicate_names() {
+                return None;
+            }
+            if let Ok(mut mcmeta_file) = archive.by_name("pack.mcmeta") {
+                if let Ok(content) =
+                    crate::import::read_zip_entry_text(&mut mcmeta_file, MAX_PACK_MCMETA_BYTES)
+                {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
                         let (name, _) = instances::read_pack_meta_from_json(&json);
                         if let Some(name) = name {
@@ -1065,6 +1067,12 @@ fn inspect_pack_archive(
             format!("Invalid local archive {}: {error}", path.display()),
         )
     })?;
+    if archive.has_duplicate_names() {
+        return Err(LocalImportError::new(
+            "invalidArchive",
+            "The archive contains duplicate entry names",
+        ));
+    }
     if archive.len() > MAX_LOCAL_ARCHIVE_ENTRIES {
         return Err(LocalImportError::new(
             "archiveTooLarge",
@@ -1211,6 +1219,12 @@ fn write_normalized_archive(
             format!("Invalid local archive {}: {error}", source.display()),
         )
     })?;
+    if archive.has_duplicate_names() {
+        return Err(LocalImportError::new(
+            "invalidArchive",
+            "The archive contains duplicate entry names",
+        ));
+    }
     if archive.len() > MAX_LOCAL_ARCHIVE_ENTRIES {
         return Err(LocalImportError::new(
             "archiveTooLarge",
@@ -1383,6 +1397,12 @@ fn validate_mod_archive(path: &std::path::Path) -> Result<(), LocalImportError> 
             format!("Invalid JAR archive {}: {error}", path.display()),
         )
     })?;
+    if archive.has_duplicate_names() {
+        return Err(LocalImportError::new(
+            "invalidArchive",
+            "The JAR archive contains duplicate entry names",
+        ));
+    }
     if archive.is_empty() {
         return Err(LocalImportError::new(
             "emptyArchive",
@@ -1477,6 +1497,12 @@ fn validate_archive_entries_readable(path: &std::path::Path) -> Result<(), Local
             format!("Invalid local archive {}: {error}", path.display()),
         )
     })?;
+    if archive.has_duplicate_names() {
+        return Err(LocalImportError::new(
+            "invalidArchive",
+            "The archive contains duplicate entry names",
+        ));
+    }
     let mut total = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| {
@@ -4534,13 +4560,20 @@ fn read_nested_jar_meta<R: std::io::Read + std::io::Seek>(
             continue;
         };
         let size = file.size();
-        if size == 0 || size > MAX_NESTED_JAR_BYTES || size > *remaining_bytes {
+        let read_limit = MAX_NESTED_JAR_BYTES.min(*remaining_bytes);
+        if size == 0 || size > read_limit {
             complete = false;
             continue;
         }
-        *remaining_bytes -= size;
-        let mut bytes = Vec::with_capacity(size as usize);
-        if file.read_to_end(&mut bytes).is_err() {
+        // The central directory size is attacker-controlled: cap the actual
+        // decompressed stream too and account for what was really produced.
+        let mut bytes = Vec::with_capacity(size.min(read_limit) as usize);
+        let read_result = (&mut file)
+            .take(read_limit.saturating_add(1))
+            .read_to_end(&mut bytes);
+        let actual = bytes.len() as u64;
+        *remaining_bytes = remaining_bytes.saturating_sub(actual.min(read_limit));
+        if read_result.is_err() || actual == 0 || actual > read_limit {
             complete = false;
             continue;
         }
@@ -4549,6 +4582,10 @@ fn read_nested_jar_meta<R: std::io::Read + std::io::Seek>(
             complete = false;
             continue;
         };
+        if nested.has_duplicate_names() {
+            complete = false;
+            continue;
+        }
         let (meta, nested_complete) = read_mod_meta_archive_with_nested(
             &mut nested,
             depth + 1,
@@ -5813,6 +5850,9 @@ fn extract_icon_from_jar(
     let file = std::fs::File::open(path)?;
     let reader = std::io::BufReader::new(file);
     let mut archive = zip::ZipArchive::new(reader)?;
+    if archive.has_duplicate_names() {
+        return Ok(None);
+    }
 
     // Try to find icon in common locations
     let mut found_icon_name = None;
@@ -6703,6 +6743,35 @@ version="1.0.0"
         // description, when pack.mcmeta has no explicit pack.name.
         assert!(read_pack_name_and_version(&zip_path).is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_pack_mcmeta_is_rejected_without_unbounded_read() {
+        let dir = test_dir("pack-mcmeta-oversized");
+        let zip_path = dir.join("Huge.zip");
+        let huge = format!(
+            "{{\"pack\":{{\"name\":\"Huge\",\"description\":\"{}\"}}}}",
+            "x".repeat(1024 * 1024 + 64)
+        );
+        write_jar(&zip_path, &[("pack.mcmeta", huge.as_str())]);
+        assert!(
+            read_pack_name_and_version(&zip_path).is_none(),
+            "oversized pack.mcmeta must be rejected, not read unbounded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A normal small pack.mcmeta still supplies the explicit pack name.
+        let dir = test_dir("pack-mcmeta-small");
+        let zip_path = dir.join("Small.zip");
+        write_jar(
+            &zip_path,
+            &[("pack.mcmeta", "{\"pack\":{\"name\":\"Small Pack\"}}")],
+        );
+        assert_eq!(
+            read_pack_name_and_version(&zip_path),
+            Some(("Small Pack".to_string(), String::new()))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

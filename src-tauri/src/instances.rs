@@ -3090,10 +3090,23 @@ fn read_pack_icon_from_dir(path: &std::path::Path) -> Option<String> {
 }
 
 fn read_pack_icon_from_zip(path: &std::path::Path) -> Option<String> {
+    read_pack_icon_from_zip_with_limit(path, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+fn read_pack_icon_from_zip_with_limit(
+    path: &std::path::Path,
+    entry_limit: usize,
+) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let mut archive = zip::ZipArchive::new(reader).ok()?;
+    if archive.has_duplicate_names() {
+        return None;
+    }
     let total = archive.len();
+    if total > entry_limit {
+        return None;
+    }
 
     // Build a list of entry names first (avoids borrow conflicts)
     let entries: Vec<(String, bool)> = (0..total)
@@ -3289,12 +3302,22 @@ fn read_pack_meta_from_dir(path: &std::path::Path) -> (Option<String>, Option<St
 }
 
 fn read_pack_meta_from_zip(path: &std::path::Path) -> (Option<String>, Option<String>) {
+    read_pack_meta_from_zip_with_limit(path, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+fn read_pack_meta_from_zip_with_limit(
+    path: &std::path::Path,
+    entry_limit: usize,
+) -> (Option<String>, Option<String>) {
     let Ok(file) = std::fs::File::open(path) else {
         return (None, None);
     };
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return (None, None);
     };
+    if archive.has_duplicate_names() || archive.len() > entry_limit {
+        return (None, None);
+    }
     let Ok(mcmeta) = archive.by_name("pack.mcmeta") else {
         return (None, None);
     };
@@ -3668,8 +3691,19 @@ struct PrismPackMeta {
 /// Read `instance.cfg` (name) + `mmc-pack.json` (version/loader) in one pass.
 /// The archive stays file-backed; Prism packs can contain huge worlds.
 fn read_prism_pack_meta(zip_path: &Path) -> Result<PrismPackMeta> {
+    read_prism_pack_meta_with_entry_limit(zip_path, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+/// Entry-limit-parameterised form used by tests. Production callers go
+/// through [`read_prism_pack_meta`], which passes the real archive limit.
+fn read_prism_pack_meta_with_entry_limit(
+    zip_path: &Path,
+    entry_limit: usize,
+) -> Result<PrismPackMeta> {
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)
         .map_err(|e| LauncherError::Instance(format!("Invalid ZIP: {}", e)))?;
+    crate::import::check_archive_duplicate_names(&archive)?;
+    crate::import::check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
 
     let mut found = false;
     let mut pack_found = false;
@@ -3689,14 +3723,32 @@ fn read_prism_pack_meta(zip_path: &Path) -> Result<PrismPackMeta> {
                 entry_name
             )));
         }
+        // First matching entry wins: a duplicate `instance.cfg` must not
+        // append more metadata to the in-memory buffer.
         match entry_name.as_str() {
-            "instance.cfg" => {
+            "instance.cfg" if !found => {
                 found = true;
-                entry.read_to_string(&mut cfg_content).ok();
+                cfg_content = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| {
+                    LauncherError::Instance(format!(
+                        "Cannot read instance.cfg from Prism pack: {e}"
+                    ))
+                })?;
             }
-            "mmc-pack.json" => {
+            "mmc-pack.json" if !pack_found => {
                 pack_found = true;
-                entry.read_to_string(&mut pack_content).ok();
+                pack_content = crate::import::read_zip_entry_text(
+                    &mut entry,
+                    crate::import::MAX_MANIFEST_BYTES,
+                )
+                .map_err(|e| {
+                    LauncherError::Instance(format!(
+                        "Cannot read mmc-pack.json from Prism pack: {e}"
+                    ))
+                })?;
             }
             _ => {}
         }
@@ -3873,8 +3925,9 @@ fn import_prism_pack_into(
     {
         let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path)?)
             .map_err(|e| LauncherError::Instance(format!("Invalid ZIP: {}", e)))?;
+        crate::import::check_archive_duplicate_names(&archive)?;
         crate::import::check_archive_entry_count(archive.len())?;
-        let mut extract_budget = crate::import::ExtractBudget::new();
+        let extract_budget = crate::import::ExtractBudget::new();
 
         for i in 0..archive.len() {
             let mut entry = archive
@@ -3930,7 +3983,7 @@ fn import_prism_pack_into(
                 &target_dir,
                 &relative,
                 &mut entry,
-                &mut extract_budget,
+                &extract_budget,
             )?;
         }
     }
@@ -4799,11 +4852,26 @@ fn instance_backup_skip(name: &str) -> bool {
 /// rejected, and the final join must stay inside `dest`. A rejected entry
 /// fails the whole restore so a corrupt archive is never applied partially.
 fn extract_zip_to_dir(zip_path: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    extract_zip_to_dir_with_entry_limit(zip_path, dest, crate::import::MAX_ARCHIVE_ENTRIES)
+}
+
+/// Entry-limit-parameterised form used by tests. Production callers go
+/// through [`extract_zip_to_dir`], which passes the real archive limit.
+fn extract_zip_to_dir_with_entry_limit(
+    zip_path: &std::path::Path,
+    dest: &std::path::Path,
+    entry_limit: usize,
+) -> Result<()> {
     let file = std::fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| LauncherError::Instance(format!("Invalid backup archive: {}", e)))?;
+    crate::import::check_archive_duplicate_names(&archive)?;
+    // Reject oversized archives before creating the destination or staging
+    // any content. Directory entries are counted too, even though they are
+    // skipped before claiming an extraction slot below.
+    crate::import::check_archive_entry_count_with_limit(archive.len(), entry_limit)?;
     std::fs::create_dir_all(dest)?;
-    let mut extract_budget = crate::import::ExtractBudget::new();
+    let extract_budget = crate::import::ExtractBudget::new();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -4823,7 +4891,7 @@ fn extract_zip_to_dir(zip_path: &std::path::Path, dest: &std::path::Path) -> Res
                 name
             )));
         }
-        crate::import::write_extracted_budgeted(dest, &name, &mut entry, &mut extract_budget)?;
+        crate::import::write_extracted_budgeted(dest, &name, &mut entry, &extract_budget)?;
     }
     Ok(())
 }
@@ -5692,6 +5760,18 @@ version = '1.2.3'
         zip_w.finish().unwrap();
     }
 
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip_w = zip::ZipWriter::new(file);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            zip_w.start_file(*name, opts).unwrap();
+            zip_w.write_all(bytes).unwrap();
+        }
+        zip_w.finish().unwrap();
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "voidlauncher_prism_import_{}_{}",
@@ -6027,6 +6107,120 @@ version = 'hIibTfxn'
         assert_eq!(
             prism_pack_default_name(zip_path.to_str().unwrap()).unwrap(),
             "Test Pack"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prism_meta_reads_valid_metadata() {
+        let dir = temp_dir("prism_meta_valid");
+        let zip_path = dir.join("pack.zip");
+        build_prism_zip(&zip_path);
+        let meta = read_prism_pack_meta(&zip_path).unwrap();
+        assert_eq!(meta.pack_name, "Test Pack");
+        assert_eq!(meta.mc_version, "1.20.1");
+        assert_eq!(meta.loader, LoaderType::Fabric);
+        assert_eq!(meta.loader_version.as_deref(), Some("0.15.11"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prism_import_rejects_oversized_instance_cfg_before_creating_instance() {
+        let dir = temp_dir("prism_cfg_oversize");
+        let zip_path = dir.join("pack.zip");
+        let mmc =
+            br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#;
+        write_test_zip(
+            &zip_path,
+            &[
+                (
+                    "instance.cfg",
+                    &vec![b'A'; (crate::import::MAX_MANIFEST_BYTES as usize) + 1],
+                ),
+                ("mmc-pack.json", mmc),
+                ("minecraft/mods/test.jar", b"PK\x03\x04jar"),
+            ],
+        );
+
+        let instances_dir = dir.join("instances");
+        let err = import_prism_pack(
+            &instances_dir,
+            zip_path.to_str().unwrap(),
+            &crate::launch_state::LaunchRegistry::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("instance.cfg") && err.to_string().contains("limit"),
+            "got: {err}"
+        );
+        assert!(
+            !instances_dir.exists(),
+            "metadata rejection must happen before the instance directory is reserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prism_import_rejects_oversized_mmc_pack_json() {
+        let dir = temp_dir("prism_mmc_oversize");
+        let zip_path = dir.join("pack.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("instance.cfg", b"[General]\nname=Huge Pack\n"),
+                (
+                    "mmc-pack.json",
+                    &vec![b' '; (crate::import::MAX_MANIFEST_BYTES as usize) + 1],
+                ),
+            ],
+        );
+        let err = read_prism_pack_meta(&zip_path)
+            .err()
+            .expect("oversized mmc-pack.json must be rejected");
+        assert!(
+            err.to_string().contains("mmc-pack.json") && err.to_string().contains("limit"),
+            "got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prism_meta_rejects_archives_over_the_entry_limit() {
+        let dir = temp_dir("prism_entry_limit");
+        let zip_path = dir.join("pack.zip");
+        let mmc =
+            br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#;
+        write_test_zip(
+            &zip_path,
+            &[
+                ("instance.cfg", b"[General]\nname=Many Entries\n"),
+                ("mmc-pack.json", mmc),
+                ("minecraft/mods/test.jar", b"PK\x03\x04jar"),
+            ],
+        );
+        let err = read_prism_pack_meta_with_entry_limit(&zip_path, 2)
+            .err()
+            .expect("an archive over the entry limit must be rejected");
+        assert!(err.to_string().contains("too many entries"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prism_meta_reports_unreadable_metadata_instead_of_ignoring_it() {
+        let dir = temp_dir("prism_meta_bad_utf8");
+        let zip_path = dir.join("pack.zip");
+        let mmc =
+            br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#;
+        write_test_zip(
+            &zip_path,
+            &[("instance.cfg", &[0xff, 0xfe]), ("mmc-pack.json", mmc)],
+        );
+        let err = read_prism_pack_meta(&zip_path)
+            .err()
+            .expect("invalid UTF-8 metadata must be rejected, not ignored");
+        assert!(
+            err.to_string().contains("Cannot read instance.cfg"),
+            "got: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7744,6 +7938,43 @@ version = 'hIibTfxn'
     }
 
     #[test]
+    fn backup_archive_entry_count_is_checked_before_creating_destination() {
+        let dir = temp_dir("backup_entry_limit");
+        let zip_path = dir.join("backup.zip");
+        write_test_zip(
+            &zip_path,
+            &[("d1/", b""), ("d2/", b""), ("d3/", b""), ("d4/", b"")],
+        );
+
+        let dest = dir.join("restore");
+        let err = extract_zip_to_dir_with_entry_limit(&zip_path, &dest, 3).unwrap_err();
+        assert!(
+            err.to_string().contains("too many entries"),
+            "empty directory entries must count towards the limit: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            "an oversized backup must be rejected before staging is created"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_archive_within_entry_limit_extracts_normally() {
+        let dir = temp_dir("backup_entry_ok");
+        let zip_path = dir.join("backup.zip");
+        write_test_zip(&zip_path, &[("d1/", b""), ("level.dat", b"v1")]);
+
+        let dest = dir.join("restore");
+        extract_zip_to_dir_with_entry_limit(&zip_path, &dest, 2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("level.dat")).unwrap(),
+            "v1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn world_backup_filename_traversal_rejected() {
         let dir = temp_dir("world_traversal");
         let instances_dir = dir.join("instances");
@@ -9365,6 +9596,42 @@ version = 'hIibTfxn'
         assert_eq!(read_pack_meta_from_zip(&broken_zip), (None, None));
         assert_eq!(read_pack_meta_from_dir(&dir), (None, None));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_metadata_and_icon_reject_archives_over_entry_limit() {
+        let dir = temp_dir("pack_archive_entry_limit");
+        let icon_zip = dir.join("icon.zip");
+        write_test_zip(
+            &icon_zip,
+            &[
+                ("pack.png", b"fake-png".as_slice()),
+                ("extra-a.txt", b"a".as_slice()),
+                ("extra-b.txt", b"b".as_slice()),
+            ],
+        );
+        assert!(read_pack_icon_from_zip_with_limit(&icon_zip, 2).is_none());
+        assert!(read_pack_icon_from_zip_with_limit(&icon_zip, 3).is_some());
+
+        let meta_zip = dir.join("meta.zip");
+        write_test_zip(
+            &meta_zip,
+            &[
+                (
+                    "pack.mcmeta",
+                    br#"{"pack":{"pack_format":15,"description":"Ok"}}"#.as_slice(),
+                ),
+                ("extra.txt", b"x".as_slice()),
+            ],
+        );
+        assert_eq!(
+            read_pack_meta_from_zip_with_limit(&meta_zip, 1),
+            (None, None)
+        );
+        let (name, description) = read_pack_meta_from_zip_with_limit(&meta_zip, 2);
+        assert_eq!(name, None);
+        assert_eq!(description.as_deref(), Some("Ok"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
