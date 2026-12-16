@@ -162,6 +162,7 @@ export const en = {
   'instances.play':                    'Play',
   'instances.ctx_settings':            'Instance Settings',
   'instances.change_appearance':        'Change instance appearance',
+  'instances.appearance_locked_running': 'Appearance cannot be changed while this instance is running. Close the game first.',
   'instances.ctx_open_folder':         'Open Folder',
   'instances.ctx_verify':              'Verify Files',
   'instances.ctx_export':              'Export',

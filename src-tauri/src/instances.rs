@@ -4,8 +4,10 @@ use chrono::Utc;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -143,6 +145,25 @@ fn instance_name_key(instances_dir: &Path, name: &str) -> String {
             .to_lowercase(),
         name.to_lowercase()
     )
+}
+
+/// Serializes read-modify-write operations on one instance's metadata.
+/// The instance name registry only prevents two directory-level operations
+/// from overlapping; it is released after save, so icon/banner updates need
+/// this separate lock that spans their read and write.
+static INSTANCE_METADATA_LOCKS: crate::keyed_lock::KeyedLocks<String> =
+    crate::keyed_lock::KeyedLocks::new();
+
+fn with_instance_metadata_locks<T>(
+    instances_dir: &Path,
+    names: &[&str],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let keys: Vec<String> = names
+        .iter()
+        .map(|name| instance_name_key(instances_dir, name))
+        .collect();
+    INSTANCE_METADATA_LOCKS.with_many(&keys, f)
 }
 
 #[derive(Debug)]
@@ -464,29 +485,28 @@ impl Instance {
     }
 }
 
-/// Persist a generated id back to the metadata file an instance was read
-/// from. A write failure is logged but must not hide the instance: the id
-/// stays valid for this run, and the next read will retry the migration.
+/// Ensure the metadata file has a stable id and return the current file object
+/// to the caller. The file is read under its per-path lock; the on-disk JSON
+/// is the source of truth, not the snapshot the caller parsed earlier.
 ///
-/// `expected_contents` is the exact snapshot the caller parsed. If another
-/// operation saved the instance in the meantime, the file no longer matches
-/// and the id write is skipped instead of overwriting that newer save.
-fn ensure_instance_id_at(
-    json_path: &Path,
-    instance: &mut Instance,
-    expected_contents: Option<&str>,
-) {
-    if !instance.ensure_id() {
-        return;
-    }
-    if let Some(expected) = expected_contents {
-        match std::fs::read_to_string(json_path) {
-            Ok(current) if current == expected => {}
-            _ => return,
+/// - If the current JSON already has an id, that exact object is returned.
+/// - If it has no id, an id is generated for the current object and published
+///   with [`write_file_atomic_locked`] while the same lock is held.
+/// - On a read/parse/write error the caller's object is left untouched and
+///   the failure is logged; no unpersisted id is reported as a success.
+fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance) {
+    let result = with_atomic_file_lock(json_path, || -> Result<Instance> {
+        let current = std::fs::read_to_string(json_path)?;
+        let mut actual: Instance = serde_json::from_str(&current)?;
+        if actual.ensure_id() {
+            let json = serde_json::to_string_pretty(&actual)?;
+            write_file_atomic_locked(json_path, json.as_bytes())?;
         }
-    }
-    if let Ok(json) = serde_json::to_string_pretty(instance) {
-        if let Err(e) = write_file_atomic(json_path, json.as_bytes()) {
+        Ok(actual)
+    });
+    match result {
+        Ok(actual) => *instance = actual,
+        Err(e) => {
             tracing::warn!(
                 target: "launcher",
                 "Failed to persist a stable id for instance '{}': {}",
@@ -495,6 +515,78 @@ fn ensure_instance_id_at(
             );
         }
     }
+}
+
+/// Publish an instance JSON while the caller holds its file lock.
+///
+/// On failure the generated id is cleared: the in-memory legacy object may
+/// still be returned to keep the instance visible, but it must not claim a
+/// stable id that is absent from disk. The atomic writer has already cleaned
+/// its temp and left any previous target intact.
+fn publish_instance_json_locked(json_path: &Path, instance: &mut Instance, context: &str) {
+    let json = match serde_json::to_string_pretty(instance) {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to serialize {context} at {:?}: {}",
+                json_path,
+                e
+            );
+            instance.id.clear();
+            return;
+        }
+    };
+    if let Err(e) = write_file_atomic_locked(json_path, json.as_bytes()) {
+        tracing::warn!(
+            target: "launcher",
+            "Failed to {context} at {:?}: {}",
+            json_path,
+            e
+        );
+        instance.id.clear();
+    }
+}
+
+/// Migrate a Prism/MultiMC `instance.cfg` to `instance.json` under the JSON
+/// file lock. If a JSON file appeared while the caller was reading the config,
+/// the current JSON wins and is returned instead of the older cfg-derived
+/// object.
+///
+/// If publishing the migration fails, the legacy instance is still returned so
+/// it remains usable for this run, but its generated id is cleared. The next
+/// read retries the migration; no unpersisted id is reported as stable.
+fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<Instance> {
+    with_atomic_file_lock(json_path, || {
+        if json_path.exists() {
+            let contents = std::fs::read_to_string(json_path).ok()?;
+            let mut instance = match serde_json::from_str::<Instance>(&contents) {
+                Ok(instance) => instance,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "launcher",
+                        "Failed to parse instance JSON that replaced a cfg migration at {:?}: {}",
+                        json_path,
+                        e
+                    );
+                    return None;
+                }
+            };
+            if instance.ensure_id() {
+                publish_instance_json_locked(
+                    json_path,
+                    &mut instance,
+                    "persist an id for an existing instance",
+                );
+            }
+            return Some(instance);
+        }
+
+        let mut instance = parse_prism_cfg(cfg_path)?;
+        instance.ensure_id();
+        publish_instance_json_locked(json_path, &mut instance, "migrate a Prism instance");
+        Some(instance)
+    })
 }
 
 /// List all instances (supports both instance.json and instance.cfg)
@@ -524,7 +616,7 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
             match std::fs::read_to_string(&json_path) {
                 Ok(contents) => match serde_json::from_str::<Instance>(&contents) {
                     Ok(mut instance) => {
-                        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
+                        ensure_instance_id_at(&json_path, &mut instance);
                         instances.push(instance);
                     }
                     Err(e) => {
@@ -536,13 +628,9 @@ pub fn list_instances(instances_dir: &Path) -> Result<Vec<Instance>> {
                 }
             }
         } else if cfg_path.exists() {
-            // Import Prism/MultiMC format on the fly
-            if let Some(instance) = parse_prism_cfg(&cfg_path) {
-                // Save as instance.json for future fast loading
-                let json_path = dir_path.join("instance.json");
-                if let Ok(json) = serde_json::to_string_pretty(&instance) {
-                    let _ = std::fs::write(&json_path, &json);
-                }
+            // Import Prism/MultiMC format on the fly. The migration rechecks
+            // under the JSON lock and returns a JSON that appeared meanwhile.
+            if let Some(instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
                 instances.push(instance);
             }
         }
@@ -636,8 +724,10 @@ pub fn save_instance(
         validate_instance_dir_name(prev, "Instance name")?;
         names.push(prev);
     }
-    let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
-    save_instance_reserved(instances_dir, instance, old_name)
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_reserved(instances_dir, instance, old_name)
+    })
 }
 
 /// Write instance metadata and move the directory if needed. The caller must
@@ -647,6 +737,23 @@ pub(crate) fn save_instance_reserved(
     instance: &Instance,
     old_name: Option<&str>,
 ) -> Result<()> {
+    save_instance_reserved_with_id_policy(instances_dir, instance, old_name, true)
+}
+
+/// Save a freshly duplicated instance whose target directory already contains
+/// a copy of the source metadata. Unlike a normal save, the caller has
+/// deliberately minted a new identity for this new instance, so the copied
+/// source id must not be preserved.
+fn save_duplicated_instance_reserved(instances_dir: &Path, instance: &Instance) -> Result<()> {
+    save_instance_reserved_with_id_policy(instances_dir, instance, None, false)
+}
+
+fn save_instance_reserved_with_id_policy(
+    instances_dir: &Path,
+    instance: &Instance,
+    old_name: Option<&str>,
+    preserve_existing_id: bool,
+) -> Result<()> {
     validate_instance_dir_name(&instance.name, "Instance name")?;
     if let Some(prev) = old_name {
         validate_instance_dir_name(prev, "Instance name")?;
@@ -655,12 +762,40 @@ pub(crate) fn save_instance_reserved(
     // The id is backend-owned. A save carries the whole metadata object from
     // the UI, so an older/forged payload must not be able to re-key an
     // existing instance (that would detach its playtime). Renames keep the
-    // source id; genuinely new instances get one below.
+    // source id; existing saves keep the on-disk id even without `old_name`;
+    // genuinely new instances get one below.
     let mut instance = instance.clone();
-    if let Some(prev) = old_name {
-        if let Ok(previous) = get_instance(instances_dir, prev) {
-            if !previous.id.trim().is_empty() {
-                instance.id = previous.id;
+    if preserve_existing_id {
+        let source_name = old_name.unwrap_or(&instance.name);
+        let source_metadata_exists = instances_dir
+            .join(source_name)
+            .join("instance.json")
+            .exists()
+            || instances_dir
+                .join(source_name)
+                .join("instance.cfg")
+                .exists();
+        if old_name.is_some() {
+            if instances_dir.join(source_name).exists() {
+                let previous = get_instance(instances_dir, source_name).map_err(|error| {
+                    LauncherError::Instance(format!(
+                        "Cannot read existing instance '{}' before saving: {}",
+                        source_name, error
+                    ))
+                })?;
+                if !previous.id.trim().is_empty() {
+                    instance.id = previous.id;
+                }
+            }
+        } else if source_metadata_exists {
+            let current = get_instance(instances_dir, &instance.name).map_err(|error| {
+                LauncherError::Instance(format!(
+                    "Cannot read existing instance '{}' before saving: {}",
+                    instance.name, error
+                ))
+            })?;
+            if !current.id.trim().is_empty() {
+                instance.id = current.id;
             }
         }
     }
@@ -710,9 +845,17 @@ pub(crate) fn save_instance_reserved(
     // Write Prism-compatible mmc-pack.json
     write_mmc_pack_json(&instance, instances_dir)?;
 
-    // Write pack.png if instance has an icon
+    // Write pack.png if instance has an icon. A failure must not hide the
+    // metadata save or replace the previous valid PNG with a partial one.
     if let Some(ref icon) = instance.icon {
-        write_pack_png(instances_dir, &instance.name, icon);
+        if let Err(e) = write_pack_png(instances_dir, &instance.name, icon) {
+            tracing::warn!(
+                target: "launcher",
+                "Failed to write pack.png for instance '{}': {}",
+                instance.name,
+                e
+            );
+        }
     }
 
     Ok(())
@@ -753,96 +896,385 @@ pub fn save_instance_existing(
         validate_instance_dir_name(prev, "Instance name")?;
         names.push(prev);
     }
-    let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
-    save_instance_existing_reserved(instances_dir, instance, old_name)
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_existing_reserved(instances_dir, instance, old_name)
+    })
 }
 
-/// Write a file atomically: the contents go to a sibling temp file first,
-/// which is then renamed over the target. A crash or power loss mid-save
-/// can never leave a truncated/half-written config behind — the old file
-/// stays intact until the final rename.
+/// Editor save: preserve id, icon and banner from the current on-disk
+/// instance.
 ///
-/// If the direct rename is blocked (Windows sharing violation), a `.bak`
-/// copy is made while the original stays in place; the new file is swapped
-/// in and the backup is removed only after that succeeds. A concurrent
-/// reader therefore never observes a missing file, and a failed swap leaves
-/// the original untouched.
-pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
-    let tmp_path = parent.join(format!(".{}.tmp", file_name));
-    let bak_path = parent.join(format!(".{}.bak", file_name));
-    write_file_atomic_paths(path, contents, &tmp_path, &bak_path)
-}
-
-/// Variant for shared targets that different instances may repair at the same
-/// time (currently the global Asset Index). Unlike [`write_file_atomic`], the
-/// temporary and backup names are unique, so two writers cannot collide on the
-/// same sibling path. Callers that need serialized publication must still hold
-/// their own target lock.
-pub(crate) fn write_file_atomic_unique(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
-    let token = uuid::Uuid::new_v4().simple();
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, token));
-    let bak_path = parent.join(format!(".{}.{}.bak", file_name, token));
-    write_file_atomic_paths(path, contents, &tmp_path, &bak_path)
-}
-
-fn write_file_atomic_paths(
-    path: &Path,
-    contents: &[u8],
-    tmp_path: &Path,
-    bak_path: &Path,
+/// The editor sends a complete `Instance` snapshot, potentially taken before a
+/// concurrent icon/banner command. The id and those two media fields are
+/// backend-owned, so a stale snapshot must not overwrite them. The read and
+/// the following write happen under one instance metadata lock, closing the
+/// lost-update window. A failure to read the existing instance aborts the
+/// save instead of proceeding with a payload that could re-key it or lose its
+/// media.
+pub(crate) fn save_instance_existing_preserving_media(
+    instances_dir: &Path,
+    instance: &Instance,
+    old_name: Option<&str>,
 ) -> Result<()> {
-    std::fs::write(tmp_path, contents)?;
-    // Flush the temp file before the rename so a crash cannot leave a
-    // renamed-but-empty file on a delayed-write filesystem.
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(tmp_path) {
-        let _ = f.sync_all();
+    validate_instance_dir_name(&instance.name, "Instance name")?;
+    let mut names = vec![instance.name.as_str()];
+    if let Some(prev) = old_name {
+        validate_instance_dir_name(prev, "Instance name")?;
+        names.push(prev);
     }
+    with_instance_metadata_locks(instances_dir, &names, || {
+        let current_name = old_name.unwrap_or(&instance.name);
+        let current = get_instance(instances_dir, current_name).map_err(|error| {
+            LauncherError::Instance(format!(
+                "Cannot read existing instance '{}' before saving: {}",
+                current_name, error
+            ))
+        })?;
+        let mut instance = instance.clone();
+        if !current.id.trim().is_empty() {
+            instance.id = current.id;
+        }
+        instance.icon = current.icon;
+        instance.banner = current.banner;
+        run_instance_metadata_test_hook(instances_dir, current_name, "editor-save");
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &names)?;
+        save_instance_existing_reserved(instances_dir, &instance, old_name)
+    })
+}
 
-    match std::fs::rename(tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if !path.exists() {
-                let _ = std::fs::remove_file(tmp_path);
-                return Err(first_err.into());
+/// Per-target file locks. Different destinations use different mutexes and
+/// can be written in parallel; only the same normalized path is serialized.
+static FILE_WRITE_LOCKS: crate::keyed_lock::KeyedLocks<PathBuf> =
+    crate::keyed_lock::KeyedLocks::new();
+
+/// Normalize a destination path into the key used by [`FILE_WRITE_LOCKS`].
+/// The parent directory is canonicalized when it exists, so junctions and
+/// symlinked parents resolve to one key; Windows keys are lower-cased because
+/// its filesystems are case-insensitive.
+fn normalized_file_key(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
             }
-            // Keep the original in place while the replacement is prepared:
-            // a concurrent reader must never observe the file missing. A copy
-            // (not a rename) also leaves the live file usable if the second
-            // rename still fails.
-            let _ = std::fs::remove_file(bak_path);
-            if let Err(e) = std::fs::copy(path, bak_path) {
-                let _ = std::fs::remove_file(tmp_path);
-                return Err(e.into());
-            }
-            match std::fs::rename(tmp_path, path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(bak_path);
-                    Ok(())
-                }
-                Err(e) => {
-                    // The original was never moved, so it is still intact.
-                    let _ = std::fs::remove_file(tmp_path);
-                    let _ = std::fs::remove_file(bak_path);
-                    Err(e.into())
-                }
-            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+
+    let (Some(parent), Some(file_name)) = (normalized.parent(), normalized.file_name()) else {
+        return normalized;
+    };
+    let parent = std::fs::canonicalize(parent)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let key = parent.join(file_name);
+    #[cfg(windows)]
+    {
+        PathBuf::from(key.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        key
+    }
 }
+
+/// Run `f` while holding the per-destination file lock. Used by callers that
+/// need a read-modify-write sequence on the file, not just the replacement.
+pub(crate) fn with_atomic_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    FILE_WRITE_LOCKS.with(normalized_file_key(path), f)
+}
+
+/// Write a file atomically. The contents are flushed to a uniquely named
+/// sibling temp file and then published with a single atomic replace.
+///
+/// Guarantees:
+/// - writers targeting the same normalized path are serialized;
+/// - writers targeting different paths do not share a lock;
+/// - a reader/crash sees either the previous complete file or the new one;
+/// - a failed write or replace removes its own temp file and leaves the
+///   previous target intact.
+///
+/// There is intentionally no shared `.bak` file: Windows `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` publishes the replacement as one namespace
+/// operation, so the old target is not moved away first. A sharing violation
+/// is returned as an error with the old file untouched.
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    with_atomic_file_lock(path, || {
+        #[cfg(test)]
+        if let Some(hook) = atomic_write_test_hooks(path).and_then(|hooks| hooks.after_lock) {
+            hook();
+        }
+        write_file_atomic_locked(path, contents)
+    })
+}
+
+/// Compatibility entry point for shared targets that need unique temp names.
+/// The current implementation already uses a unique name for every write and
+/// serializes by destination, so this is the same operation as
+/// [`write_file_atomic`].
+pub(crate) fn write_file_atomic_unique(path: &Path, contents: &[u8]) -> Result<()> {
+    write_file_atomic(path, contents)
+}
+
+/// Atomic write used by callers that already hold [`with_atomic_file_lock`]
+/// for `path`. Must not acquire the per-file lock again (the lock is not
+/// re-entrant).
+pub(crate) fn write_file_atomic_locked(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| LauncherError::Instance("File path has no parent directory".into()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| LauncherError::Instance("File path has no file name".into()))?;
+
+    #[cfg(test)]
+    let hooks = atomic_write_test_hooks(path);
+    #[cfg(test)]
+    if let Some(hook) = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.before_temp_create.clone())
+    {
+        hook()?;
+    }
+    #[cfg(test)]
+    if atomic_write_should_fail_named(path) {
+        return Err(LauncherError::Io(std::io::Error::other(
+            "simulated named atomic-write failure",
+        )));
+    }
+
+    let token = uuid::Uuid::new_v4().simple();
+    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, token));
+
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        #[cfg(test)]
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.after_temp_created.clone())
+        {
+            hook(&tmp_path)?;
+        }
+
+        file.write_all(contents)?;
+        // Flush before publishing so a crash cannot leave a renamed-but-empty
+        // file on a delayed-write filesystem.
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(test)]
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.before_replace.clone())
+        {
+            hook()?;
+        }
+
+        replace_file(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        // Only this call's uniquely named temp is removed. Other writers have
+        // different names, so a failure cannot delete their in-flight file.
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    // POSIX rename is an atomic replace and keeps the old inode alive for
+    // readers that already opened it.
+    std::fs::rename(tmp, target)
+}
+
+#[cfg(test)]
+type AtomicWriteCheck = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type AtomicWritePathCheck = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+#[cfg(test)]
+type AtomicWriteHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct AtomicWriteTestHooks {
+    pub(crate) before_temp_create: Option<AtomicWriteCheck>,
+    pub(crate) after_lock: Option<AtomicWriteHook>,
+    pub(crate) after_temp_created: Option<AtomicWritePathCheck>,
+    pub(crate) before_replace: Option<AtomicWriteCheck>,
+}
+
+#[cfg(test)]
+static ATOMIC_WRITE_TEST_HOOKS: OnceLock<Mutex<HashMap<PathBuf, AtomicWriteTestHooks>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn set_atomic_write_test_hooks(path: &Path, hooks: AtomicWriteTestHooks) {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(normalized_file_key(path), hooks);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_atomic_write_test_hooks(path: &Path) {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&normalized_file_key(path));
+}
+
+#[cfg(test)]
+fn atomic_write_test_hooks(path: &Path) -> Option<AtomicWriteTestHooks> {
+    ATOMIC_WRITE_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&normalized_file_key(path))
+        .cloned()
+}
+
+#[cfg(test)]
+static ATOMIC_WRITE_NAME_FAILURES: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn fail_atomic_writes_named_under(dir: &Path, file_name: &str) {
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((normalized_file_key(dir), file_name.to_string()));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_atomic_write_name_failures() {
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+#[cfg(test)]
+fn atomic_write_should_fail_named(path: &Path) -> bool {
+    let key = normalized_file_key(path);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    ATOMIC_WRITE_NAME_FAILURES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(dir, failure_name)| failure_name == name && key.starts_with(dir))
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct InstanceMetadataTestHook {
+    operation: &'static str,
+    after_read: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(test)]
+static INSTANCE_METADATA_TEST_HOOKS: OnceLock<Mutex<HashMap<String, InstanceMetadataTestHook>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn set_instance_metadata_test_hook(
+    instances_dir: &Path,
+    name: &str,
+    operation: &'static str,
+    after_read: Arc<dyn Fn() + Send + Sync>,
+) {
+    INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            instance_name_key(instances_dir, name),
+            InstanceMetadataTestHook {
+                operation,
+                after_read,
+            },
+        );
+}
+
+#[cfg(test)]
+fn clear_instance_metadata_test_hook(instances_dir: &Path, name: &str) {
+    INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&instance_name_key(instances_dir, name));
+}
+
+#[cfg(test)]
+fn run_instance_metadata_test_hook(instances_dir: &Path, name: &str, operation: &str) {
+    let hook = INSTANCE_METADATA_TEST_HOOKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&instance_name_key(instances_dir, name))
+        .filter(|hook| hook.operation == operation)
+        .cloned();
+    if let Some(hook) = hook {
+        (hook.after_read)();
+    }
+}
+
+#[cfg(not(test))]
+fn run_instance_metadata_test_hook(_instances_dir: &Path, _name: &str, _operation: &str) {}
 
 /// Delete an instance
 pub fn delete_instance(instances_dir: &Path, name: &str) -> Result<()> {
@@ -869,16 +1301,15 @@ pub fn get_instance(instances_dir: &Path, name: &str) -> Result<Instance> {
     if json_path.exists() {
         let contents = std::fs::read_to_string(&json_path)?;
         let mut instance = serde_json::from_str(&contents)?;
-        ensure_instance_id_at(&json_path, &mut instance, Some(&contents));
+        ensure_instance_id_at(&json_path, &mut instance);
         return Ok(instance);
     }
 
     if cfg_path.exists() {
-        if let Some(instance) = parse_prism_cfg(&cfg_path) {
-            // Save as instance.json for future fast loading
-            if let Ok(json) = serde_json::to_string_pretty(&instance) {
-                let _ = std::fs::write(&json_path, &json);
-            }
+        // The migration rechecks for `instance.json` under its file lock. If
+        // a parallel save created one, the JSON version is returned instead of
+        // writing the older cfg-derived object over it.
+        if let Some(instance) = migrate_cfg_to_json(&json_path, &cfg_path) {
             return Ok(instance);
         }
     }
@@ -953,7 +1384,7 @@ pub fn duplicate_instance(
     instance.last_played = None;
     instance.play_time_seconds = 0;
     instance.created_at = Utc::now().to_rfc3339();
-    save_instance_reserved(instances_dir, &instance, None)?;
+    save_duplicated_instance_reserved(instances_dir, &instance)?;
     reservation.commit()?;
     Ok(instance)
 }
@@ -1158,24 +1589,36 @@ fn copy_dir_filtered(
     Ok(())
 }
 
-/// Save instance icon (base64 data URL)
+/// Save instance icon (base64 data URL).
+///
+/// The read and the write are one metadata mutation: without the shared
+/// instance lock, a concurrent editor save based on a stale snapshot could
+/// write the old icon back and silently undo this update.
 pub fn save_instance_icon(instances_dir: &Path, name: &str, icon_data: &str) -> Result<()> {
-    let mut instance = get_instance(instances_dir, name)?;
-    instance.icon = Some(icon_data.to_string());
-    save_instance(instances_dir, &instance, None)?;
-    Ok(())
+    with_instance_metadata_locks(instances_dir, &[name], || {
+        let mut instance = get_instance(instances_dir, name)?;
+        run_instance_metadata_test_hook(instances_dir, name, "icon");
+        instance.icon = Some(icon_data.to_string());
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &[name])?;
+        save_instance_reserved(instances_dir, &instance, None)
+    })
 }
 
-/// Save instance banner (base64 data URL or gradient:name, empty to remove)
+/// Save instance banner (base64 data URL or gradient:name, empty to remove).
+///
+/// Uses the same read-modify-write lock as the icon and editor save.
 pub fn save_instance_banner(instances_dir: &Path, name: &str, banner_data: &str) -> Result<()> {
-    let mut instance = get_instance(instances_dir, name)?;
-    instance.banner = if banner_data.is_empty() {
-        None
-    } else {
-        Some(banner_data.to_string())
-    };
-    save_instance(instances_dir, &instance, None)?;
-    Ok(())
+    with_instance_metadata_locks(instances_dir, &[name], || {
+        let mut instance = get_instance(instances_dir, name)?;
+        run_instance_metadata_test_hook(instances_dir, name, "banner");
+        instance.banner = if banner_data.is_empty() {
+            None
+        } else {
+            Some(banner_data.to_string())
+        };
+        let _reservation = InstanceNameReservation::acquire(instances_dir, &[name])?;
+        save_instance_reserved(instances_dir, &instance, None)
+    })
 }
 
 /// World folder sizes are expensive to walk (region files can be thousands per
@@ -1550,55 +1993,33 @@ fn active_resource_pack_priority(filename: &str, active: &[String]) -> Option<us
     })
 }
 
-/// Write file contents atomically with retry and safe rollback on Windows.
-/// Ensures the target file is never left truncated or missing if replacement fails.
-fn atomic_write_file_impl<R>(target: &Path, content: &str, mut rename_fn: R) -> std::io::Result<()>
-where
-    R: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
+/// Write file contents through the shared per-path atomic writer.
+///
+/// The whole write is retried a few times for transient Windows sharing
+/// violations. Every attempt uses a fresh unique temp file and leaves the
+/// previous target intact on failure; there is no shared `.tmp`/`.old`
+/// sibling for concurrent writers to collide on.
+pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
-
-    let mut last_err = None;
-    // 1. Direct atomic replace
-    for _ in 0..5 {
-        match rename_fn(&tmp, target) {
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match write_file_atomic(target, content.as_bytes()) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(25));
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
     }
-
-    // 2. Safe fallback:
-    // If target exists, move target -> old, move tmp -> target, then delete old.
-    // If moving tmp -> target fails, immediately restore old -> target so original is untouched.
-    if target.exists() {
-        let old = target.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        if rename_fn(target, &old).is_ok() {
-            if rename_fn(&tmp, target).is_ok() {
-                let _ = std::fs::remove_file(&old);
-                return Ok(());
-            } else {
-                let _ = rename_fn(&old, target);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(last_err
-                    .unwrap_or_else(|| std::io::Error::other("Failed to replace target file")));
-            }
-        }
-    }
-
-    let _ = std::fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("Failed to atomically write file")))
-}
-
-pub(crate) fn atomic_write_file(target: &Path, content: &str) -> std::io::Result<()> {
-    atomic_write_file_impl(target, content, |from, to| std::fs::rename(from, to))
+    Err(match last_error {
+        Some(LauncherError::Io(error)) => error,
+        Some(error) => std::io::Error::other(error.to_string()),
+        None => std::io::Error::other("Failed to atomically write file"),
+    })
 }
 
 /// Read active resource packs from options.txt.
@@ -3054,20 +3475,26 @@ fn write_mmc_pack_json(instance: &Instance, instances_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Write instance icon as pack.png in the instance root directory
-pub fn write_pack_png(instances_dir: &Path, instance_name: &str, icon_data: &str) {
-    let instance = match get_instance(instances_dir, instance_name) {
-        Ok(i) => i,
-        Err(_) => return,
-    };
+/// Write instance icon as pack.png in the instance root directory.
+///
+/// The active PNG is published through the shared atomic writer: a failed
+/// decode or write leaves the previous valid image untouched.
+pub fn write_pack_png(instances_dir: &Path, instance_name: &str, icon_data: &str) -> Result<()> {
+    let instance = get_instance(instances_dir, instance_name)?;
     let png_path = instance.dir(instances_dir).join("pack.png");
 
     // Decode base64 data URL (data:image/png;base64,...)
-    if let Some(b64) = icon_data.split(";base64,").nth(1) {
-        if let Some(bytes) = base64_decode(b64) {
-            let _ = std::fs::write(&png_path, &bytes);
-        }
-    }
+    let Some(b64) = icon_data.split(";base64,").nth(1) else {
+        return Err(LauncherError::Instance(
+            "Icon data is not a base64 data URL".into(),
+        ));
+    };
+    let Some(bytes) = base64_decode(b64) else {
+        return Err(LauncherError::Instance(
+            "Icon data contains invalid base64".into(),
+        ));
+    };
+    write_file_atomic(&png_path, &bytes)
 }
 
 /// Values read from a Prism/MultiMC `instance.cfg` that map onto our model.
@@ -4506,7 +4933,11 @@ fn write_instance_metadata_in_dir(dir: &Path, instance: &Instance) -> Result<()>
     write("mmc-pack.json", build_mmc_pack_json(instance)?.as_bytes())?;
     if let Some(icon) = instance.icon.as_deref() {
         if let Some(bytes) = icon.split(";base64,").nth(1).and_then(base64_decode) {
-            let _ = std::fs::write(dir.join("pack.png"), bytes);
+            // `dir` is a unique restore staging directory. Use the shared
+            // atomic writer and propagate failure: a partial or missing
+            // pack.png must abort the restore before the staging swap, and a
+            // failure leaves no partial file behind for cleanup to miss.
+            write("pack.png", &bytes)?;
         }
     }
     Ok(())
@@ -6509,8 +6940,643 @@ version = 'hIibTfxn'
         write_file_atomic(&path, b"first").unwrap();
         write_file_atomic(&path, b"second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
-        assert!(!dir.join(".instance.json.tmp").exists());
-        assert!(!dir.join(".instance.json.bak").exists());
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_file_leave_one_complete_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_concurrent_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.json");
+        let payloads: Vec<Vec<u8>> = (0..8u8)
+            .map(|index| {
+                let mut payload = vec![b'a' + index; 64 * 1024];
+                payload.extend_from_slice(format!("payload-{index}").as_bytes());
+                payload
+            })
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(payloads.len()));
+
+        std::thread::scope(|scope| {
+            for payload in &payloads {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    write_file_atomic(&path, payload).unwrap();
+                });
+            }
+        });
+
+        let result = std::fs::read(&path).unwrap();
+        assert!(
+            payloads.iter().any(|payload| payload == &result),
+            "the final file must be one whole payload, not a mixture"
+        );
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_serializes_the_same_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_same_target_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("same.json");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_atomic_write_test_hooks(
+            &path,
+            AtomicWriteTestHooks {
+                after_lock: Some(Arc::new(move || {
+                    held_tx.send(()).unwrap();
+                    hook_barrier.wait();
+                })),
+                ..Default::default()
+            },
+        );
+
+        std::thread::scope(|scope| {
+            let first_path = path.clone();
+            let first = scope.spawn(move || write_file_atomic(&first_path, b"first").unwrap());
+            held_rx.recv().unwrap();
+            clear_atomic_write_test_hooks(&path);
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let second_path = path.clone();
+            let second = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                write_file_atomic(&second_path, b"second").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
+            barrier.wait();
+            first.join().unwrap();
+            let completed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            second.join().unwrap();
+            assert!(blocked, "the second writer entered the same-target lock");
+            assert!(completed, "the second writer did not finish after release");
+        });
+
+        let result = std::fs::read(&path).unwrap();
+        assert!(result == b"first" || result == b"second");
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_does_not_block_a_different_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_different_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocked_path = dir.join("blocked.json");
+        let other_path = dir.join("other.json");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_atomic_write_test_hooks(
+            &blocked_path,
+            AtomicWriteTestHooks {
+                after_lock: Some(Arc::new(move || {
+                    held_tx.send(()).unwrap();
+                    hook_barrier.wait();
+                })),
+                ..Default::default()
+            },
+        );
+
+        std::thread::scope(|scope| {
+            let blocked_clone = blocked_path.clone();
+            let blocked =
+                scope.spawn(move || write_file_atomic(&blocked_clone, b"blocked").unwrap());
+            held_rx.recv().unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let other_clone = other_path.clone();
+            let other = scope.spawn(move || {
+                write_file_atomic(&other_clone, b"other").unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let completed_while_blocked = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            barrier.wait();
+            blocked.join().unwrap();
+            other.join().unwrap();
+            assert!(
+                completed_while_blocked,
+                "a different target was blocked by an unrelated file lock"
+            );
+        });
+
+        clear_atomic_write_test_hooks(&blocked_path);
+        assert_eq!(std::fs::read(&other_path).unwrap(), b"other");
+        assert_eq!(std::fs::read(&blocked_path).unwrap(), b"blocked");
+        assert!(temp_entries(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn atomic_write_failures_preserve_the_target_and_clean_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_atomic_failure_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.json");
+        std::fs::write(&path, b"original").unwrap();
+
+        for stage in ["create", "write-or-sync", "replace"] {
+            let hooks = match stage {
+                "create" => AtomicWriteTestHooks {
+                    before_temp_create: Some(Arc::new(|| {
+                        Err(std::io::Error::other("simulated temp creation failure"))
+                    })),
+                    ..Default::default()
+                },
+                "write-or-sync" => AtomicWriteTestHooks {
+                    after_temp_created: Some(Arc::new(|_| {
+                        Err(std::io::Error::other("simulated write/sync failure"))
+                    })),
+                    ..Default::default()
+                },
+                _ => AtomicWriteTestHooks {
+                    before_replace: Some(Arc::new(|| {
+                        Err(std::io::Error::other("simulated replace failure"))
+                    })),
+                    ..Default::default()
+                },
+            };
+            set_atomic_write_test_hooks(&path, hooks);
+            assert!(
+                write_file_atomic(&path, b"new-content").is_err(),
+                "{stage} failure must be reported"
+            );
+            clear_atomic_write_test_hooks(&path);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"original",
+                "{stage} failure must not destroy the previous file"
+            );
+            assert!(
+                temp_entries(&dir).is_empty(),
+                "{stage} failure must clean its temp file"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_lock_key_normalizes_dot_components_and_windows_case() {
+        let dir =
+            std::env::temp_dir().join(format!("vl_atomic_keys_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("data.json");
+        let dotted = dir.join(".").join("data.json");
+        assert_eq!(normalized_file_key(&plain), normalized_file_key(&dotted));
+        #[cfg(windows)]
+        assert_eq!(
+            normalized_file_key(&dir.join("DATA.JSON")),
+            normalized_file_key(&plain)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn icon_save_and_editor_save_compose_without_lost_updates() {
+        let dir = temp_dir("atomic_media");
+        let instances_dir = dir.join("instances");
+        let mut instance = vanilla_instance("Media");
+        instance.icon = Some("old-icon".into());
+        instance.banner = Some("old-banner".into());
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let hook_barrier = barrier.clone();
+        set_instance_metadata_test_hook(
+            &instances_dir,
+            "Media",
+            "icon",
+            Arc::new(move || {
+                read_tx.send(()).unwrap();
+                hook_barrier.wait();
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let icon_dir = instances_dir.clone();
+            let icon =
+                scope.spawn(move || save_instance_icon(&icon_dir, "Media", "new-icon").unwrap());
+            read_rx.recv().unwrap();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let save_dir = instances_dir.clone();
+            let save = scope.spawn(move || {
+                let mut edited = get_instance(&save_dir, "Media").unwrap();
+                edited.notes = "new-notes".into();
+                edited.icon = Some("stale-icon".into());
+                edited.banner = Some("stale-banner".into());
+                started_tx.send(()).unwrap();
+                save_instance_existing_preserving_media(&save_dir, &edited, None).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            started_rx.recv().unwrap();
+            let blocked = done_rx.recv_timeout(Duration::from_millis(250)).is_err();
+            barrier.wait();
+            icon.join().unwrap();
+            save.join().unwrap();
+            assert!(
+                blocked,
+                "editor save entered the instance metadata critical section"
+            );
+            assert!(
+                done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "editor save did not finish after the icon write"
+            );
+        });
+
+        clear_instance_metadata_test_hook(&instances_dir, "Media");
+        let saved = get_instance(&instances_dir, "Media").unwrap();
+        assert_eq!(saved.icon.as_deref(), Some("new-icon"));
+        assert_eq!(saved.banner.as_deref(), Some("old-banner"));
+        assert_eq!(saved.notes, "new-notes");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn existing_save_without_old_name_preserves_stable_id_and_media() {
+        let dir = temp_dir("preserve_id_no_old_name");
+        let instances_dir = dir.join("instances");
+        let mut instance = test_instance("Stable", "1.20.1", LoaderType::Vanilla, None);
+        instance.id = "stable-instance-id".into();
+        instance.icon = Some("old-icon".into());
+        instance.banner = Some("old-banner".into());
+        save_instance(&instances_dir, &instance, None).unwrap();
+
+        // Store-style editor save: no old_name and a completely empty payload
+        // id must still keep the persisted backend-owned id and media.
+        let mut edited = instance.clone();
+        edited.id.clear();
+        edited.icon = Some("stale-icon".into());
+        edited.banner = Some("stale-banner".into());
+        edited.notes = "edited-notes".into();
+        save_instance_existing_preserving_media(&instances_dir, &edited, None).unwrap();
+        let saved = get_instance(&instances_dir, "Stable").unwrap();
+        assert_eq!(saved.id, "stable-instance-id");
+        assert_eq!(saved.icon.as_deref(), Some("old-icon"));
+        assert_eq!(saved.banner.as_deref(), Some("old-banner"));
+        assert_eq!(saved.notes, "edited-notes");
+
+        // A stale/different payload id must also be ignored for an existing
+        // instance saved with old_name == None.
+        let mut stale = instance.clone();
+        stale.id = "stale-client-id".into();
+        stale.notes = "second-edit".into();
+        save_instance_existing_preserving_media(&instances_dir, &stale, None).unwrap();
+        assert_eq!(
+            get_instance(&instances_dir, "Stable").unwrap().id,
+            "stable-instance-id"
+        );
+
+        // The lower-level save_instance path preserves the id as well when
+        // metadata already exists, even without old_name.
+        let mut direct = instance.clone();
+        direct.id.clear();
+        direct.notes = "direct-save".into();
+        save_instance(&instances_dir, &direct, None).unwrap();
+        let saved = get_instance(&instances_dir, "Stable").unwrap();
+        assert_eq!(saved.id, "stable-instance-id");
+        assert_eq!(saved.notes, "direct-save");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn existing_save_fails_on_unreadable_metadata_without_overwriting() {
+        let dir = temp_dir("preserve_id_read_error");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Corrupt", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        let json_path = instance.config_file(&instances_dir);
+        let corrupt = b"{ definitely not json".to_vec();
+        std::fs::write(&json_path, &corrupt).unwrap();
+
+        let mut payload = instance.clone();
+        payload.id.clear();
+        payload.notes = "must-not-write".into();
+        let err = save_instance_existing_preserving_media(&instances_dir, &payload, None)
+            .expect_err("unreadable current metadata must abort the save");
+        assert!(err.to_string().contains("Cannot read existing instance"));
+
+        payload.id = "other-id".into();
+        let err = save_instance(&instances_dir, &payload, None)
+            .expect_err("direct existing save must also abort on unreadable metadata");
+        assert!(err.to_string().contains("Cannot read existing instance"));
+        assert_eq!(
+            std::fs::read(&json_path).unwrap(),
+            corrupt,
+            "failed saves must not overwrite unreadable metadata"
+        );
+
+        // Missing metadata inside an existing directory is also not a valid
+        // "new instance" creation path for editor saves.
+        let orphan_dir = instances_dir.join("Orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let mut orphan = test_instance("Orphan", "1.20.1", LoaderType::Vanilla, None);
+        orphan.id.clear();
+        assert!(save_instance_existing_preserving_media(&instances_dir, &orphan, None).is_err());
+        assert!(!orphan.config_file(&instances_dir).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn new_instance_save_still_creates_and_persists_an_id() {
+        let dir = temp_dir("new_instance_save_id");
+        let instances_dir = dir.join("instances");
+        let mut fresh = test_instance("Fresh", "1.20.1", LoaderType::Vanilla, None);
+        fresh.id.clear();
+        save_instance(&instances_dir, &fresh, None).unwrap();
+        let saved = get_instance(&instances_dir, "Fresh").unwrap();
+        assert!(
+            !saved.id.is_empty(),
+            "new instance must receive a stable id"
+        );
+        assert_eq!(saved.name, "Fresh");
+
+        let created = Instance::new("CreatedFresh", "1.20.1", LoaderType::Vanilla, None);
+        let launches = crate::launch_state::LaunchRegistry::new();
+        create_instance(&instances_dir, &created, &launches).unwrap();
+        assert_eq!(
+            get_instance(&instances_dir, "CreatedFresh").unwrap().id,
+            created.id
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn write_cfg_only_instance(instances_dir: &Path, instance: &Instance) {
+        let dir = instance.dir(instances_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            instance.prism_cfg_file(instances_dir),
+            build_prism_cfg_content(instance),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mmc-pack.json"),
+            build_mmc_pack_json(instance).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cfg_migration_does_not_overwrite_json_created_by_a_parallel_save() {
+        let dir = temp_dir("cfg_migration_save");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+
+        // Simulate an editor save that publishes JSON after the list/get
+        // caller observed the cfg-only state but before it migrates.
+        let mut newer = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        newer.notes = "newer-save".into();
+        save_instance(&instances_dir, &newer, None).unwrap();
+        let json_path = newer.config_file(&instances_dir);
+        let cfg_path = newer.prism_cfg_file(&instances_dir);
+        let before = std::fs::read_to_string(&json_path).unwrap();
+
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path).unwrap();
+        assert_eq!(migrated.notes, "newer-save");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            before,
+            "cfg migration must not overwrite the newer JSON"
+        );
+        assert!(temp_entries(&instances_dir.join("Legacy")).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cfg_migration_write_failure_does_not_return_unpersisted_id() {
+        let dir = temp_dir("cfg_migration_fail");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("LegacyFail", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+        let json_path = legacy.config_file(&instances_dir);
+        let cfg_path = legacy.prism_cfg_file(&instances_dir);
+        let cfg_before = std::fs::read_to_string(&cfg_path).unwrap();
+
+        set_atomic_write_test_hooks(
+            &json_path,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated cfg migration failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path)
+            .expect("legacy instance should remain loadable");
+        clear_atomic_write_test_hooks(&json_path);
+
+        assert!(
+            migrated.id.is_empty(),
+            "failed migration must not return an unpersisted id"
+        );
+        assert_eq!(migrated.name, "LegacyFail");
+        assert!(!json_path.exists(), "no partial JSON may be published");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            cfg_before,
+            "legacy cfg must remain intact"
+        );
+        assert!(temp_entries(&legacy.dir(&instances_dir)).is_empty());
+
+        let migrated = migrate_cfg_to_json(&json_path, &cfg_path)
+            .expect("retry must migrate the legacy instance");
+        assert!(!migrated.id.is_empty());
+        let persisted: Instance =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(migrated.id, persisted.id);
+        assert_eq!(persisted.name, "LegacyFail");
+        assert!(temp_entries(&legacy.dir(&instances_dir)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_cfg_migrations_publish_one_complete_json() {
+        let dir = temp_dir("cfg_migration_concurrent");
+        let instances_dir = dir.join("instances");
+        let legacy = test_instance("Legacy", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &legacy);
+        let json_path = legacy.config_file(&instances_dir);
+        let cfg_path = legacy.prism_cfg_file(&instances_dir);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        let results: Vec<Instance> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let json_path = json_path.clone();
+                    let cfg_path = cfg_path.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        migrate_cfg_to_json(&json_path, &cfg_path)
+                            .expect("migration must find the cfg")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let final_contents = std::fs::read_to_string(&json_path).unwrap();
+        let final_instance: Instance = serde_json::from_str(&final_contents).unwrap();
+        assert!(!final_instance.id.is_empty());
+        assert!(
+            results
+                .iter()
+                .all(|instance| instance.id == final_instance.id),
+            "a concurrent migration returned a stale id instead of the published JSON"
+        );
+        assert!(temp_entries(&instances_dir.join("Legacy")).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn id_migration_does_not_overwrite_a_newer_save() {
+        let dir = temp_dir("id_migration_newer");
+        let instances_dir = dir.join("instances");
+        let mut original = test_instance("KeepId", "1.20.1", LoaderType::Vanilla, None);
+        original.id.clear();
+        std::fs::create_dir_all(original.dir(&instances_dir)).unwrap();
+        let old_json = serde_json::to_string_pretty(&original).unwrap();
+        let json_path = original.config_file(&instances_dir);
+        write_file_atomic(&json_path, old_json.as_bytes()).unwrap();
+
+        let mut newer = original.clone();
+        newer.notes = "saved-after-read".into();
+        newer.id = "persisted-newer-id".into();
+        let newer_json = serde_json::to_string_pretty(&newer).unwrap();
+        // The fixture publishes under the same file lock a real save uses.
+        with_atomic_file_lock(&json_path, || {
+            write_file_atomic_locked(&json_path, newer_json.as_bytes()).unwrap();
+        });
+
+        let mut parsed: Instance = serde_json::from_str(&old_json).unwrap();
+        ensure_instance_id_at(&json_path, &mut parsed);
+        assert_eq!(parsed.id, "persisted-newer-id");
+        assert_eq!(parsed.notes, "saved-after-read");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            newer_json,
+            "id migration must return the actual JSON and not overwrite it"
+        );
+
+        // A JSON without an id gets an id that is persisted and returned.
+        let mut no_id = test_instance("KeepId", "1.20.1", LoaderType::Vanilla, None);
+        no_id.id.clear();
+        no_id.notes = "normal-migration".into();
+        let no_id_json = serde_json::to_string_pretty(&no_id).unwrap();
+        write_file_atomic(&json_path, no_id_json.as_bytes()).unwrap();
+        let mut returned: Instance = serde_json::from_str(&no_id_json).unwrap();
+        ensure_instance_id_at(&json_path, &mut returned);
+        let published: Instance =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert!(!returned.id.is_empty());
+        assert_eq!(returned.id, published.id);
+        assert_eq!(published.notes, "normal-migration");
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            serde_json::to_string_pretty(&published).unwrap()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pack_png_failure_keeps_the_previous_image() {
+        let dir = temp_dir("pack_png_failure");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("Icon", "1.20.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        let png_path = instance.dir(&instances_dir).join("pack.png");
+        std::fs::write(&png_path, b"old-image").unwrap();
+
+        set_atomic_write_test_hooks(
+            &png_path,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated pack.png replace failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let new_icon = format!("data:image/png;base64,{}", base64_encode(b"new-image"));
+        assert!(write_pack_png(&instances_dir, "Icon", &new_icon).is_err());
+        clear_atomic_write_test_hooks(&png_path);
+        assert_eq!(std::fs::read(&png_path).unwrap(), b"old-image");
+        assert!(temp_entries(&instance.dir(&instances_dir)).is_empty());
+
+        write_pack_png(&instances_dir, "Icon", &new_icon).unwrap();
+        assert_eq!(std::fs::read(&png_path).unwrap(), b"new-image");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_lock_does_not_block_another_instance() {
+        let dir = temp_dir("cfg_migration_parallel");
+        let instances_dir = dir.join("instances");
+        let first = test_instance("First", "1.20.1", LoaderType::Vanilla, None);
+        let second = test_instance("Second", "1.20.1", LoaderType::Vanilla, None);
+        write_cfg_only_instance(&instances_dir, &first);
+        write_cfg_only_instance(&instances_dir, &second);
+        let first_json = first.config_file(&instances_dir);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                with_atomic_file_lock(&first_json, || {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+            });
+            held_rx.recv().unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let second_json = second.config_file(&instances_dir);
+            let second_cfg = second.prism_cfg_file(&instances_dir);
+            let migrate = scope.spawn(move || {
+                migrate_cfg_to_json(&second_json, &second_cfg).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            let completed_while_blocked = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            migrate.join().unwrap();
+            assert!(
+                completed_while_blocked,
+                "a different instance was blocked by the first migration lock"
+            );
+        });
+        assert!(second.config_file(&instances_dir).is_file());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7160,11 +8226,6 @@ version = 'hIibTfxn'
                 .as_bytes(),
         )
         .unwrap();
-        // The atomic metadata write uses `.instance.json.tmp`; an archive
-        // entry that creates a directory there makes the rewrite fail exactly
-        // like a transient sharing violation would.
-        zw.start_file(".instance.json.tmp/child", opts).unwrap();
-        zw.write_all(b"x").unwrap();
         zw.finish().unwrap();
 
         let mod_path = instance
@@ -7173,6 +8234,8 @@ version = 'hIibTfxn'
             .join("sodium.jar");
         let before = std::fs::read(&mod_path).unwrap();
 
+        // Fail the atomic metadata publish in the extracted staging copy.
+        fail_atomic_writes_named_under(&instances_dir, "instance.json");
         let err = restore_instance(
             &instances_dir,
             "KeepMe",
@@ -7181,6 +8244,7 @@ version = 'hIibTfxn'
             None,
         )
         .unwrap_err();
+        clear_atomic_write_name_failures();
         assert!(
             err.to_string().contains("instance.json"),
             "error must name the failing metadata write: {err}"
@@ -7195,6 +8259,55 @@ version = 'hIibTfxn'
             assert!(!name.starts_with(".void-"), "staging leaked: {name}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_pack_png_write_failure_keeps_live_instance_and_cleans_staging() {
+        let dir = temp_dir("inst_restore_pack_png_fail");
+        let instances_dir = dir.join("instances");
+        let mut instance = test_instance("KeepIcon", "1.21.1", LoaderType::Vanilla, None);
+        let icon = format!("data:image/png;base64,{}", base64_encode(b"new-icon"));
+        instance.icon = Some(icon.clone());
+        save_instance(&instances_dir, &instance, None).unwrap();
+        make_instance_files(&instances_dir, &instance);
+        let info = backup_instance(&instances_dir, "KeepIcon").unwrap();
+
+        let mod_path = instance
+            .minecraft_dir(&instances_dir)
+            .join("mods")
+            .join("sodium.jar");
+        let before_mod = std::fs::read(&mod_path).unwrap();
+        let before_meta = std::fs::read_to_string(instance.config_file(&instances_dir)).unwrap();
+
+        // Fail only the staging pack.png publish. The restore must abort
+        // before swapping the staging tree into the live instance.
+        fail_atomic_writes_named_under(&instances_dir, "pack.png");
+        let err = restore_instance(&instances_dir, "KeepIcon", &info.filename, "replace", None)
+            .unwrap_err();
+        clear_atomic_write_name_failures();
+        assert!(
+            err.to_string().contains("pack.png"),
+            "error must identify the failing pack.png write: {err}"
+        );
+
+        assert_eq!(std::fs::read(&mod_path).unwrap(), before_mod);
+        assert_eq!(
+            std::fs::read_to_string(instance.config_file(&instances_dir)).unwrap(),
+            before_meta,
+            "live metadata must remain untouched"
+        );
+        assert_eq!(
+            get_instance(&instances_dir, "KeepIcon")
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some(icon.as_str())
+        );
+        for entry in std::fs::read_dir(&instances_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".void-"), "staging leaked: {name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8366,10 +9479,7 @@ version = 'hIibTfxn'
         // 2. Replacement
         atomic_write_file(&target, "version:2\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "version:2\n");
-        assert!(
-            !dir.join("options.tmp").exists(),
-            "tmp file must be cleaned up"
-        );
+        assert!(temp_entries(&dir).is_empty(), "tmp file must be cleaned up");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8381,71 +9491,56 @@ version = 'hIibTfxn'
         let original_content = "original:true\n";
         atomic_write_file(&target, original_content).unwrap();
 
-        // Simulate write failure by creating options.tmp as a directory so std::fs::write(&tmp, ...) fails
-        let tmp = target.with_extension("tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
-
+        set_atomic_write_test_hooks(
+            &target,
+            AtomicWriteTestHooks {
+                before_temp_create: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated temp creation failure"))
+                })),
+                ..Default::default()
+            },
+        );
         let res = atomic_write_file(&target, "corrupted:true\n");
+        clear_atomic_write_test_hooks(&target);
         assert!(res.is_err(), "Must return error when tmp cannot be written");
 
         // Verify original file is 100% intact and was not lost or truncated
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original_content);
+        assert!(temp_entries(&dir).is_empty());
 
-        let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_atomic_write_file_rollback_when_replace_fails() {
-        let dir = temp_dir("atomic_rollback_test");
+    fn test_atomic_write_file_replace_failure_leaves_original_intact() {
+        let dir = temp_dir("atomic_replace_fail_test");
         let target = dir.join("options.txt");
-        let old = target.with_extension("old");
-        let tmp = target.with_extension("tmp");
         let original_content = "original:true\ngameplay:smooth\n";
         atomic_write_file(&target, original_content).unwrap();
 
-        // Custom rename function to simulate:
-        // 1. Direct replace (tmp -> target) fails (e.g. Windows sharing violation)
-        // 2. Safe fallback: rename target -> old succeeds
-        // 3. Rename tmp -> target fails (e.g. AV scan / permission denied on new destination)
-        // 4. Rollback: rename old -> target succeeds
-        let rename_mock = |from: &Path, to: &Path| -> std::io::Result<()> {
-            if from == tmp && to == target {
-                // Fail any attempt to rename tmp -> target
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Simulated rename tmp -> target failure",
-                ))
-            } else {
-                // Allow target -> old and old -> target
-                std::fs::rename(from, to)
-            }
-        };
+        set_atomic_write_test_hooks(
+            &target,
+            AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated replace failure"))
+                })),
+                ..Default::default()
+            },
+        );
+        let res = atomic_write_file(&target, "new_broken_content:true\n");
+        clear_atomic_write_test_hooks(&target);
 
-        let res = atomic_write_file_impl(&target, "new_broken_content:true\n", rename_mock);
-
-        // 1. Operation must return an error
         assert!(
             res.is_err(),
             "Must report error when replacing target fails"
         );
-
-        // 2. Original options.txt must be restored from .old and be 100% intact
-        assert!(target.exists(), "Target file options.txt must exist");
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             original_content,
             "Target file options.txt must contain original content intact"
         );
-
-        // 3. options.old must no longer exist (moved back to options.txt)
-        assert!(
-            !old.exists(),
-            "options.old must be moved back to options.txt"
-        );
-
-        // 4. Temporary file options.tmp must be cleaned up
-        assert!(!tmp.exists(), "Temporary file options.tmp must be removed");
+        assert!(temp_entries(&dir).is_empty());
+        assert!(!target.with_extension("old").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

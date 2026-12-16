@@ -165,6 +165,7 @@ export const ru: Record<string, string> = {
   'instances.play':                    'Играть',
   'instances.ctx_settings':            'Настройки сборки',
   'instances.change_appearance':        'Изменить оформление сборки',
+  'instances.appearance_locked_running': 'Оформление сборки нельзя изменить, пока игра запущена. Сначала закройте игру.',
   'instances.ctx_open_folder':         'Открыть папку',
   'instances.ctx_verify':              'Проверка файлов',
   'instances.ctx_export':              'Экспорт',

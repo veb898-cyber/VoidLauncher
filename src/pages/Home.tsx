@@ -11,6 +11,8 @@ import { addToast } from '../components/ui/Toast';
 import { invoke } from '@tauri-apps/api/core';
 import { BANNER_PRESETS, isGradientBanner, getGradientValue } from '../lib/bannerPresets';
 import { Avatar } from '../lib/remoteImage';
+import { useEventStore } from '../hooks/useGameEvents';
+import { isInstanceRunning } from '../lib/runningGames';
 
 interface HomeProps {
   onNavigate: (page: string) => void;
@@ -27,6 +29,7 @@ export function Home({ onNavigate }: HomeProps) {
   const launchGame = useInstanceStore((s) => s.launchGame);
   const loadInstances = useInstanceStore((s) => s.loadInstances);
   const selectInstance = useInstanceStore((s) => s.selectInstance);
+  const runningGameIds = useEventStore((s) => s.runningGameIds);
 
   const [menuInstance, setMenuInstance] = useState<string | null>(null);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
@@ -68,7 +71,14 @@ export function Home({ onNavigate }: HomeProps) {
     return () => document.removeEventListener('mousedown', handler);
   }, [bannerPickerFor]);
 
+  const rejectIfRunning = (instanceName: string): boolean => {
+    if (!isInstanceRunning(useEventStore.getState().runningGameIds, instanceName)) return false;
+    addToast(t('instances.appearance_locked_running'), 'warning');
+    return true;
+  };
+
   const setBanner = async (instanceName: string, value: string) => {
+    if (rejectIfRunning(instanceName)) return;
     try {
       await invoke('cmd_set_instance_banner', { instanceName, bannerData: value });
       setBannerPickerFor(null);
@@ -80,6 +90,7 @@ export function Home({ onNavigate }: HomeProps) {
   };
 
   const handlePickImage = async (instanceName: string, type: 'icon' | 'banner') => {
+    if (rejectIfRunning(instanceName)) return;
     try {
       const { open } = await import('@tauri-apps/plugin-dialog');
       const selected = await open({
@@ -254,7 +265,10 @@ export function Home({ onNavigate }: HomeProps) {
           </div>
         ) : (
           <div className="instance-grid">
-            {instances.map((inst) => (
+            {instances.map((inst) => {
+              const lockedRunning = isInstanceRunning(runningGameIds, inst.name);
+              const lockReason = t('instances.appearance_locked_running');
+              return (
               <div
                 key={inst.name}
                 className="instance-card"
@@ -293,14 +307,19 @@ export function Home({ onNavigate }: HomeProps) {
                   )}
                 </div>
                 <div className="instance-card__body instance-card__body--horizontal">
+                  <Tooltip content={lockedRunning ? lockReason : t('home.change_icon')}>
                   <button
                     type="button"
                     className="instance-card__icon icon-editable"
-                    style={{ position: 'relative', cursor: 'pointer' }}
-                    aria-label={t('home.change_icon')}
+                    style={{ position: 'relative', cursor: lockedRunning ? 'not-allowed' : 'pointer', opacity: lockedRunning ? 0.6 : 1 }}
+                    aria-label={lockedRunning ? `${t('home.change_icon')}: ${lockReason}` : t('home.change_icon')}
                     aria-haspopup="menu"
+                    aria-disabled={lockedRunning || undefined}
+                    disabled={lockedRunning}
+                    title={lockedRunning ? lockReason : undefined}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (lockedRunning) return;
                       if (menuInstance !== inst.name) {
                         // Capture the card's viewport rect: the menu is portaled
                         // to <body> (a child of the glass card would sample only
@@ -323,6 +342,7 @@ export function Home({ onNavigate }: HomeProps) {
                       </div>
                     )}
                   </button>
+                  </Tooltip>
                   <button
                     type="button"
                     className="instance-card__open instance-card__info"
@@ -383,18 +403,25 @@ export function Home({ onNavigate }: HomeProps) {
                     }}
                     onClick={(e) => e.stopPropagation()}
                   >
+                    {lockedRunning && (
+                      <div role="status" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', padding: '0 var(--space-xs) var(--space-xs)', maxWidth: 220 }}>
+                        {lockReason}
+                      </div>
+                    )}
                     <button
                       className="btn btn--ghost btn--sm"
-                      style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)' }}
-                      onClick={() => setBannerPickerFor(inst.name)}
+                      style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)', cursor: lockedRunning ? 'not-allowed' : undefined }}
+                      disabled={lockedRunning}
+                      onClick={() => { if (!lockedRunning) setBannerPickerFor(inst.name); }}
                     >
                       <Image size={16} />
                       {t('home.change_banner')}
                     </button>
                     <button
                       className="btn btn--ghost btn--sm"
-                      style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)' }}
-                      onClick={() => handlePickImage(inst.name, 'icon')}
+                      style={{ width: '100%', justifyContent: 'flex-start', gap: 'var(--space-sm)', cursor: lockedRunning ? 'not-allowed' : undefined }}
+                      disabled={lockedRunning}
+                      onClick={() => { if (!lockedRunning) handlePickImage(inst.name, 'icon'); }}
                     >
                       <Upload size={16} />
                       {t('home.change_icon')}
@@ -427,6 +454,11 @@ export function Home({ onNavigate }: HomeProps) {
                       <div style={{ fontSize: 'var(--font-size-sm)', fontWeight: 600, marginBottom: 'var(--space-sm)' }}>
                         {t('home.banner_presets')}
                       </div>
+                      {lockedRunning && (
+                        <div role="status" style={{ fontSize: 'var(--font-size-xs)', color: 'var(--text-secondary)', marginBottom: 'var(--space-sm)' }}>
+                          {lockReason}
+                        </div>
+                      )}
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-xs)', marginBottom: 'var(--space-sm)' }}>
                         {BANNER_PRESETS.map((p) => (
                           <Tooltip key={p.id} content={bannerLabel(p.id)}>
@@ -434,6 +466,7 @@ export function Home({ onNavigate }: HomeProps) {
                               type="button"
                               aria-label={bannerLabel(p.id)}
                               aria-pressed={inst.banner === `gradient:${p.id}`}
+                              disabled={lockedRunning}
                               onClick={() => setBanner(inst.name, `gradient:${p.id}`)}
                               style={{
                                 width: '100%',
@@ -441,7 +474,8 @@ export function Home({ onNavigate }: HomeProps) {
                                 padding: 0,
                                 borderRadius: 'var(--radius-sm)',
                                 background: p.gradient,
-                                cursor: 'pointer',
+                                cursor: lockedRunning ? 'not-allowed' : 'pointer',
+                                opacity: lockedRunning ? 0.55 : 1,
                                 border: inst.banner === `gradient:${p.id}` ? '2px solid var(--primary)' : '2px solid transparent',
                                 transition: 'border-color 0.15s',
                               }}
@@ -452,18 +486,20 @@ export function Home({ onNavigate }: HomeProps) {
                       <div style={{ display: 'flex', gap: 'var(--space-xs)' }}>
                         <button
                           className="btn btn--ghost btn--sm"
-                          style={{ flex: 1, justifyContent: 'center', gap: 'var(--space-xs)' }}
+                          style={{ flex: 1, justifyContent: 'center', gap: 'var(--space-xs)', cursor: lockedRunning ? 'not-allowed' : undefined }}
+                          disabled={lockedRunning}
                           onClick={() => handlePickImage(inst.name, 'banner')}
                         >
                           <Upload size={14} />
                           {t('home.upload_image')}
                         </button>
                         {inst.banner && (
-                          <Tooltip content={t('home.remove_banner')}>
+                          <Tooltip content={lockedRunning ? lockReason : t('home.remove_banner')}>
                             <button
                               className="btn btn--ghost btn--sm"
-                              style={{ justifyContent: 'center', color: 'var(--color-danger)' }}
+                              style={{ justifyContent: 'center', color: 'var(--color-danger)', cursor: lockedRunning ? 'not-allowed' : undefined }}
                               aria-label={t('home.remove_banner')}
+                              disabled={lockedRunning}
                               onClick={() => setBanner(inst.name, '')}
                             >
                               <X size={14} />
@@ -476,7 +512,8 @@ export function Home({ onNavigate }: HomeProps) {
                   document.body
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

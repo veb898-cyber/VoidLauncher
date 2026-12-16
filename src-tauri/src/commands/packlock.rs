@@ -3428,6 +3428,22 @@ mod update_integrity_tests {
         path
     }
 
+    fn fail_pack_lock_write(pack: &TestPack) {
+        crate::instances::set_atomic_write_test_hooks(
+            &pack.instance.join("pack-lock.json"),
+            crate::instances::AtomicWriteTestHooks {
+                before_replace: Some(Arc::new(|| {
+                    Err(std::io::Error::other("simulated pack-lock write failure"))
+                })),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn clear_pack_lock_write(pack: &TestPack) {
+        crate::instances::clear_atomic_write_test_hooks(&pack.instance.join("pack-lock.json"));
+    }
+
     fn installed_mod(name: &str, pid: &str, fid: &str) -> content::InstalledContent {
         content::InstalledContent {
             filename: name.to_string(),
@@ -4273,9 +4289,9 @@ mod update_integrity_tests {
         old_lock.write(&pack.instance).unwrap();
         let lock_before = std::fs::read(pack.instance.join("pack-lock.json")).unwrap();
 
-        // Controlled failure point: the atomic writer's temp path is blocked
-        // by a directory, so the lock write fails deterministically.
-        std::fs::create_dir_all(pack.instance.join(".pack-lock.json.tmp")).unwrap();
+        // Controlled failure point: the atomic writer refuses to publish the
+        // pack lock, so the lock write fails deterministically.
+        fail_pack_lock_write(&pack);
 
         let plan = ApplyPlan {
             installs: vec![content_install(
@@ -4294,6 +4310,7 @@ mod update_integrity_tests {
             &sample_lock("6"),
         )
         .expect_err("the blocked lock write must fail the update");
+        clear_pack_lock_write(&pack);
         assert!(err.contains("rolled back"), "got: {err}");
 
         assert_eq!(
@@ -4585,7 +4602,7 @@ mod update_integrity_tests {
         );
 
         // Controlled lock failure after the override replaced the old mod.
-        std::fs::create_dir_all(pack.instance.join(".pack-lock.json.tmp")).unwrap();
+        fail_pack_lock_write(&pack);
         let err = apply_and_commit(
             &pack.mc,
             &pack.instance,
@@ -4595,6 +4612,7 @@ mod update_integrity_tests {
             &sample_lock("6"),
         )
         .expect_err("the blocked lock write must fail the update");
+        clear_pack_lock_write(&pack);
         assert!(err.contains("rolled back"), "got: {err}");
 
         assert_eq!(

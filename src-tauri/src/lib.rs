@@ -29,6 +29,7 @@ mod integrity;
 mod java;
 mod java_download;
 pub mod jvm;
+mod keyed_lock;
 pub mod launch;
 mod launch_state;
 mod logger;
