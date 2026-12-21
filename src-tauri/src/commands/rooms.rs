@@ -525,6 +525,10 @@ pub async fn cmd_room_join_guest(
 /// (it is managed in the Tailscale admin console). The temporary hostname
 /// hint of a room created by an older build is restored and the VoidLink
 /// bridge is torn down.
+///
+/// Intentionally not gated by `rooms_enabled`: cleanup must remain callable
+/// after the feature is switched off (or if the config save teardown failed),
+/// and it can only tear down existing state.
 #[tauri::command]
 pub async fn cmd_room_leave(state: State<'_, AppState>) -> Result<RoomStatusPublic, String> {
     leave_room_and_restore(&state).await?;
@@ -534,6 +538,9 @@ pub async fn cmd_room_leave(state: State<'_, AppState>) -> Result<RoomStatusPubl
 /// Is there any room session (host or guest) right now? Used by Settings to
 /// warn before the experimental Rooms feature is disabled. Never starts a
 /// bridge or a discovery loop.
+///
+/// Read-only status query, intentionally callable while Rooms is disabled so
+/// Settings can detect a leftover session to warn about/clean up.
 #[tauri::command]
 pub fn cmd_room_session_active(state: State<'_, AppState>) -> bool {
     state.room_state.role() != RoomRole::None
@@ -687,10 +694,12 @@ pub async fn cmd_room_detect_minecraft_port(
 /// cannot be auto-jointed вЂ” use Direct Connect instead).
 #[tauri::command]
 pub fn cmd_room_join_args(
+    state: State<'_, AppState>,
     mc_version: String,
     host: String,
     port: u16,
 ) -> Result<Option<Vec<String>>, String> {
+    require_rooms_enabled(&state)?;
     if host.trim().is_empty() {
         return Err("Empty host".into());
     }
@@ -706,7 +715,9 @@ pub fn cmd_room_join_args(
 /// no Quick Play join log вЂ” e.g. legacy `--server/--port` up to 1.19.4).
 #[tauri::command]
 pub async fn cmd_room_quick_play_join_status(
+    state: State<'_, AppState>,
 ) -> Result<Option<crate::rooms::minecraft_connector::QuickJoinInfo>, String> {
+    require_rooms_enabled(&state)?;
     tauri::async_runtime::spawn_blocking(|| {
         let Some(path) = crate::game_logs::get_current_log_path() else {
             return Ok(None);
@@ -721,12 +732,25 @@ pub async fn cmd_room_quick_play_join_status(
 
 /// Revoke access: open the Tailscale Admin Console where the owner removes
 /// the guest's Machine Sharing grant.
+fn open_admin_console_gated(
+    state: &State<'_, AppState>,
+    open: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    require_rooms_enabled(state)?;
+    open()
+}
+
 #[tauri::command]
-pub fn cmd_room_open_admin_console(app: AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener()
-        .open_url("https://login.tailscale.com/admin/machines", None::<&str>)
-        .map_err(|e| e.to_string())
+pub fn cmd_room_open_admin_console(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    open_admin_console_gated(&state, || {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_url("https://login.tailscale.com/admin/machines", None::<&str>)
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Identity + port tuple produced by one discovery pass. The background loop
@@ -2236,5 +2260,148 @@ mod tests {
 
         supervisor.stop().await;
         assert!(!supervisor.live());
+    }
+
+    fn room_command_test_state(dir: &Path, enabled: bool) -> crate::AppState {
+        crate::AppState {
+            config: std::sync::Mutex::new(crate::AppConfig {
+                data_dir: dir.to_path_buf(),
+                rooms_enabled: enabled,
+                ..crate::AppConfig::default()
+            }),
+            auth_state: std::sync::Mutex::new(crate::auth::AuthState::default()),
+            launches: crate::launch_state::LaunchRegistry::new(),
+            pack_watcher: std::sync::Mutex::new(None),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            room_state: Arc::new(RoomStateManager::new(dir)),
+            tailscale: TailscaleManager::new(dir.to_path_buf()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
+        }
+    }
+
+    fn room_command_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_room_gate_{}_{}_{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auxiliary_room_commands_reject_direct_calls_while_disabled() {
+        let dir = room_command_test_dir("disabled");
+        let app = tauri::test::mock_app();
+        app.manage(room_command_test_state(&dir, false));
+        let state = app.state::<crate::AppState>();
+
+        let err = cmd_room_join_args(
+            state.clone(),
+            "1.21.4".to_string(),
+            "100.64.0.9".to_string(),
+            25565,
+        )
+        .expect_err("join args must be gated while Rooms is disabled");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+
+        let err = cmd_room_quick_play_join_status(state.clone())
+            .await
+            .expect_err("quick-play status must be gated while Rooms is disabled");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+
+        let opened = std::cell::Cell::new(false);
+        let err = open_admin_console_gated(&state, || {
+            opened.set(true);
+            Ok(())
+        })
+        .expect_err("admin console must be gated while Rooms is disabled");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+        assert!(!opened.get(), "the external browser action must not run");
+
+        // Cleanup/status helpers remain available for a disabled feature.
+        assert!(!cmd_room_session_active(state.clone()));
+        assert!(require_rooms_enabled(&state).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auxiliary_room_commands_keep_behavior_when_enabled_and_stop_after_disable() {
+        let dir = room_command_test_dir("enabled");
+        let app = tauri::test::mock_app();
+        app.manage(room_command_test_state(&dir, true));
+        let state = app.state::<crate::AppState>();
+
+        assert!(require_rooms_enabled(&state).is_ok());
+        let args = cmd_room_join_args(
+            state.clone(),
+            "1.21.4".to_string(),
+            "100.64.0.9".to_string(),
+            25565,
+        )
+        .expect("join args must work when Rooms is enabled");
+        let args = args.expect("1.21.4 has an auto-join mechanism");
+        assert!(
+            args.iter().any(|a| a.contains("100.64.0.9:25565")),
+            "unexpected join args: {args:?}"
+        );
+
+        // Empty host still reports the original validation error when enabled.
+        let err = cmd_room_join_args(
+            state.clone(),
+            "1.21.4".to_string(),
+            "   ".to_string(),
+            25565,
+        )
+        .expect_err("empty host must be rejected");
+        assert!(err.contains("Empty host"), "got: {err}");
+
+        // Quick-play status reads the current session's sidecar; point it at a
+        // path with no sidecar so the result is deterministic.
+        let no_log = dir.join("no-session.log");
+        crate::game_logs::set_current_log_path(no_log.to_string_lossy().to_string());
+        let status = cmd_room_quick_play_join_status(state.clone())
+            .await
+            .expect("quick-play status must work when Rooms is enabled");
+        assert!(status.is_none());
+        crate::game_logs::clear_current_log_path();
+
+        let opened = std::cell::Cell::new(false);
+        open_admin_console_gated(&state, || {
+            opened.set(true);
+            Ok(())
+        })
+        .expect("admin console must work when Rooms is enabled");
+        assert!(opened.get());
+
+        // Turning Rooms off in config immediately gates the same IPC calls.
+        {
+            let mut config = state.config.lock().unwrap();
+            config.rooms_enabled = false;
+        }
+        let err = cmd_room_join_args(
+            state.clone(),
+            "1.21.4".to_string(),
+            "100.64.0.9".to_string(),
+            25565,
+        )
+        .expect_err("join args must be gated after disabling Rooms");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+        let err = cmd_room_quick_play_join_status(state.clone())
+            .await
+            .expect_err("quick-play status must be gated after disabling Rooms");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+        let opened = std::cell::Cell::new(false);
+        let err = open_admin_console_gated(&state, || {
+            opened.set(true);
+            Ok(())
+        })
+        .expect_err("admin console must be gated after disabling Rooms");
+        assert!(err.contains("Rooms are disabled"), "got: {err}");
+        assert!(!opened.get(), "the external browser action must not run");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

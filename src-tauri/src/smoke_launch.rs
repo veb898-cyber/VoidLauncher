@@ -613,7 +613,28 @@ async fn install_version(config: &AppConfig, mc: &str) -> Result<versions::Versi
         .assets_dir()
         .join("indexes")
         .join(format!("{}.json", vi.assets));
-    if !idx_path.exists() {
+    // Reusing a data dir after an interrupted run may leave a valid index
+    // file with only a subset of its objects downloaded. Only skip the asset
+    // download when the existing index and every referenced object validate;
+    // otherwise redownload the index and repair/download the objects.
+    let assets_ready = if idx_path.exists() {
+        versions::load_validated_asset_index(&idx_path)
+            .ok()
+            .and_then(|index| {
+                crate::verify::check_asset_objects_for_launch(&config.assets_dir(), &index).ok()
+            })
+            .is_some_and(|check| check.is_healthy())
+    } else {
+        false
+    };
+    if !assets_ready {
+        if idx_path.exists() {
+            report_line(&format!(
+                "{} cached assets are incomplete; refreshing assets...",
+                mc
+            ));
+            let _ = std::fs::remove_file(&idx_path);
+        }
         versions::prepare_asset_index_path(&config.assets_dir(), &idx_path)
             .map_err(|e| e.to_string())?;
         let bytes = versions::fetch_asset_index_bytes(

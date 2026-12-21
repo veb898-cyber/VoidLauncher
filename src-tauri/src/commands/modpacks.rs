@@ -102,6 +102,9 @@ pub async fn cmd_install_atlauncher_modpack(
 ) -> Result<crate::import::ImportOutcome, String> {
     let _pause_scope = crate::download::PausableInstallScope::begin();
     validate_instance_name(&instance_name)?;
+    // ATLauncher install writes loader libraries and prepares shared game
+    // files; keep cache clearing out for the whole command.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()
@@ -226,6 +229,9 @@ pub async fn cmd_install_curseforge_modpack(
 ) -> Result<crate::import::ImportOutcome, String> {
     let _pause_scope = crate::download::PausableInstallScope::begin();
     validate_instance_name(&instance_name)?;
+    // CurseForge import + preparation writes shared libraries/assets/version
+    // files; keep cache clearing out for the whole command.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let (instances_dir, api_key, libraries_dir) = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         (
@@ -480,6 +486,9 @@ pub async fn cmd_install_modrinth_modpack(
 ) -> Result<crate::import::ImportOutcome, String> {
     let _pause_scope = crate::download::PausableInstallScope::begin();
     validate_instance_name(&instance_name)?;
+    // Modrinth import + preparation writes shared libraries/assets/version
+    // files; keep cache clearing out for the whole command.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()

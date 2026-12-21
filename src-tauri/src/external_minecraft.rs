@@ -97,26 +97,9 @@ impl ExternalGameProbe for SystemExternalGameProbe {
 
             // A PID is not an identity. Only report a match when the exact
             // process identity can still be read for that PID.
-            let IdentityProbe::Found(identity) = read_identity(pid.as_u32()) else {
+            let Some(identity) = verified_identity(*pid, process) else {
                 continue;
             };
-            if process
-                .exe()
-                .and_then(|exe| exe.to_str())
-                .map(crate::running_state::normalize_exe)
-                .is_some_and(|exe| exe != identity.exe)
-            {
-                // The pid was reused between enumeration and the identity
-                // read. Never treat that as the game we just inspected.
-                continue;
-            }
-            // The executable is identical for every Java process, so also
-            // compare the creation second. This catches a pid reused by a
-            // different java.exe between enumeration and the identity read.
-            let enumerated_created = process.start_time();
-            if enumerated_created != 0 && enumerated_created != creation_seconds(identity.created) {
-                continue;
-            }
 
             return Some(ExternalGame {
                 game_dir: candidate,
@@ -125,6 +108,84 @@ impl ExternalGameProbe for SystemExternalGameProbe {
         }
         None
     }
+}
+
+/// Best-effort detection of a Minecraft process started outside VoidLauncher
+/// that is using the launcher's shared `libraries/` or `assets/` cache (for
+/// example a game left alive after the launcher crashed before recording its
+/// PID file, or another launcher pointed at the same data directory).
+///
+/// Only Java processes with Minecraft-style arguments and a verifiable
+/// process identity are considered. Unreadable command lines are ignored, so
+/// this is an additional guard, never the only one.
+pub fn external_game_using_cache(data_dir: &Path) -> Option<ExternalGame> {
+    let libraries = normalize_game_dir(&data_dir.join("libraries"));
+    let assets = normalize_game_dir(&data_dir.join("assets"));
+    for (pid, process) in refresh_processes().processes() {
+        if !looks_like_java(process.exe()) || !looks_like_minecraft(process.cmd()) {
+            continue;
+        }
+        let uses_cache = process.cmd().iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            path_token_contains(&arg, &libraries) || path_token_contains(&arg, &assets)
+        });
+        if !uses_cache {
+            continue;
+        }
+        let Some(identity) = verified_identity(*pid, process) else {
+            continue;
+        };
+        let game_dir = game_dir_from_args(process.cmd())
+            .or_else(|| process.cwd().map(Path::to_path_buf))
+            .unwrap_or_default();
+        return Some(ExternalGame { game_dir, identity });
+    }
+    None
+}
+
+fn verified_identity(pid: sysinfo::Pid, process: &sysinfo::Process) -> Option<ProcessIdentity> {
+    let IdentityProbe::Found(identity) = read_identity(pid.as_u32()) else {
+        return None;
+    };
+    if process
+        .exe()
+        .and_then(|exe| exe.to_str())
+        .map(crate::running_state::normalize_exe)
+        .is_some_and(|exe| exe != identity.exe)
+    {
+        // The pid was reused between enumeration and the identity read. Never
+        // treat that as the game we just inspected.
+        return None;
+    }
+    // The executable is identical for every Java process, so also compare the
+    // creation second. This catches a pid reused by a different java.exe
+    // between enumeration and the identity read.
+    let enumerated_created = process.start_time();
+    if enumerated_created != 0 && enumerated_created != creation_seconds(identity.created) {
+        return None;
+    }
+    Some(identity)
+}
+
+/// Does `argument` contain `normalized_dir` as a complete path boundary?
+/// Classpath arguments contain several `;`-separated paths and may use either
+/// slash direction; a mere prefix (`libraries2`) must not match.
+fn path_token_contains(argument: &str, normalized_dir: &str) -> bool {
+    if normalized_dir.is_empty() {
+        return false;
+    }
+    let haystack = argument.replace('/', "\\").to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = haystack[from..].find(normalized_dir) {
+        let start = from + found;
+        let end = start + normalized_dir.len();
+        let boundary = haystack[end..].chars().next();
+        if boundary.is_none() || matches!(boundary, Some('\\' | ';' | '"' | '\'')) {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 fn refresh_processes() -> System {
@@ -391,6 +452,28 @@ mod tests {
             creation_seconds((11_644_473_600 + 1_700_000_000) * 10_000_000 + 9_999_999),
             1_700_000_000
         );
+    }
+
+    #[test]
+    fn cache_path_detection_matches_complete_path_boundaries() {
+        let libs = r"c:\users\me\appdata\roaming\voidlauncher\libraries";
+        let assets = r"c:\users\me\appdata\roaming\voidlauncher\assets";
+        assert!(path_token_contains(
+            &format!(r"-cp {libs}\com\foo.jar;{libs}\com\bar.jar"),
+            libs
+        ));
+        assert!(path_token_contains(
+            &format!(r"--assetsDir {}", assets.replace('\\', "/")),
+            assets
+        ));
+        assert!(path_token_contains(&format!(r#""{assets}""#), assets));
+        assert!(!path_token_contains(&format!(r"-cp {libs}2\foo.jar"), libs));
+        assert!(!path_token_contains(
+            r"-cp C:\other\libraries\foo.jar",
+            libs
+        ));
+        assert!(!path_token_contains("--version 1.20.1", libs));
+        assert!(!path_token_contains("anything", ""));
     }
 
     #[test]

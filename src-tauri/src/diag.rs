@@ -22,6 +22,7 @@ fn test_state() -> AppState {
             &PathBuf::from(DATA_DIR),
         )),
         tailscale: crate::rooms::tailscale::TailscaleManager::new(PathBuf::from(DATA_DIR)),
+        cache_gate: crate::cache_gate::new_cache_gate(),
     }
 }
 

@@ -105,6 +105,10 @@ pub async fn cmd_verify_instance(
     mode: Option<String>,
 ) -> Result<verify::VerifyReport, String> {
     super::instances::validate_instance_name(&instance_name)?;
+    // Verify hashes shared libraries/assets; keep cache clearing from
+    // deleting them mid-scan. The owned lease moves into the blocking worker
+    // together with the instance reservation.
+    let cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     // Verification is read-only, but install/repair/launch can replace the
     // same files. Reserve the instance atomically for the entire scan so the
     // report cannot mix pre- and post-publication states.
@@ -122,6 +126,7 @@ pub async fn cmd_verify_instance(
         // Dropping the command future therefore cannot release the instance
         // while the scanner still reads it.
         let _verify_reservation = verify_reservation;
+        let _cache_use = cache_use;
         let instance =
             instances::get_instance(&instances_dir, &instance_name).map_err(|e| e.to_string())?;
         let report = verify::verify_instance_scoped_mode(&config, &instance, scope, mode);
@@ -171,12 +176,15 @@ pub async fn cmd_repair_instance(
 ) -> Result<verify::RepairSummary, String> {
     // Reserve the instance before reading its config: a delete/save that
     // started just before this command must not let repair recreate files in
-    // a disappeared instance directory.
+    // a disappeared instance directory. Repair also replaces shared
+    // libraries/assets, so hold the cache read lease for its whole duration.
+    let cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let (config, reservation) = acquire_repair_command(state.inner(), &instance_name)?;
     let instance = instances::get_instance(&config.instances_dir(), &instance_name)
         .map_err(|e| e.to_string())?;
     let result = verify::repair_instance(&app, &config, &instance).await;
     drop(reservation);
+    drop(cache_use);
     result.map_err(|e| e.to_string())
 }
 
@@ -201,6 +209,7 @@ mod tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(dir)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(dir.to_path_buf()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 

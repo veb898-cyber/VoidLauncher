@@ -589,6 +589,7 @@ mod tests {
                 data_dir,
             )),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(data_dir.to_path_buf()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 

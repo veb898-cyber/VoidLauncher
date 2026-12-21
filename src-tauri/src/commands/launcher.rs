@@ -84,6 +84,10 @@ pub async fn cmd_install_version(
     instance_id: String,
     install_id: Option<String>,
 ) -> Result<String, String> {
+    // Installing a version writes shared libraries/assets and version JSON.
+    // Do not let cache clearing delete those directories mid-install, and do
+    // not start an install while a clear owns the cache.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()
@@ -632,10 +636,19 @@ struct LaunchReservationState {
     token: crate::launch_state::LaunchToken,
     /// Still holds a `Starting` entry; becomes false after `mark_running`.
     holds_start: std::sync::atomic::AtomicBool,
+    /// Read lease on the shared cache held for the whole preparation phase.
+    /// Released when the game becomes `Running` (the registry then blocks
+    /// cache clearing) or when this reservation is dropped.
+    cache_use: std::sync::Mutex<Option<crate::cache_gate::CacheUseGuard>>,
 }
 
 impl LaunchReservation {
     fn acquire(state: &AppState, instance_name: &str) -> Result<Self, String> {
+        // Take the shared-cache read lease before reserving the instance.
+        // Cache clearing takes the write lease exclusively, so either this
+        // launch fails immediately with a clear message, or clearing cannot
+        // start until preparation has finished.
+        let cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
         let token = state
             .launches
             .begin_launch(instance_name)
@@ -663,6 +676,7 @@ impl LaunchReservation {
                 instance_name: instance_name.to_string(),
                 token,
                 holds_start: std::sync::atomic::AtomicBool::new(true),
+                cache_use: std::sync::Mutex::new(Some(cache_use)),
             }),
         })
     }
@@ -686,6 +700,17 @@ impl LaunchReservation {
         self.state
             .holds_start
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The instance is now `Running` in the registry, which already blocks
+        // cache clearing; release the preparation read lease.
+        let cache_use = self
+            .state
+            .cache_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(guard) = cache_use {
+            guard.release();
+        }
     }
 
     /// Token identifying this reservation, handed to the exit handler so it
@@ -2315,6 +2340,7 @@ fn ensure_loader_mc_match(
 /// delete or launch cannot invalidate the instance between reading its config
 /// and saving the installed profile.
 pub(crate) struct LoaderInstallContext<'a> {
+    _cache_use: crate::cache_gate::CacheUseGuard,
     _mutation: crate::commands::instances::InstanceMutationGuard<'a>,
     _name: instances::InstanceNameReservation,
     instances_dir: std::path::PathBuf,
@@ -2325,6 +2351,9 @@ pub(crate) struct LoaderInstallContext<'a> {
 
 impl<'a> LoaderInstallContext<'a> {
     pub(crate) fn acquire(state: &'a AppState, instance_name: &str) -> Result<Self, String> {
+        // Loader install/update writes shared libraries: take the cache read
+        // lease before the instance reservation.
+        let cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
         // No config lock may be held here: the mutation guard reads data_dir
         // through the same mutex.
         let mutation =
@@ -2342,6 +2371,7 @@ impl<'a> LoaderInstallContext<'a> {
         let instance =
             instances::get_instance(&instances_dir, instance_name).map_err(|e| e.to_string())?;
         Ok(Self {
+            _cache_use: cache_use,
             _mutation: mutation,
             _name: name,
             instances_dir,
@@ -3402,6 +3432,7 @@ mod tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&dir)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(dir),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 
@@ -3729,6 +3760,48 @@ mod tests {
         assert!(err.contains("already starting"), "got: {err}");
 
         drop(reservation);
+    }
+
+    #[test]
+    fn launch_preparation_coordinates_with_cache_clearing() {
+        let state = test_state();
+        let reservation = LaunchReservation::acquire(&state, "Pack").expect("reserve");
+        assert!(
+            crate::cache_gate::try_begin_cache_clear(&state.cache_gate).is_err(),
+            "cache clearing must be refused while launch preparation uses the cache"
+        );
+        drop(reservation);
+
+        // While a clear owns the write lease, a new launch fails before
+        // reserving the instance and explains why.
+        let clear = crate::cache_gate::try_begin_cache_clear(&state.cache_gate)
+            .expect("preparation released the read lease");
+        let err = LaunchReservation::acquire(&state, "Pack")
+            .err()
+            .expect("launch must be refused during cache clearing");
+        assert!(err.contains("Cache clearing is in progress"), "got: {err}");
+        assert_eq!(state.launches.phase("Pack"), None);
+        drop(clear);
+
+        // A failed reservation (instance already being edited) must not leak
+        // the cache read lease.
+        let edit = state.launches.begin_edit("Pack").expect("edit");
+        assert!(LaunchReservation::acquire(&state, "Pack").is_err());
+        let clear = crate::cache_gate::try_begin_cache_clear(&state.cache_gate)
+            .expect("failed launch released the cache read lease");
+        drop(clear);
+        assert!(state.launches.release("Pack", edit));
+
+        // Once the launch is Running, the preparation lease is released but
+        // the registry's Running phase still blocks clearing.
+        let mut reservation = LaunchReservation::acquire(&state, "Pack").expect("reserve");
+        let token = reservation.token();
+        reservation.mark_running(None);
+        let clear = crate::cache_gate::try_begin_cache_clear(&state.cache_gate)
+            .expect("preparation lease is released on mark_running");
+        drop(clear);
+        assert!(state.launches.any_running_or_starting());
+        assert!(state.launches.release("Pack", token));
     }
 
     #[test]
@@ -4392,6 +4465,7 @@ mod tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(dir)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(dir.to_path_buf()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 

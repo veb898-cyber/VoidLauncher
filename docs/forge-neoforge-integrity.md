@@ -202,11 +202,13 @@ been verified.
   Java selector. When no compatible Java is installed, the existing managed
   Java download is reused; install/failed-download errors are reported instead
   of being promised as a download that never runs. A user-configured Java path
-  is never silently replaced. The existing managed-Java downloader is outside
-  PR #20: if Adoptium omits or returns a malformed archive checksum, that
-  inherited downloader may fall back to TLS-only transport; this is not
-  claimed as publisher-authenticated Java. That limitation is tracked
-  separately from Forge/NeoForge artifact verification.
+  is never silently replaced. Managed Java archives taken from the Adoptium
+  API always require the publisher SHA-256 from that metadata: a missing,
+  malformed or mismatching checksum fails closed before extraction or
+  publication, and the existing runtime remains in place. The downloader is
+  outside PR #20 and its large archive still has no resume/retry for a
+  mid-stream body failure; that is a separate availability hardening item,
+  not an integrity fallback.
 - When Repair returns a summary, it is kept separately from the subsequent
   Verify report: repaired/failed counters and error details remain visible
   after the automatic re-verify, and a partial Repair is never presented as a
@@ -231,14 +233,17 @@ been verified.
   returns Busy. The loader cache inspection additionally uses a non-blocking
   operation-lock attempt and reports `verification_incomplete`/Busy instead of
   returning a partial healthy report.
-- The instance identity used by Verify, Repair and the logs UI is the existing
+- Verify, Repair and the logs UI address an existing instance by its
   `Instance::name`, which is also the instance directory name for launcher-
   managed instances. Create, save/rename, import and duplicate enforce
   case-insensitive uniqueness of that name (including the name reservation used
   while a directory operation is in flight), so two launcher instances cannot
-  share it. No separate UUID or canonical-path identity is stored; this
-  document does not claim that two externally copied folders with hand-edited
-  duplicate names are distinguishable.
+  share it. Instance metadata also carries a separate stable `Instance::id`
+  (a UUID persisted in `instance.json`, generated for new and legacy
+  instances, kept across renames and regenerated for duplicates), which the
+  playtime ledger uses as its key. This document does not claim that two
+  externally copied folders with hand-edited duplicate names/ids are
+  distinguishable by the name-keyed Verify, Repair or logs paths.
 
 ## Legacy profiles and offline behavior
 
@@ -472,11 +477,12 @@ platform.
   local corruption/staleness but is not publisher authenticity.
 - The first launch of a legacy profile with no stored checksum requires online
   metadata or repository-sidecar access.
-- The managed Java downloader is inherited outside PR #20. If Adoptium omits
-  the archive checksum, or returns a malformed value, it may continue with TLS
-  transport rather than publisher authentication. Its large archive also has no
-  resume/retry for a mid-stream body failure. This is a separate future
-  hardening item, not a Forge/NeoForge publisher verification guarantee.
+- The managed Java downloader is inherited outside PR #20. It requires a valid
+  Adoptium SHA-256 digest for every install and update and fails closed before
+  extraction/publication when the checksum is missing, malformed or does not
+  match. Its large archive still has no resume/retry for a mid-stream body
+  failure. This is a separate availability hardening item, not a Forge/NeoForge
+  publisher verification guarantee.
 - Process-kill recovery is tested; power-loss durability and same-user
   malicious tampering are not guaranteed.
 - A committed generation with a damaged target becomes Recovery Required. The

@@ -1308,12 +1308,7 @@ async fn download_java_runtime_inner(
         }
     }
 
-    verify_archive_checksum_impl(
-        &archive_path,
-        expected_checksum.as_deref(),
-        replace_existing,
-    )
-    .inspect_err(|_| {
+    verify_archive_checksum(&archive_path, expected_checksum.as_deref()).inspect_err(|_| {
         let _ = std::fs::remove_file(&archive_path);
     })?;
 
@@ -1537,14 +1532,15 @@ fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<()> {
             _ => continue,
         };
 
-        // Refuse path traversal: entries like "jdk-21/../evil.exe" must not
-        // escape dest_dir (defense against a malicious/truncated archive).
-        if crate::download::is_unsafe_archive_path(&relative) {
-            return Err(LauncherError::Download(format!(
-                "Archive entry has an unsafe path: {}",
-                full_name
-            )));
-        }
+        // Use the same strict path policy as imports, pack locks, restores and
+        // native extraction. It rejects traversal including Windows trailing
+        // dot/space aliases (`.. `), rooted/drive/NTFS-stream paths, control
+        // and invalid filename characters and reserved device names. Real
+        // JDK archives only contain ordinary relative paths below the single
+        // top-level directory stripped above.
+        crate::import::check_safe_relative(&relative).map_err(|_| {
+            LauncherError::Download(format!("Archive entry has an unsafe path: {}", full_name))
+        })?;
 
         let out_path = dest_dir.join(&relative);
         if !out_path.starts_with(dest_dir) {
@@ -1589,42 +1585,34 @@ fn sha256_hex(path: &std::path::Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Verify a downloaded archive against the checksum the Adoptium API returned.
+/// Verify a downloaded archive against the SHA-256 checksum the Adoptium API
+/// returned for the exact package.
 ///
-/// Adoptium publishes SHA-256 hex digests on the package object. For a fresh
-/// install a missing checksum is tolerated (TLS still protects the transport).
-/// For a security update the caller requires it: replacing a working runtime
-/// with unverified bytes would be a downgrade of the integrity guarantee.
-fn verify_archive_checksum_impl(
-    path: &std::path::Path,
-    expected: Option<&str>,
-    require_checksum: bool,
-) -> Result<()> {
+/// Every install, including a first-time fresh install, requires a valid
+/// 64-character hexadecimal SHA-256 digest from Adoptium. Missing, empty,
+/// malformed or mismatching metadata fails closed before extraction or
+/// publication; no weaker transport-only fallback is allowed. The existing
+/// published runtime is only replaced after this and extraction/probe succeed.
+fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
     let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
-        if require_checksum {
-            return Err(LauncherError::Download(
-                "Adoptium returned no SHA-256 checksum for the Java update; refusing to install it"
-                    .into(),
-            ));
-        }
-        tracing::warn!(
+        tracing::error!(
             target: "launcher",
-            "Adoptium returned no checksum for Java archive; skipping integrity verification"
+            "Adoptium returned no SHA-256 checksum for the Java archive; refusing to install it"
         );
-        return Ok(());
+        return Err(LauncherError::Download(
+            "Adoptium returned no SHA-256 checksum for the Java archive; refusing to install it"
+                .into(),
+        ));
     };
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        if require_checksum {
-            return Err(LauncherError::Download(
-                "Adoptium returned an invalid SHA-256 checksum for the Java update; refusing to install it"
-                    .into(),
-            ));
-        }
-        tracing::warn!(
+        tracing::error!(
             target: "launcher",
-            "Unexpected checksum format from Adoptium; skipping integrity verification"
+            "Adoptium returned an invalid SHA-256 checksum for the Java archive; refusing to install it"
         );
-        return Ok(());
+        return Err(LauncherError::Download(
+            "Adoptium returned an invalid SHA-256 checksum for the Java archive; refusing to install it"
+                .into(),
+        ));
     }
 
     let actual = sha256_hex(path)?;
@@ -1643,11 +1631,6 @@ fn verify_archive_checksum_impl(
 
     tracing::info!(target: "launcher", "Java archive checksum verified (SHA-256)");
     Ok(())
-}
-
-#[cfg(test)]
-fn verify_archive_checksum(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
-    verify_archive_checksum_impl(path, expected, false)
 }
 
 #[cfg(test)]
@@ -1689,40 +1672,44 @@ mod tests {
     }
 
     #[test]
-    fn checksum_skips_when_missing_or_unrecognized_format() {
-        let file = unique("skip");
-        let content = [0u8; 4096];
-        std::fs::write(&file, content).unwrap();
+    fn checksum_rejects_missing_or_malformed_digest() {
+        let file = unique("missing_or_bad");
+        std::fs::write(&file, [0u8; 4096]).unwrap();
 
-        assert!(verify_archive_checksum(&file, None).is_ok());
-        assert!(verify_archive_checksum(&file, Some("")).is_ok());
-        assert!(verify_archive_checksum(&file, Some("   ")).is_ok());
-        // Not a 64-char hex digest (e.g. sha512 or an unexpected scheme) вЂ” tolerate.
-        assert!(verify_archive_checksum(&file, Some("deadbeef")).is_ok());
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("deadbeef"),
+            Some("0123456789abcdef".repeat(8).as_str()),
+            Some("g".repeat(64).as_str()),
+        ] {
+            let result = verify_archive_checksum(&file, bad);
+            assert!(
+                result.is_err(),
+                "missing/malformed digest must fail closed: {bad:?}"
+            );
+        }
+        let truncated = "a".repeat(63);
         assert!(
-            verify_archive_checksum(&file, Some("0123456789abcdef".repeat(8).as_str())).is_ok()
+            verify_archive_checksum(&file, Some(&truncated)).is_err(),
+            "a truncated digest must fail closed"
+        );
+        let overlong = "a".repeat(65);
+        assert!(
+            verify_archive_checksum(&file, Some(&overlong)).is_err(),
+            "an overlong digest must fail closed"
         );
 
         let _ = std::fs::remove_file(&file);
     }
 
     #[test]
-    fn updates_require_a_valid_sha256_digest() {
-        let file = unique("require");
+    fn checksum_accepts_uppercase_sha256() {
+        let file = unique("upper");
         std::fs::write(&file, b"archive bytes").unwrap();
-        let expected = sha256_hex(&file).unwrap();
-
-        for missing in [None, Some(""), Some("   "), Some("deadbeef")] {
-            let result = verify_archive_checksum_impl(&file, missing, true);
-            assert!(
-                result.is_err(),
-                "a security update must reject missing/invalid digest {:?}",
-                missing
-            );
-        }
-        assert!(verify_archive_checksum_impl(&file, Some(&expected), true).is_ok());
-        std::fs::write(&file, b"changed archive bytes").unwrap();
-        assert!(verify_archive_checksum_impl(&file, Some(&expected), true).is_err());
+        let expected = sha256_hex(&file).unwrap().to_ascii_uppercase();
+        assert!(verify_archive_checksum(&file, Some(&expected)).is_ok());
         let _ = std::fs::remove_file(&file);
     }
 
@@ -1752,6 +1739,154 @@ mod tests {
         extract_archive(&valid, &valid_dest).unwrap();
         assert!(find_java_in_dir(&valid_dest).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, bytes) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_archive_extracts_a_normal_jdk_layout() {
+        let dir = unique("jdk-layout");
+        let archive = dir.join("jdk.zip");
+        let dest = dir.join("staging");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_zip(
+            &archive,
+            &[
+                ("jdk-21.0.13.1+12/", b""),
+                ("jdk-21.0.13.1+12/bin/", b""),
+                ("jdk-21.0.13.1+12/bin/java.exe", b"fake-java"),
+                ("jdk-21.0.13.1+12/release", b"JAVA_VERSION=\"21\""),
+                ("jdk-21.0.13.1+12/lib/security/default.policy", b"policy"),
+                ("jdk-21.0.13.1+12/conf/security/java.security", b"security"),
+            ],
+        );
+
+        extract_archive(&archive, &dest).unwrap();
+        let java = find_java_in_dir(&dest).expect("bin/java.exe must be found");
+        assert_eq!(std::fs::read(&java).unwrap(), b"fake-java");
+        assert!(dest.join("release").is_file());
+        assert!(dest.join("lib/security/default.policy").is_file());
+        assert!(dest.join("conf/security/java.security").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_archive_rejects_unsafe_windows_paths() {
+        let root = unique("unsafe-paths");
+        std::fs::create_dir_all(&root).unwrap();
+        let safe_dest = root.join("dest");
+        std::fs::create_dir_all(&safe_dest).unwrap();
+
+        for (index, entry) in [
+            "jdk-21/../escape.txt",
+            "jdk-21/.. /escape.txt",
+            "jdk-21/sub/... /escape.txt",
+            "jdk-21/sub/file.txt:stream",
+            "jdk-21/C:/escape.txt",
+            "jdk-21//abs.txt",
+            "jdk-21/\\server\\share\\escape.txt",
+            "jdk-21/CON",
+            "jdk-21/sub/NUL.txt",
+            "jdk-21/sub/bad?.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let archive = root.join(format!("bad-{index}.zip"));
+            write_test_zip(&archive, &[(entry, b"payload")]);
+            let dest = root.join(format!("dest-{index}"));
+            let result = extract_archive(&archive, &dest);
+            assert!(
+                result.is_err(),
+                "unsafe archive entry {entry:?} must be rejected"
+            );
+            assert!(
+                !root.join("escape.txt").exists()
+                    && !root.join("abs.txt").exists()
+                    && !root.join("stream").exists(),
+                "rejected entry must not create files outside the staging directory"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_checksum_or_extraction_preserves_the_previous_runtime() {
+        let root = unique("preserve-old");
+        let java_dir = root.join("java");
+        let runtime = java_dir.join("jdk-21");
+        std::fs::create_dir_all(runtime.join("bin")).unwrap();
+        std::fs::write(runtime.join("bin/java.exe"), b"old-java").unwrap();
+        std::fs::write(runtime.join("old-marker.txt"), b"old").unwrap();
+
+        let archive = root.join("new.zip");
+        write_test_zip(
+            &archive,
+            &[
+                ("jdk-21/bin/java.exe", b"new-java"),
+                ("jdk-21/release", b"new-release"),
+            ],
+        );
+        let good = sha256_hex(&archive).unwrap();
+
+        // Missing, malformed and mismatching checksums all abort before
+        // extraction or publication; the working runtime stays intact.
+        let mismatching = "0".repeat(64);
+        let mismatching = if mismatching == good {
+            "1".repeat(64)
+        } else {
+            mismatching
+        };
+        for bad in [None, Some(""), Some("deadbeef"), Some(mismatching.as_str())] {
+            assert!(verify_archive_checksum(&archive, bad).is_err());
+            assert_eq!(
+                std::fs::read(runtime.join("bin/java.exe")).unwrap(),
+                b"old-java",
+                "failed checksum must not touch the published runtime"
+            );
+            assert!(runtime.join("old-marker.txt").is_file());
+        }
+
+        // A malicious archive with a matching checksum is rejected at
+        // extraction and still does not publish or replace the old runtime.
+        let malicious = root.join("malicious.zip");
+        write_test_zip(&malicious, &[("jdk-21/.. /escape.txt", b"payload")]);
+        let malicious_sha = sha256_hex(&malicious).unwrap();
+        verify_archive_checksum(&malicious, Some(&malicious_sha)).unwrap();
+        let bad_staging = java_dir.join(".jdk-21-bad.tmp");
+        assert!(extract_archive(&malicious, &bad_staging).is_err());
+        assert_eq!(
+            std::fs::read(runtime.join("bin/java.exe")).unwrap(),
+            b"old-java"
+        );
+        assert!(runtime.join("old-marker.txt").is_file());
+
+        // A valid checksum and a normal JDK layout stage and publish the new
+        // runtime through the existing transactional publish helper.
+        verify_archive_checksum(&archive, Some(&good)).unwrap();
+        let staging = java_dir.join(".jdk-21-new.tmp");
+        std::fs::create_dir_all(&staging).unwrap();
+        extract_archive(&archive, &staging).unwrap();
+        assert!(find_java_in_dir(&staging).is_some());
+        publish_staged_runtime(&staging, &runtime, &java_dir, 21).unwrap();
+        assert_eq!(
+            std::fs::read(runtime.join("bin/java.exe")).unwrap(),
+            b"new-java"
+        );
+        assert!(!runtime.join("old-marker.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
