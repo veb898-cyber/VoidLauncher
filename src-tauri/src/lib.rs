@@ -3,6 +3,7 @@ mod atlauncher;
 mod auth;
 pub mod authlib_injector;
 mod bug_report;
+mod cache_gate;
 mod commands;
 pub mod compatibility;
 pub mod config;
@@ -76,6 +77,9 @@ pub struct AppState {
     pub room_state: Arc<rooms::room_state::RoomStateManager>,
     /// Tailscale integration handle.
     pub tailscale: rooms::tailscale::TailscaleManager,
+    /// Shared readers/writer gate between cache clearing and operations that
+    /// use the shared assets/libraries cache.
+    pub cache_gate: cache_gate::CacheGate,
 }
 
 /// Handle to an active file system watcher; dropping stops the watcher
@@ -578,6 +582,7 @@ pub fn run() {
             active_sessions: Mutex::new(HashMap::new()),
             room_state: Arc::new(rooms::room_state::RoomStateManager::new(&data_dir)),
             tailscale: rooms::tailscale::TailscaleManager::new(data_dir.clone()),
+            cache_gate: cache_gate::new_cache_gate(),
         })
         .invoke_handler(tauri::generate_handler![
             commands::auth::cmd_start_login,

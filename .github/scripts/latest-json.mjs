@@ -3,8 +3,11 @@
 // workflow. This script is deliberately dependency-free so it can run in CI
 // and in local unit tests without a network or a Tauri installation.
 
+import { createHash, createPublicKey, verify as verifyEd25519 } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 const VERSION_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
@@ -345,6 +348,160 @@ export function readSignatureFile(path) {
   return normalizeSignature(readFileSync(path, "utf8"));
 }
 
+function decodeBase64Bytes(value, label) {
+  const text = String(value ?? "").trim();
+  if (
+    text.length === 0 ||
+    text.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(text)
+  ) {
+    throw new Error(`${label} is not valid base64`);
+  }
+  return Buffer.from(text, "base64");
+}
+
+function parseUpdaterPublicKey(configuredPubkey) {
+  const text = String(configuredPubkey ?? "").trim();
+  if (!text) {
+    throw new Error("The Tauri updater public key is missing from tauri.conf.json");
+  }
+
+  // Tauri stores base64(minisign.pub text) in plugins.updater.pubkey.
+  const minisignText = Buffer.from(text, "base64").toString("utf8");
+  const lines = minisignText.trim().split(/\r?\n/);
+  if (
+    lines.length !== 2 ||
+    !lines[0].startsWith("untrusted comment: ")
+  ) {
+    throw new Error("The Tauri updater public key is not a minisign public key file");
+  }
+
+  const raw = decodeBase64Bytes(lines[1], "Tauri updater public key");
+  if (raw.length !== 42) {
+    throw new Error("The Tauri updater public key has an unexpected length");
+  }
+  const algorithm = raw.subarray(0, 2).toString("hex");
+  if (algorithm !== "4564" && algorithm !== "4544") {
+    throw new Error("The Tauri updater public key uses an unsupported algorithm");
+  }
+  return {
+    keyId: raw.subarray(2, 10),
+    key: raw.subarray(10, 42),
+  };
+}
+
+function parseUpdaterSignature(signatureText) {
+  let text = String(signatureText ?? "").replace(/\r\n/g, "\n").trim();
+  // Tauri's .sig file and latest.json signature field contain base64 of the
+  // four-line minisign signature text; accept raw minisign text as well.
+  if (!text.includes("\n")) {
+    text = decodeBase64Bytes(text, "Tauri updater signature")
+      .toString("utf8")
+      .replace(/\r\n/g, "\n")
+      .trim();
+  }
+  const lines = text.split("\n");
+  if (lines.length !== 4) {
+    throw new Error("The Tauri updater signature has an unexpected format");
+  }
+  if (!lines[0].startsWith("untrusted comment: ")) {
+    throw new Error("The Tauri updater signature has no untrusted comment");
+  }
+  if (!lines[2].startsWith("trusted comment: ")) {
+    throw new Error("The Tauri updater signature has no trusted comment");
+  }
+
+  const primary = decodeBase64Bytes(lines[1], "Tauri updater signature");
+  if (primary.length !== 74) {
+    throw new Error("The Tauri updater signature has an unexpected length");
+  }
+  const globalSignature = decodeBase64Bytes(
+    lines[3],
+    "Tauri updater global signature",
+  );
+  if (globalSignature.length !== 64) {
+    throw new Error("The Tauri updater global signature has an unexpected length");
+  }
+
+  const algorithm = primary.subarray(0, 2).toString("hex");
+  if (algorithm !== "4564" && algorithm !== "4544") {
+    throw new Error("The Tauri updater signature uses an unsupported algorithm");
+  }
+
+  return {
+    keyId: primary.subarray(2, 10),
+    signature: primary.subarray(10, 74),
+    trustedComment: lines[2].slice("trusted comment: ".length),
+    globalSignature,
+    prehashed: algorithm === "4544",
+  };
+}
+
+/// Verify a Tauri updater minisign signature against the public key embedded in
+/// tauri.conf.json. This mirrors tauri-plugin-updater's minisign-verify usage
+/// without needing a network call or a private key. It is separate from
+/// Windows Authenticode signing; this is only the updater signature.
+export function verifyUpdaterSignature({
+  installerBytes,
+  signatureText,
+  pubkey,
+}) {
+  if (
+    !(installerBytes instanceof Uint8Array) ||
+    installerBytes.byteLength === 0
+  ) {
+    throw new Error("Installer bytes are required to verify the updater signature");
+  }
+  const publicKey = parseUpdaterPublicKey(pubkey);
+  const signature = parseUpdaterSignature(signatureText);
+
+  if (!publicKey.keyId.equals(signature.keyId)) {
+    throw new Error(
+      "The updater signature was created with a different key than tauri.conf.json",
+    );
+  }
+
+  const message = signature.prehashed
+    ? createHash("blake2b512").update(installerBytes).digest()
+    : Buffer.from(installerBytes);
+  const keyObject = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, publicKey.key]),
+    format: "der",
+    type: "spki",
+  });
+  if (!verifyEd25519(null, message, keyObject, signature.signature)) {
+    throw new Error("The updater signature does not match the installer");
+  }
+  const globalMessage = Buffer.concat([
+    signature.signature,
+    Buffer.from(signature.trustedComment, "utf8"),
+  ]);
+  if (
+    !verifyEd25519(null, globalMessage, keyObject, signature.globalSignature)
+  ) {
+    throw new Error("The updater signature trusted comment is invalid");
+  }
+  return true;
+}
+
+export function verifyUpdaterSignatureFiles({
+  installerPath,
+  signaturePath,
+  tauriConfigPath,
+}) {
+  let config;
+  try {
+    config = JSON.parse(readFileSync(tauriConfigPath, "utf8"));
+  } catch (error) {
+    throw new Error(`Could not read tauri config for updater verification: ${error.message}`);
+  }
+  return verifyUpdaterSignature({
+    installerBytes: readFileSync(installerPath),
+    signatureText: readFileSync(signaturePath, "utf8"),
+    pubkey: config?.plugins?.updater?.pubkey,
+  });
+}
+
 function parseCli(argv) {
   const mode = argv[0];
   if (mode !== "generate" && mode !== "validate") {
@@ -438,9 +595,29 @@ function run(argv) {
     installer,
     signature,
   });
+  const forbidEnv = envNames(options);
   assertNoSecrets(readFileSync(file, "utf8"), {
-    envNames: envNames(options),
+    envNames: forbidEnv,
   });
+  const installerFile = options["installer-file"];
+  const tauriConfig = options["tauri-config"];
+  if ((installerFile === undefined) !== (tauriConfig === undefined)) {
+    throw new Error(
+      "--installer-file and --tauri-config must be provided together",
+    );
+  }
+  if (installerFile !== undefined) {
+    if (!signature || !options["signature-file"]) {
+      throw new Error(
+        "--signature-file is required when verifying the installer signature",
+      );
+    }
+    verifyUpdaterSignatureFiles({
+      installerPath: installerFile,
+      signaturePath: requireOption(options, "signature-file"),
+      tauriConfigPath: tauriConfig,
+    });
+  }
   if (!options.quiet) {
     console.log(`latest.json is valid for ${tag}`);
   }

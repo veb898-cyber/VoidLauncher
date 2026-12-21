@@ -1170,6 +1170,51 @@ mod tests {
     }
 
     #[test]
+    fn inactive_accounts_survive_reload_and_can_be_activated_without_data_loss() {
+        let dir = temp_accounts_dir("inactive_legacy");
+        let first = AccountEntry::new_offline("First");
+        let second = AccountEntry::new_offline("Second");
+        save_accounts(&dir, &[first.clone(), second.clone()]).unwrap();
+
+        let listed = list_accounts(&dir);
+        assert_eq!(listed.len(), 2, "legacy inactive accounts must be kept");
+        assert_eq!(listed[0].id, first.id);
+        assert_eq!(listed[1].id, second.id);
+        assert!(listed.iter().all(|a| !a.default));
+        assert!(
+            get_default_account(&dir).is_none(),
+            "no account is implicitly promoted"
+        );
+
+        let activated = set_default_account(&dir, &second.id).unwrap();
+        assert_eq!(activated.len(), 2);
+        assert!(activated.iter().any(|a| a.id == second.id && a.default));
+        assert!(activated.iter().any(|a| a.id == first.id && !a.default));
+
+        let reread = list_accounts(&dir);
+        assert_eq!(reread.len(), 2, "both accounts survive set-default/reload");
+        assert_eq!(
+            reread
+                .iter()
+                .find(|a| a.id == second.id)
+                .map(|a| a.name.as_str()),
+            Some("Second")
+        );
+        assert!(reread.iter().any(|a| a.id == first.id && !a.default));
+
+        // Removing the active account keeps the remaining account listed; it
+        // can be activated explicitly again after the removal.
+        let after_remove = remove_account(&dir, &second.id).unwrap();
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].id, first.id);
+        assert!(!after_remove[0].default);
+        let reactivated = set_default_account(&dir, &first.id).unwrap();
+        assert!(reactivated[0].default);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn adding_offline_or_elyby_accounts_does_not_activate_them() {
         let dir = temp_accounts_dir("add_inactive");
         let offline = add_account(&dir, AccountEntry::new_offline("Offline")).unwrap();

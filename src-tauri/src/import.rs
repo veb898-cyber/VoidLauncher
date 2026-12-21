@@ -166,7 +166,9 @@ pub(crate) fn emit_progress_bytes(
     }
 }
 
-/// Reject zip slip: ".." components, absolute paths and drive prefixes.
+/// Reject zip slip and Windows-unsafe entry paths: "..", absolute/rooted
+/// paths, drive prefixes, NTFS streams, control characters, invalid filename
+/// characters and reserved device names.
 pub(crate) fn check_safe_relative(relative: &str) -> Result<()> {
     if relative.contains('\0') {
         return Err(LauncherError::Instance(
@@ -209,6 +211,35 @@ pub(crate) fn check_safe_relative(relative: &str) -> Result<()> {
         if trimmed.is_empty() || trimmed == ".." {
             return Err(LauncherError::Instance(format!(
                 "Path traversal detected in zip entry: {}",
+                relative
+            )));
+        }
+        // Windows cannot represent these characters in a file name; some of
+        // them are interpreted by Win32 or device/stream layers rather than
+        // treated as literal characters.
+        if trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return Err(LauncherError::Instance(format!(
+                "Invalid character in zip entry path: {}",
+                relative
+            )));
+        }
+        // Windows reserves the device name itself and every extension of it
+        // (`CON`, `CON.txt`, ...), so inspect the stem of the Windows form.
+        let stem = trimmed
+            .split('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_ascii_uppercase();
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&stem.as_str()) {
+            return Err(LauncherError::Instance(format!(
+                "Reserved Windows device name in zip entry path: {}",
                 relative
             )));
         }
@@ -4503,6 +4534,45 @@ mod tests {
         assert!(check_safe_relative("C:evil.exe").is_err());
         // NTFS alternate data stream (Windows would attach it to `a.jar`).
         assert!(check_safe_relative("mods/a.jar:evil").is_err());
+    }
+
+    #[test]
+    fn safe_relative_rejects_windows_reserved_names_and_invalid_characters() {
+        for bad in [
+            "CON",
+            "mods/CON",
+            "mods/CON.txt",
+            "aux.jar",
+            "config/nul.toml",
+            "mods/COM1",
+            "mods/lpt9.log",
+            "mods/foo<bar",
+            "mods/foo>bar",
+            "mods/foo\"bar",
+            "mods/foo|bar",
+            "mods/foo?bar",
+            "mods/foo*bar",
+            "mods/control\u{0007}char",
+        ] {
+            assert!(
+                check_safe_relative(bad).is_err(),
+                "Windows-unsafe entry must be rejected: {bad:?}"
+            );
+        }
+        // Names that merely contain a reserved word or end in a dot/space are
+        // not device names and remain valid archive entries.
+        for good in [
+            "mods/CONFIG.txt",
+            "mods/auxiliary.jar",
+            "mods/COM10.txt",
+            "mods/example.",
+            "mods/example ",
+        ] {
+            assert!(
+                check_safe_relative(good).is_ok(),
+                "ordinary entry must stay accepted: {good:?}"
+            );
+        }
     }
 
     fn extraction_test_dir(tag: &str) -> PathBuf {

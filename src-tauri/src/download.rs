@@ -3023,19 +3023,13 @@ pub fn hash_file_sha512(path: &std::path::Path) -> Result<String> {
     crate::integrity::hash_file_sha512(path)
 }
 
-/// Reject archive entry paths that could escape their extraction directory:
-/// absolute paths, ".." components and Windows drive prefixes (e.g. "C:").
-/// Callers normalize backslashes to forward slashes before splitting.
+/// Reject archive entry paths that could escape their extraction directory
+/// or address Windows devices/streams. This is the same strict policy used by
+/// imports, pack locks, restores and native extraction: absolute/rooted paths,
+/// drive prefixes, NTFS streams, `..`/trailing-dot/space aliases, control
+/// characters, invalid filename characters and reserved device names.
 pub(crate) fn is_unsafe_archive_path(relative: &str) -> bool {
-    let normalized = relative.replace('\\', "/");
-    if normalized.starts_with('/') {
-        return true;
-    }
-    if normalized.split('/').any(|c| c == "..") {
-        return true;
-    }
-    let bytes = normalized.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    crate::import::check_safe_relative(relative).is_err()
 }
 
 /// Expose global client for use by other modules (versions, modloaders).
@@ -3514,11 +3508,21 @@ pub(crate) mod tests {
         assert!(is_unsafe_archive_path("C:/windows/evil.dll"));
         assert!(is_unsafe_archive_path("..\\evil.dll"));
         assert!(is_unsafe_archive_path("a\\..\\b\\evil.dll"));
+        // Windows strips trailing dots/spaces, so these are traversal aliases.
+        assert!(is_unsafe_archive_path(".. /evil.dll"));
+        assert!(is_unsafe_archive_path("a/.../evil.dll"));
+        assert!(is_unsafe_archive_path("a/.. . /evil.dll"));
+        // NTFS stream, rooted/UNC path, reserved device name.
+        assert!(is_unsafe_archive_path("lwjgl.dll:stream"));
+        assert!(is_unsafe_archive_path("\\\\server\\share\\evil.dll"));
+        assert!(is_unsafe_archive_path("CON"));
+        assert!(is_unsafe_archive_path("org/lwjgl/NUL.txt"));
 
         // Safe relative paths must be accepted.
         assert!(!is_unsafe_archive_path("lwjgl.dll"));
         assert!(!is_unsafe_archive_path("org/lwjgl/foo.dll"));
         assert!(!is_unsafe_archive_path("jdk-21/bin/java.exe"));
+        assert!(!is_unsafe_archive_path("jdk-21.0.13.1+12/lib/modules"));
     }
 
     // ── Download safety: validation, content-type, timeouts, mirrors ──
@@ -4045,8 +4049,12 @@ pub(crate) mod tests {
         assert_eq!(deduped[1].0, "https://example.com/b");
     }
 
-    #[test]
-    fn pausable_scope_gates_pause_requests() {
+    #[tokio::test]
+    async fn pausable_scope_gates_pause_requests() {
+        // Pause state is process-global; serialize with the async lifecycle
+        // tests that hold the same lock while a download is in flight, or a
+        // temporary pause here can interrupt their retry/stream checks.
+        let _guard = PROXY_TEST_LOCK.lock().await;
         // A pause request with no active install is a no-op.
         request_pause();
         assert!(!pause_requested());

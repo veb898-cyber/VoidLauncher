@@ -275,16 +275,63 @@ direct pushes are blocked by the repository ruleset.
 
 Releases are built by the `publish.yml` workflow from a `vX.Y.Z` tag. The tag
 must match `package.json`, `src-tauri/tauri.conf.json` and
-`src-tauri/Cargo.toml`; the workflow refuses to build otherwise. The workflow
-also signs the installer and uploads it to the GitHub release.
+`src-tauri/Cargo.toml`; the workflow refuses to build otherwise. Required
+repository Actions secrets are `RELEASE_APP_ID`, `RELEASE_APP_PRIVATE_KEY`,
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (plus the
+automatic `GITHUB_TOKEN`); missing or malformed App/signing credentials fail
+before the build.
 
-The same workflow generates and validates `latest.json`, then opens (or updates)
-a pull request from `release/latest-json-vX.Y.Z` to `main` using a GitHub App
-installation token. The PR changes only `latest.json`; the required
-`Windows checks` must pass and a maintainer merges it normally. Reruns update
-the same branch and PR without force-pushing. The App needs `Contents: write`
-and `Pull requests: write`, stored as `RELEASE_APP_ID` and
-`RELEASE_APP_PRIVATE_KEY`; never add a ruleset bypass or use a PAT for this.
+The workflow is draft-first and transactional:
+
+1. `tauri-action` builds the bundles and creates/updates a **draft** GitHub
+   release (`releaseDraft: true`, `includeUpdaterJson: false`). A preflight
+   check refuses to run if a published release already exists for the tag; an
+   existing draft for the same tag is reused on rerun.
+2. The NSIS installer is downloaded from the draft by release id (draft
+   releases are not reliably resolvable by tag), signed with the Tauri updater
+   minisign key (`tauri signer sign`), and hashed.
+3. `latest-json.mjs generate/validate` builds and validates `latest.json`,
+   including the release URL, signature equality, and cryptographic minisign
+   verification of the installer against `plugins.updater.pubkey` in
+   `src-tauri/tauri.conf.json`.
+4. A GitHub App installation token creates or updates
+   `release/latest-json-vX.Y.Z` and a PR to `main` changing only
+   `latest.json`; the script verifies the PR branch content and writes a
+   result file. It never pushes to `main` and never force-pushes.
+5. Only after all checks pass does the final step PATCH the draft release to
+   public, verifying the release id, tag, expected NSIS+MSI assets, signed
+   installer SHA-256 and updater PR result. If any earlier step fails, the
+   release stays draft; if publication fails, the draft, assets and PR remain
+   intact for a rerun.
+
+The workflow opens the `latest.json` PR using a GitHub App installation token.
+The App needs `Contents: write` and `Pull requests: write`; never add a ruleset
+bypass or use a PAT for this. The PR changes only `latest.json`; the required
+`Windows checks` must pass and a maintainer merges it manually (auto-merge is
+not used), after which the updater becomes available. Reruns re-use the same
+draft release and PR without force-pushing or duplicating them; a rerun after
+the release is already public is refused so published assets are not rewritten.
+
+**Release notes:** the workflow's release body stays a generic asset
+description because `docs/release-notes-vX.Y.Z-draft.md` is a draft (it carries
+an internal status block and must not be published before release-owner
+approval). After the draft release is prepared/published, the release owner
+must replace the GitHub Release description with the approved user-facing notes
+from the release notes document (without the internal draft/status block) or
+approve a separate documented release-notes change. The `-draft.md` suffix is
+kept until that approval.
+
+**Signing and Authenticode:** the release pipeline signs the installer only
+with the Tauri updater minisign key (`TAURI_SIGNING_PRIVATE_KEY` /
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and verifies that signature against the
+updater public key. It does **not** Authenticode-sign the installer with a
+commercial Windows certificate; `Get-AuthenticodeSignature` is expected to
+report `NotSigned` and SmartScreen may warn, as documented in the user guide.
+Minisign is an updater signature, not Authenticode. If commercial Authenticode
+signing is required later, provision an official code-signing certificate and
+a protected signing step (e.g., `signtool`/HSM in a protected environment) that
+runs before upload/publication; do not use self-signed or ad-hoc certificates
+in this workflow.
 
 Signing keys and passwords are stored outside the repository (local key files
 or GitHub Actions secrets). Never commit them, print them in a workflow log or

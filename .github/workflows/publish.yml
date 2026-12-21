@@ -52,21 +52,45 @@ jobs:
             exit 1
           fi
 
-      # Fail before the expensive build when the App credentials are missing or
-      # malformed. The script only prints generic messages, never the values.
-      - name: Check release App secrets
+      # Fail before the expensive build when the App or updater signing
+      # credentials are missing or malformed. The script only prints generic
+      # messages, never the values.
+      - name: Check release secrets
         env:
           RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
           RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node .github/scripts/check-release-app-secrets.mjs
 
-      # Build the installer. We deliberately do NOT pass
-      # `includeUpdaterJson: true` here: when that step's internal signing
-      # fails (wrong TAURI_SIGNING_PRIVATE_KEY secret, etc.) tauri-action
-      # silently skips attaching latest.json, and the auto-updater ends up
-      # with a half-broken release. We do the signing ourselves in the next
-      # step so any failure is loud and visible in the CI log.
-      - name: Build Tauri app
+      # A rerun must never touch an already published release or its assets.
+      # An existing draft for the same tag is allowed and reused by the build
+      # step so a failed signing/PR/publication attempt can continue safely.
+      - name: Check draft release preconditions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node .github/scripts/release-draft.mjs check-preconditions \
+            --repo "$REPOSITORY" \
+            --tag "$TAG"
+
+      # Build the installer into a DRAFT GitHub Release. The draft is not
+      # visible as a public release until the final step succeeds, after Tauri
+      # updater signing, real signature verification against tauri.conf.json,
+      # latest.json validation and creation/update of the updater manifest PR.
+      #
+      # includeUpdaterJson is explicitly false: tauri-action's own updater
+      # manifest generation is not used; the project scripts below own the
+      # manifest format, signing step and validation. The release description
+      # stays generic because docs/release-notes-vX.Y.Z-draft.md is an
+      # unapproved draft with internal status notes; the release owner applies
+      # the approved user-facing notes manually (see CONTRIBUTING.md).
+      - name: Build Tauri app (draft release)
+        id: build-release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,49 +99,52 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "VoidLauncher ${{ github.ref_name }}"
           releaseBody: "See the assets below for the installer."
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
+          includeUpdaterJson: false
 
-      - name: Sign installer and generate latest.json
+      - name: Sign installer and validate updater manifest
         shell: bash
         env:
-          # Required for `gh release download` inside Actions.
+          # Required for draft release asset download and metadata calls.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.build-release.outputs.releaseId }}
         run: |
           # -e: exit on error; -u: fail on unset vars.
           # Do NOT use -x here: bash -x expands and prints every command,
-          # including TAURI_SIGNING_PRIVATE_KEY / PASSWORD assignments —
-          # that would leak the production signing key into the public CI log.
+          # including secret variable assignments.
           set -euo pipefail
+          trap 'rm -f raw_secret.txt decoded.txt installer.exe' EXIT
 
           TAG_NO_V="${TAG#v}"
           INSTALLER="VoidLauncher_${TAG_NO_V}_x64-setup.exe"
+          if [ -z "${RELEASE_ID:-}" ]; then
+            echo "::error::Draft release id was not produced by the build step."
+            exit 1
+          fi
 
           echo "Tag:           $TAG"
           echo "Installer:     $INSTALLER"
-          echo "OS:            $(uname -a)"
+          echo "Draft release: $RELEASE_ID"
 
-          # ── 1. Normalize the secret to a base64 string the CLI expects ──
-          #
-          # The tauri CLI's `signer sign` does (in this order):
-          #   1. read private_key string from `-k` / `TAURI_SIGNING_PRIVATE_KEY` env
-          #      (or read file from `-f` / `TAURI_SIGNING_PRIVATE_KEY_PATH` env)
-          #   2. base64-decode that string  →  raw minisign key text
-          #   3. parse the minisign key text as a SecretKeyBox
-          #   4. decrypt with password
-          #
-          # So the secret must be a base64-of-minisign-text. The locally-stored
-          # file `~/.voidlauncher-update.key` is already in that form. But the
-          # GitHub secret may have been pasted in as the raw minisign text
-          # (multi-line) instead — handle both.
-          #
-          # `set -e` is suspended around the candidate test because we expect
-          # one of the candidates to "fail" (return non-zero) — that's the
-          # probe, not an error.
+          # 1. Download the installer from the draft release by release id.
+          # Draft releases cannot be resolved by tag through the unauthenticated
+          # release-by-tag endpoint, so use the id emitted by tauri-action.
+          node .github/scripts/release-draft.mjs download-asset \
+            --repo "$REPOSITORY" \
+            --tag "$TAG" \
+            --release-id "$RELEASE_ID" \
+            --asset "$INSTALLER" \
+            --output installer.exe
+          ls -la installer.exe
+
+          # 2. Normalize the secret to a base64 string the Tauri CLI expects.
+          # The local key file is base64(minisign text); a raw minisign text
+          # secret is also accepted and base64-encoded for the CLI.
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > raw_secret.txt
           set +e
             base64 -d < raw_secret.txt > decoded.txt 2>/dev/null
@@ -125,54 +152,41 @@ jobs:
           set -e
 
           if [ "$base64_rc" -eq 0 ] && head -1 decoded.txt | grep -q "^untrusted comment:"; then
-            echo "Key format: base64-of-minisign-text (matches local key file)"
+            echo "Key format: base64-of-minisign-text"
             KEY_FOR_CLI="$TAURI_SIGNING_PRIVATE_KEY"
           elif head -1 raw_secret.txt | grep -q "^untrusted comment:"; then
-            echo "Key format: raw minisign text — base64-encoding for the CLI"
+            echo "Key format: raw minisign text"
             KEY_FOR_CLI=$(base64 -w 0 < raw_secret.txt)
           else
             {
               echo "::error::TAURI_SIGNING_PRIVATE_KEY is neither base64-of-minisign-text nor raw minisign text."
               echo "::error::Do not paste key material here; check the GitHub secret format instead."
             } >&2
-            rm -f raw_secret.txt decoded.txt
             exit 1
           fi
           rm -f raw_secret.txt decoded.txt
           echo "Signing key accepted."
 
-          # ── 2. Fetch the freshly-uploaded installer from the release ──
-          gh release download "$TAG" --pattern "$INSTALLER" --output installer.exe
-          ls -la installer.exe
-
-          # ── 3. Sign the installer ──
-          #
-          # Real `tauri signer sign` flags (verified against tauri-cli source
-          # `crates/tauri-cli/src/signer/sign.rs`):
-          #   -k / --private-key       : base64 string of the key (NOT a file path)
-          #   -f / --private-key-path  : file path whose contents are the base64 string
-          #       --password           : key password (LONG FORM ONLY; no -w)
-          #   <FILE>                   : file to sign (POSITIONAL; no -m)
-          #   -t / --trusted-comment   : DOES NOT EXIST — that was the bug.
-          #
-          # Cleanest approach: pass everything via env vars (the CLI auto-reads
-          # `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`).
-          # Use the local CLI from node_modules to avoid `npx` flakiness.
+          # 3. Sign the installer with the Tauri updater minisign key. Tauri CLI
+          # 2.13.0 supports `signer sign`; it has no signer verify subcommand,
+          # so cryptographic verification is performed by latest-json.mjs
+          # against the updater pubkey embedded in tauri.conf.json below.
           if [ ! -x node_modules/.bin/tauri ]; then
-            echo "::error::node_modules/.bin/tauri not found — was 'npm ci' skipped or did it fail?"
-            ls -la node_modules/.bin/ 2>/dev/null | head -20 || true
+            echo "::error::node_modules/.bin/tauri not found - was 'npm ci' skipped or did it fail?"
             exit 1
           fi
 
           TAURI_SIGNING_PRIVATE_KEY="$KEY_FOR_CLI" \
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
             node_modules/.bin/tauri signer sign installer.exe
+          test -s installer.exe.sig
 
-          # ── 4. Generate and validate latest.json ──
-          #
-          # The generator reads the .sig file directly (so the signature never
-          # has to be echoed), validates the tag/version/URL/signature, and
-          # refuses to emit a manifest containing one of the signing secrets.
+          # Record the exact signed installer digest for the final draft check.
+          node -e "const fs=require('fs'),c=require('crypto');fs.writeFileSync('installer.sha256',c.createHash('sha256').update(fs.readFileSync('installer.exe')).digest('hex')+'\n');"
+
+          # 4. Generate and fully validate latest.json. The validation checks
+          # schema, tag/version, installer URL, signature equality, and that
+          # the minisign signature verifies against tauri.conf.json pubkey.
           node .github/scripts/latest-json.mjs generate \
             --tag "$TAG" \
             --repository "$REPOSITORY" \
@@ -180,25 +194,24 @@ jobs:
             --signature-file installer.exe.sig \
             --notes "Release $TAG" \
             --output latest.json \
-            --forbid-env TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            --forbid-env GH_TOKEN,TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD
           node .github/scripts/latest-json.mjs validate \
             --file latest.json \
             --tag "$TAG" \
             --repository "$REPOSITORY" \
             --installer "$INSTALLER" \
             --signature-file installer.exe.sig \
-            --forbid-env TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            --installer-file installer.exe \
+            --tauri-config src-tauri/tauri.conf.json \
+            --forbid-env GH_TOKEN,TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
           echo "::group::latest.json (public updater manifest)"
           cat latest.json
           echo "::endgroup::"
 
-          # ── 5. Cleanup secrets & intermediates ──
-          rm -f raw_secret.txt decoded.txt installer.exe installer.exe.sig
-
       # Installation token with exactly the permissions needed to create the
       # release branch and its pull request. It is requested only after the
-      # installer was built and signed, and it is revoked at job end.
+      # installer was built, signed and its manifest validated.
       - name: Create GitHub App token for release PR
         id: release-app-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -212,9 +225,10 @@ jobs:
 
       # Publishes latest.json through a protected-branch PR. There is no git
       # push here and no write to main: the script uses the GitHub API to
-      # create/update release/latest-json-vX.Y.Z and its PR. Reruns update the
-      # same branch/PR without force and without empty commits.
-      - name: Publish latest.json via pull request
+      # create/update release/latest-json-vX.Y.Z and its PR, verifies that the
+      # PR changes only latest.json and that its content matches the generated
+      # manifest, and writes a result file consumed by the final publish step.
+      - name: Prepare updater manifest PR
         shell: bash
         env:
           GH_TOKEN: ${{ steps.release-app-token.outputs.token }}
@@ -227,4 +241,32 @@ jobs:
             --tag "$TAG" \
             --manifest latest.json \
             --installer "VoidLauncher_${TAG#v}_x64-setup.exe" \
+            --result-file release-pr-result.json \
+            --forbid-env GH_TOKEN,TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD,RELEASE_APP_PRIVATE_KEY
+
+      # Final step: verify the draft release, expected production assets,
+      # signed installer digest, latest.json and the updater PR, then and only
+      # then PATCH the draft release to public. If any earlier step failed,
+      # this step never runs; if publication itself fails, the draft release
+      # and the prepared PR/assets remain intact for a safe rerun.
+      - name: Publish draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          RELEASE_ID: ${{ steps.build-release.outputs.releaseId }}
+        run: |
+          set -euo pipefail
+          TAG_NO_V="${TAG#v}"
+          node .github/scripts/release-draft.mjs publish \
+            --repo "$REPOSITORY" \
+            --tag "$TAG" \
+            --release-id "$RELEASE_ID" \
+            --installer "VoidLauncher_${TAG_NO_V}_x64-setup.exe" \
+            --expected-asset "VoidLauncher_${TAG_NO_V}_x64_en-US.msi" \
+            --manifest latest.json \
+            --signature-file installer.exe.sig \
+            --sha256-file installer.sha256 \
+            --pr-result release-pr-result.json \
             --forbid-env GH_TOKEN,TAURI_SIGNING_PRIVATE_KEY,TAURI_SIGNING_PRIVATE_KEY_PASSWORD,RELEASE_APP_PRIVATE_KEY

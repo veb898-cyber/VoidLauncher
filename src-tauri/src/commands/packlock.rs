@@ -6537,6 +6537,7 @@ mod update_integrity_tests {
             active_sessions: std::sync::Mutex::new(HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&dir)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(dir.clone()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         };
 
         let first =

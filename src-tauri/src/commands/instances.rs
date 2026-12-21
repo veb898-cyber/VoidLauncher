@@ -374,6 +374,10 @@ pub async fn cmd_import_prism_instance(
     if zip.extension().is_none_or(|e| e != "zip") {
         return Err("File must be a .zip archive".to_string());
     }
+    // Import + preparation installs the loader and writes shared libraries,
+    // assets and version files. Hold the cache read lease for the whole
+    // command so a concurrent cache clear either fails here or is refused.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()
@@ -451,6 +455,9 @@ pub async fn cmd_import_modpack(
     if !std::path::PathBuf::from(&path).exists() {
         return Err("File not found".to_string());
     }
+    // Import + preparation writes shared libraries/assets/version files; keep
+    // cache clearing out for the whole command.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()
@@ -497,6 +504,9 @@ pub async fn cmd_finish_instance_setup(
     name: String,
 ) -> Result<(), String> {
     validate_instance_name(&name)?;
+    // Finishing an interrupted setup downloads/installs loader, libraries,
+    // assets and version files. Hold the cache read lease for its duration.
+    let _cache_use = crate::cache_gate::try_begin_cache_use(&state.cache_gate)?;
     let config = {
         let c = state.config.lock().map_err(|e| e.to_string())?;
         c.clone()
@@ -1431,6 +1441,7 @@ mod instance_name_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(temp)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(temp.to_path_buf()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 
@@ -1467,6 +1478,7 @@ mod instance_name_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&temp)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(temp.clone()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         };
 
         let import = state
@@ -1503,6 +1515,7 @@ mod instance_name_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&temp)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(temp.clone()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         };
         let instance = "test_guard_inst";
 
@@ -1783,6 +1796,7 @@ mod instance_use_tests {
             active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
             room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&temp)),
             tailscale: crate::rooms::tailscale::TailscaleManager::new(temp),
+            cache_gate: crate::cache_gate::new_cache_gate(),
         }
     }
 

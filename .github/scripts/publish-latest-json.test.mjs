@@ -42,7 +42,7 @@ function response(status, body) {
 }
 
 class FakeGitHub {
-  constructor({ mainManifest = OLD_MANIFEST, branchManifest = null, pr = null } = {}) {
+  constructor({ mainManifest = OLD_MANIFEST, branchManifest = null, pr = null, pullFiles = null } = {}) {
     this.repo = REPO;
     this.refs = new Map([["main", "main-sha"]]);
     this.files = new Map([["main", { text: mainManifest, sha: "main-file-sha" }]]);
@@ -50,6 +50,7 @@ class FakeGitHub {
     this.mutations = [];
     this.requests = [];
     this.compareFilesList = [{ filename: "latest.json" }];
+    this.pullFiles = pullFiles;
     this.nextCommit = 1;
     this.nextPr = 42;
     if (branchManifest !== null) {
@@ -65,7 +66,7 @@ class FakeGitHub {
         html_url: `https://github.com/${REPO}/pull/${this.nextPr}`,
         head: { ref: BRANCH, sha: this.refs.get(BRANCH) ?? "branch-sha" },
         mergeable_state: "clean",
-        files: [{ filename: "latest.json" }],
+        files: this.pullFiles ?? [{ filename: "latest.json" }],
         ...pr,
       });
       this.nextPr += 1;
@@ -170,7 +171,7 @@ class FakeGitHub {
         html_url: `https://github.com/${REPO}/pull/${this.nextPr}`,
         head: { ref: body.head, sha: this.refs.get(body.head) },
         mergeable_state: "clean",
-        files: [{ filename: "latest.json" }],
+        files: this.pullFiles ?? [{ filename: "latest.json" }],
       };
       this.nextPr += 1;
       this.pulls.push(pull);
@@ -231,6 +232,11 @@ test("creates a release branch, commits the manifest, and opens a PR", async () 
   assert.equal(result.action, "create-pr");
   assert.equal(result.prNumber, 42);
   assert.match(result.prUrl, /\/pull\/42$/);
+  assert.deepEqual(result.manifest, {
+    version: "1.6.0",
+    url: "https://github.com/veb898-cyber/VoidLauncher/releases/download/v1.6.0/VoidLauncher_1.6.0_x64-setup.exe",
+    signature: NEW_SIGNATURE,
+  });
   assert.ok(
     mutationPaths(fake).includes("POST /repos/veb898-cyber/VoidLauncher/git/refs"),
   );
@@ -325,6 +331,15 @@ test("refuses a release PR that contains unrelated files", async () => {
     /files other than latest\.json/,
   );
   assert.deepEqual(fake.mutations, []);
+});
+
+test("refuses to finish when the release PR does not contain latest.json", async () => {
+  const fake = new FakeGitHub({ pullFiles: [] });
+  await assert.rejects(publishLatestJson(options(fake)), /does not contain latest\.json/);
+  assert.equal(
+    fake.mutations.some((item) => item.method === "PATCH"),
+    false,
+  );
 });
 
 test("refuses a pre-existing branch with unrelated changes", async () => {

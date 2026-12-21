@@ -1063,6 +1063,90 @@ mod tests {
     }
 
     #[test]
+    fn v1_5_0_config_migrates_without_losing_user_values() {
+        // Exact non-defaulted fields written by the published v1.5.0 config
+        // format, plus a saved manual proxy and launch-window preference.
+        let legacy = serde_json::json!({
+            "data_dir": "C:\\VoidLauncher",
+            "default_memory_mb": 6144,
+            "max_memory_mb": 8192,
+            "default_jvm_args": ["-XX:+DisableExplicitGC"],
+            "java_path": "C:\\Java\\bin\\java.exe",
+            "close_on_launch": true,
+            "proxy_enabled": false,
+            "proxy_addr": "127.0.0.1",
+            "proxy_port": 8080,
+            "show_snapshots": true,
+            "show_old_versions": false,
+            "curseforge_api_key": "user-key"
+        });
+        let mut config: AppConfig =
+            serde_json::from_value(legacy).expect("v1.5.0 config must parse");
+        assert_eq!(config.use_system_proxy, None);
+        assert!(
+            config.proxy_only,
+            "proxy-only defaults on for legacy configs"
+        );
+        assert!(config.migrate());
+        assert_eq!(
+            config.use_system_proxy,
+            Some(false),
+            "a configured manual proxy keeps manual mode"
+        );
+        assert!(
+            !config.proxy_enabled,
+            "the explicit disabled switch is kept"
+        );
+        assert_eq!(config.proxy_addr, "127.0.0.1");
+        assert_eq!(config.proxy_port, 8080);
+        assert!(config.proxy_only);
+        assert_eq!(config.after_launch_action, "close");
+        assert!(!config.close_on_launch);
+        assert_eq!(config.default_memory_mb, 6144);
+        assert_eq!(config.max_memory_mb, 8192);
+        assert_eq!(config.curseforge_api_key, "user-key");
+        assert!(!config.rooms_enabled);
+        assert!(!config.migrate(), "migration is idempotent");
+
+        // Automatic legacy proxy mode (no manual address) migrates to the
+        // explicit system source while preserving the master switch value.
+        let automatic = serde_json::json!({
+            "data_dir": "C:\\VoidLauncher",
+            "default_memory_mb": 4096,
+            "max_memory_mb": 4096,
+            "default_jvm_args": ["-XX:+DisableExplicitGC"],
+            "java_path": null,
+            "close_on_launch": false,
+            "proxy_enabled": true,
+            "show_snapshots": false,
+            "show_old_versions": false
+        });
+        let mut auto: AppConfig = serde_json::from_value(automatic).unwrap();
+        assert!(auto.migrate());
+        assert!(auto.proxy_enabled);
+        assert_eq!(auto.use_system_proxy, Some(true));
+        assert!(auto.proxy_only);
+
+        // Explicit new-style choices are never rewritten by migration:
+        // manual/fallback and system/fallback combinations both survive.
+        for (use_system, proxy_only) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut current = base();
+            current.proxy_enabled = true;
+            current.use_system_proxy = Some(use_system);
+            current.proxy_addr = "10.0.0.7".into();
+            current.proxy_port = 3128;
+            current.proxy_only = proxy_only;
+            let _ = current.migrate();
+            assert!(current.proxy_enabled);
+            assert_eq!(current.use_system_proxy, Some(use_system));
+            assert_eq!(current.proxy_addr, "10.0.0.7");
+            assert_eq!(current.proxy_port, 3128);
+            assert_eq!(current.proxy_only, proxy_only);
+        }
+    }
+
+    #[test]
     fn config_migration_never_reinterprets_an_explicit_gc_choice() {
         // A legacy config has no marker. Its stored g1gc may be the old
         // default or an explicit choice; migration must preserve it.

@@ -317,6 +317,19 @@ impl LaunchRegistry {
         self.phase(instance).is_some()
     }
 
+    /// Is any instance currently reserved for any phase?
+    pub fn any_busy(&self) -> bool {
+        !self.lock().entries.is_empty()
+    }
+
+    /// Is any instance in the installation/import `Preparing` phase?
+    pub fn any_preparing(&self) -> bool {
+        self.lock()
+            .entries
+            .values()
+            .any(|entry| entry.phase == LaunchPhase::Preparing)
+    }
+
     /// Names whose game process exists. `Starting`, `Preparing` and `Editing`
     /// are not reported: the UI must not present a preparing instance as a
     /// running one.

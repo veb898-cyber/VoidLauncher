@@ -10,6 +10,7 @@ import {
   serializeManifest,
   validateInstallerUrl,
   validateManifest,
+  verifyUpdaterSignature,
 } from "./latest-json.mjs";
 
 const TAG = "v1.6.0";
@@ -269,6 +270,74 @@ test("ignores build metadata for precedence", () => {
   assert.equal(compareVersions("1.6.0+build.1", "1.6.0+build.2"), 0);
   assert.equal(compareVersions("1.6.0-alpha+001", "1.6.0-alpha+002"), 0);
   assert.equal(compareVersions("1.6.0-alpha+z", "1.6.0-beta+a"), -1);
+});
+
+test("verifies Tauri updater minisign signatures against the configured pubkey", () => {
+  // Test vectors from the minisign-verify crate/format specification. These
+  // use an ephemeral published test key, never the production signing key.
+  const minisignPubkey =
+    "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+  const configuredPubkey = Buffer.from(
+    `untrusted comment: minisign public key: E7620F1842B4E81F\n${minisignPubkey}\n`,
+    "utf8",
+  ).toString("base64");
+  const legacySignature = [
+    "untrusted comment: signature from minisign secret key",
+    "RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=",
+    "trusted comment: timestamp:1555779966\tfile:test",
+    "QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==",
+  ].join("\n");
+  const prehashedSignature = [
+    "untrusted comment: signature from minisign secret key",
+    "RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=",
+    "trusted comment: timestamp:1556193335\tfile:test",
+    "y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==",
+  ].join("\n");
+
+  for (const signatureText of [
+    legacySignature,
+    prehashedSignature,
+    Buffer.from(prehashedSignature, "utf8").toString("base64"),
+  ]) {
+    assert.equal(
+      verifyUpdaterSignature({
+        installerBytes: Buffer.from("test"),
+        signatureText,
+        pubkey: configuredPubkey,
+      }),
+      true,
+    );
+  }
+  assert.throws(
+    () =>
+      verifyUpdaterSignature({
+        installerBytes: Buffer.from("Test"),
+        signatureText: prehashedSignature,
+        pubkey: configuredPubkey,
+      }),
+    /does not match/,
+  );
+  assert.throws(
+    () =>
+      verifyUpdaterSignature({
+        installerBytes: Buffer.from("test"),
+        signatureText: prehashedSignature.replace("file:test", "file:other"),
+        pubkey: configuredPubkey,
+      }),
+    /trusted comment is invalid/,
+  );
+  const otherKey = Buffer.from(
+    "untrusted comment: minisign public key: 0000000000000000\nRWQAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+  ).toString("base64");
+  assert.throws(
+    () =>
+      verifyUpdaterSignature({
+        installerBytes: Buffer.from("test"),
+        signatureText: prehashedSignature,
+        pubkey: otherKey,
+      }),
+    /different key|unexpected length|not a minisign/,
+  );
 });
 
 test("secret scanning rejects values and patterns but never echoes them", () => {

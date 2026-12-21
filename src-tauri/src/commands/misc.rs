@@ -5,7 +5,6 @@
 use crate::config::AppConfig;
 use crate::events;
 use crate::AppState;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, Runtime, State, Webview};
 
 /// Metadata shape expected by the JS `Update` class from
@@ -1408,60 +1407,112 @@ pub fn cmd_get_launch_state(state: State<'_, AppState>) -> Result<Vec<String>, S
 
 // ==================== Cache Commands ====================
 
-/// Process-wide gate for the destructive cache command. The UI already
-/// serializes its button, but a second IPC caller must not be able to run a
-/// parallel `remove_dir_all` over the same directories.
-static CACHE_CLEAR_RUNNING: AtomicBool = AtomicBool::new(false);
-
-struct CacheClearGuard;
-
-impl CacheClearGuard {
-    fn acquire() -> Result<Self, String> {
-        if CACHE_CLEAR_RUNNING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err("Cache clearing is already in progress.".to_string());
-        }
-        Ok(Self)
+/// Why clearing the shared Minecraft cache is not allowed right now.
+///
+/// This backend check is independent of the UI warning: the renderer is not a
+/// trust boundary, and a direct IPC call must be refused while a game or a
+/// cache-writing operation may still be using `assets/` or `libraries/`.
+fn cache_clear_conflict(
+    launches: &crate::launch_state::LaunchRegistry,
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    if launches.any_running_or_starting() {
+        return Some(
+            "Minecraft is running or starting. Close the game and wait for it to exit before clearing the cache."
+                .to_string(),
+        );
     }
+    if launches.any_preparing() {
+        return Some(
+            "An instance is still being installed or prepared. Wait for setup to finish before clearing the cache."
+                .to_string(),
+        );
+    }
+    // Persisted game records for a game left alive across a launcher restart
+    // or update. Both verified and unverifiable records block: an unverified
+    // record may still be a live game using the cache.
+    let scan = crate::running_state::scan_games(data_dir);
+    if let Some(game) = scan.confirmed.first() {
+        return Some(format!(
+            "Minecraft is still running (instance '{}'). Close the game before clearing the cache.",
+            game.instance
+        ));
+    }
+    if !scan.unverified.is_empty() {
+        return Some(
+            "A Minecraft process recorded for this launcher data directory could not be verified. Close Minecraft manually before clearing the cache."
+                .to_string(),
+        );
+    }
+    // Best-effort check for a game started outside VoidLauncher that uses this
+    // launcher's shared libraries/assets. Unreadable command lines are ignored;
+    // the launcher-owned games are covered exactly above.
+    if let Some(game) = crate::external_minecraft::external_game_using_cache(data_dir) {
+        return Some(format!(
+            "A Minecraft process started outside VoidLauncher (PID {}) is using the launcher's libraries or assets. Close it before clearing the cache.",
+            game.identity.pid
+        ));
+    }
+    None
 }
 
-impl Drop for CacheClearGuard {
-    fn drop(&mut self) {
-        CACHE_CLEAR_RUNNING.store(false, Ordering::SeqCst);
+/// Blocking implementation of cache clearing. The caller must pass the
+/// exclusive write lease; it is held until this function returns, including
+/// while the filesystem work runs.
+pub(crate) fn clear_cache_blocking(
+    launches: &crate::launch_state::LaunchRegistry,
+    data_dir: &std::path::Path,
+    _clear_guard: crate::cache_gate::CacheClearGuard,
+    log: &(dyn Fn(&str, &str, &str) + Sync),
+) -> Result<u64, String> {
+    if let Some(reason) = cache_clear_conflict(launches, data_dir) {
+        log("warn", "cache", &reason);
+        return Err(reason);
     }
+    let mut freed: u64 = 0;
+    for subdir in &["assets", "libraries"] {
+        let dir = data_dir.join(subdir);
+        if dir.exists() {
+            let size = dir_size(&dir).unwrap_or(0);
+            std::fs::remove_dir_all(&dir).map_err(|e| {
+                let msg = format!("Failed to remove {:?}: {}", dir, e);
+                log("error", "cache", &msg);
+                msg
+            })?;
+            freed += size;
+            log(
+                "info",
+                "cache",
+                &format!("Removed {:?} ({} MB)", dir, size / 1024 / 1024),
+            );
+        }
+    }
+    Ok(freed)
 }
 
 #[tauri::command]
 pub async fn cmd_clear_cache(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
-    let _guard = CacheClearGuard::acquire()?;
+    // Take the exclusive cache write lease first. This serializes parallel
+    // clears and closes the race with launch preparation, version installs,
+    // loader installs/updates, Repair and Verify, which hold the read lease.
+    // The guard moves into the blocking worker so a cancelled command future
+    // cannot release it while deletion is still running.
+    let clear_guard = crate::cache_gate::try_begin_cache_clear(&state.cache_gate)?;
     let data_dir = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.data_dir.clone()
     };
+    let launches = state.launches.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut freed: u64 = 0;
-        for subdir in &["assets", "libraries"] {
-            let dir = data_dir.join(subdir);
-            if dir.exists() {
-                let size = dir_size(&dir).unwrap_or(0);
-                std::fs::remove_dir_all(&dir).map_err(|e| {
-                    let msg = format!("Failed to remove {:?}: {}", dir, e);
-                    events::emit_log(&app, "error", "cache", &msg);
-                    msg
-                })?;
-                freed += size;
-                events::emit_log(
-                    &app,
-                    "info",
-                    "cache",
-                    &format!("Removed {:?} ({} MB)", dir, size / 1024 / 1024),
-                );
-            }
-        }
-        Ok(freed)
+        clear_cache_blocking(
+            &launches,
+            &data_dir,
+            clear_guard,
+            &|level, target, message| {
+                events::emit_log(&app, level, target, message);
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1603,18 +1654,190 @@ mod installer_language_tests {
 
 #[cfg(test)]
 mod cache_tests {
-    use super::{dir_size, CacheClearGuard};
+    use super::{cache_clear_conflict, clear_cache_blocking, dir_size};
+    use crate::cache_gate::{new_cache_gate, try_begin_cache_clear, try_begin_cache_use};
+
+    fn cache_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_cache_{}_{}_{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cache_test_state(dir: &std::path::Path) -> crate::AppState {
+        crate::AppState {
+            config: std::sync::Mutex::new(crate::AppConfig {
+                data_dir: dir.to_path_buf(),
+                ..crate::AppConfig::default()
+            }),
+            auth_state: std::sync::Mutex::new(crate::auth::AuthState::default()),
+            launches: crate::launch_state::LaunchRegistry::new(),
+            pack_watcher: std::sync::Mutex::new(None),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(dir)),
+            tailscale: crate::rooms::tailscale::TailscaleManager::new(dir.to_path_buf()),
+            cache_gate: new_cache_gate(),
+        }
+    }
+
+    fn seed_cache(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let assets = dir.join("assets");
+        let libraries = dir.join("libraries");
+        std::fs::create_dir_all(assets.join("objects")).unwrap();
+        std::fs::create_dir_all(libraries.join("com")).unwrap();
+        std::fs::write(assets.join("objects/a.bin"), b"asset").unwrap();
+        std::fs::write(libraries.join("com/lib.jar"), b"library").unwrap();
+        (assets, libraries)
+    }
+
+    fn run_clear(state: &crate::AppState, dir: &std::path::Path) -> Result<u64, String> {
+        let guard = try_begin_cache_clear(&state.cache_gate)?;
+        clear_cache_blocking(&state.launches, dir, guard, &|_, _, _| {})
+    }
 
     #[test]
     fn cache_clear_guard_is_exclusive_and_released() {
-        let first = CacheClearGuard::acquire().expect("first clear starts");
+        let gate = new_cache_gate();
+        let first = try_begin_cache_clear(&gate).expect("first clear starts");
         assert!(
-            CacheClearGuard::acquire().is_err(),
+            try_begin_cache_clear(&gate).is_err(),
             "a parallel clear must be rejected"
         );
+        assert!(
+            try_begin_cache_use(&gate).is_err(),
+            "an operation using the cache must be rejected during a clear"
+        );
         drop(first);
-        let second = CacheClearGuard::acquire().expect("guard is released on drop");
+
+        let use_guard = try_begin_cache_use(&gate).expect("cache use starts");
+        assert!(
+            try_begin_cache_clear(&gate).is_err(),
+            "clearing must be rejected while an operation uses the cache"
+        );
+        use_guard.release();
+        let second = try_begin_cache_clear(&gate).expect("guard is released on drop");
         drop(second);
+    }
+
+    #[test]
+    fn clear_cache_refuses_running_starting_preparing_and_recorded_games() {
+        let dir = cache_test_dir("conflicts");
+        let (assets, libraries) = seed_cache(&dir);
+        let sentinel = dir.join("instances/keep.txt");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, b"user-data").unwrap();
+
+        let state = cache_test_state(&dir);
+
+        // Starting launch preparation.
+        let token = state.launches.begin_launch("Pack").unwrap();
+        let err = run_clear(&state, &dir).expect_err("starting launch must block clearing");
+        assert!(err.contains("running or starting"), "got: {err}");
+        assert!(assets.exists() && libraries.exists());
+
+        // Running game.
+        assert!(state.launches.mark_running("Pack", token, None));
+        let err = run_clear(&state, &dir).expect_err("running game must block clearing");
+        assert!(err.contains("running or starting"), "got: {err}");
+        assert!(assets.exists() && libraries.exists());
+        assert!(state.launches.clear_running("Pack"));
+
+        // Instance installation/preparation.
+        let prepare = state.launches.begin_prepare("Setup").unwrap();
+        let err = run_clear(&state, &dir).expect_err("preparing instance must block clearing");
+        assert!(err.contains("installed or prepared"), "got: {err}");
+        assert!(assets.exists() && libraries.exists());
+        assert!(state.launches.release("Setup", prepare));
+
+        // Persisted launch owned by VoidLauncher (orphaned after a restart).
+        let running_dir = dir.join("running");
+        std::fs::create_dir_all(&running_dir).unwrap();
+        let legacy = format!(
+            r#"{{"instance":"Orphan","pid":{},"started_at":"{}"}}"#,
+            std::process::id(),
+            chrono::Local::now().to_rfc3339()
+        );
+        std::fs::write(running_dir.join("legacy.json"), legacy).unwrap();
+        let err =
+            run_clear(&state, &dir).expect_err("an unverifiable live record must block clearing");
+        assert!(err.contains("could not be verified"), "got: {err}");
+        assert!(assets.exists() && libraries.exists());
+        std::fs::remove_file(running_dir.join("legacy.json")).unwrap();
+
+        // A verified pid record must also block.
+        if let crate::running_state::IdentityProbe::Found(identity) =
+            crate::running_state::read_identity(std::process::id())
+        {
+            crate::running_state::write_pid_file(
+                &dir,
+                "VerifiedOrphan",
+                std::process::id(),
+                Some(&identity),
+            )
+            .unwrap();
+            let err =
+                run_clear(&state, &dir).expect_err("a confirmed running game must block clearing");
+            assert!(err.contains("still running"), "got: {err}");
+            assert!(assets.exists() && libraries.exists());
+            crate::running_state::remove_pid_file(&dir, "VerifiedOrphan");
+        }
+
+        // With no conflicting game/operation the clear succeeds and leaves
+        // user instance files untouched.
+        let freed =
+            run_clear(&state, &dir).expect("clear must succeed when no game is using the cache");
+        assert!(freed > 0);
+        assert!(!assets.exists());
+        assert!(!libraries.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"user-data");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_cache_refuses_while_a_cache_using_operation_is_active() {
+        let dir = cache_test_dir("active_use");
+        let (assets, libraries) = seed_cache(&dir);
+        let state = cache_test_state(&dir);
+
+        // Simulates launch preparation / install / repair / verify holding
+        // the shared cache read lease. Unrelated instance edits are not
+        // blocked by this lease.
+        let use_guard = try_begin_cache_use(&state.cache_gate).unwrap();
+        let edit = state
+            .launches
+            .begin_edit("Other")
+            .expect("independent edit");
+        let err = run_clear(&state, &dir).expect_err("active cache user must block clearing");
+        assert!(
+            err.contains("Cannot clear the cache while another launcher operation"),
+            "got: {err}"
+        );
+        assert!(assets.exists() && libraries.exists());
+        assert!(state.launches.release("Other", edit));
+        use_guard.release();
+
+        // A parallel clear (write lease already held) is rejected as well.
+        let clear = try_begin_cache_clear(&state.cache_gate).unwrap();
+        let err = run_clear(&state, &dir).expect_err("parallel clear must be rejected");
+        assert!(
+            err.contains("Cannot clear the cache while another launcher operation"),
+            "got: {err}"
+        );
+        assert!(assets.exists() && libraries.exists());
+        drop(clear);
+
+        // Direct helper also reports a conflict without side effects.
+        let token = state.launches.begin_launch("Direct").unwrap();
+        assert!(cache_clear_conflict(&state.launches, &dir).is_some());
+        assert!(state.launches.release("Direct", token));
+        assert!(cache_clear_conflict(&state.launches, &dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
