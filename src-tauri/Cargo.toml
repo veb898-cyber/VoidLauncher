@@ -1,6 +1,6 @@
 [package]
 name = "voidlauncher"
-version = "1.6.0"
+version = "1.6.1"
 rust-version = "1.94"
 description = "VoidLauncher — Custom Minecraft Launcher"
 authors = ["VoidLauncher"]
