@@ -3,6 +3,10 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderProject, ProviderSearchPage } from '../../lib/contentProviders';
+// Import the large browser module once during collection rather than inside the
+// first test: its transform/render must not compete with the rest of the
+// parallel test suite inside the per-test timeout.
+import { ContentBrowser } from './ContentBrowser';
 
 const providerMocks = vi.hoisted(() => ({
   search: vi.fn(),
@@ -128,7 +132,6 @@ describe('ContentBrowser pagination', () => {
   });
 
   async function renderBrowser() {
-    const { ContentBrowser } = await import('./ContentBrowser');
     await act(async () => {
       root.render(
         createElement(ContentBrowser, {
