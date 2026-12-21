@@ -1,11 +1,11 @@
 {
-  "version": "1.6.0",
-  "notes": "Release v1.6.0",
-  "pub_date": "2026-12-21T08:37:18Z",
+  "version": "1.6.1",
+  "notes": "Release v1.6.1",
+  "pub_date": "2026-12-21T12:31:47Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWG9XQjM0OGNJTkRwakVFVm1IOVZONVpVajIvMFFOemQzckNtR2J2OEpnQUlmNXZibXdJQU54dTAxazRabTZnSDJ5dUNneG5PRGdIUTJOQmFoSkxSRkhnN2MyOFZCZ1EwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODQyMjM4CWZpbGU6aW5zdGFsbGVyLmV4ZQpwcjh0MkN1aHlQQWFuMmVMQUJFdmwyMTFFSG9kT0Q4dHQ3NzhtWXRHK0hveWNzRlJySUFXTmRWRzVtY3VvMlNIRGtqWjVHekFEemh6RGhaajJYOUJDQT09Cg==",
-      "url": "https://github.com/veb898-cyber/VoidLauncher/releases/download/v1.6.0/VoidLauncher_1.6.0_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRWG9XQjM0OGNJTk11Rlk4VTJ1ZVFjN1UvMHJ2cFpQQTJqeHcxYlFvWlJNWGgyYTIya1d4MW9MeHpWKzVJajNIeGwybzBHcEZCam8vWkFOWjh5aW1FenNJRXEwM0EyeFE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3ODU2MzA3CWZpbGU6aW5zdGFsbGVyLmV4ZQpjeldyMXBKS0JDcU54REh6VXI2c05PUGNHVlBRV0RJcUhzaHFWZys4eHRoK0dRdGxvTEVseVpJdC85Tjl0WGRSMFV1d25OaXQ1ZmwyL0pGTW9MdGlEZz09Cg==",
+      "url": "https://github.com/veb898-cyber/VoidLauncher/releases/download/v1.6.1/VoidLauncher_1.6.1_x64-setup.exe"
     }
   }
 }
