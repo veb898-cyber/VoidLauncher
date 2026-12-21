@@ -34,7 +34,7 @@ interface ManagedJavaRuntime {
   is_64bit: boolean;
 }
 
-type JavaSecurityState = 'up_to_date' | 'update_available' | 'unknown' | 'error';
+type JavaSecurityState = 'up_to_date' | 'update_available' | 'unknown' | 'unavailable' | 'error';
 
 interface ManagedJavaSecurity {
   major_version: number;
@@ -102,6 +102,9 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
   const loadJavaSecurity = useCallback(async () => {
     setCheckingSecurity(true);
     setSecurityError(null);
+    // Clear stale per-runtime rows so an explicit retry shows the spinner
+    // instead of leaving the previous failure on screen until the probe ends.
+    setJavaSecurity({});
     try {
       const rows = await invoke<ManagedJavaSecurity[]>('cmd_check_managed_java_security');
       const byMajor: Record<number, ManagedJavaSecurity> = {};
@@ -233,6 +236,20 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
           <HelpCircle size={13} />
           {t('settings.java_security_unknown')}
           {security.error ? <span>· {security.error}</span> : null}
+        </div>
+      );
+    }
+
+    if (security.status === 'unavailable') {
+      // Provider/network failure: this is not a security verdict. Keep the
+      // wording neutral and explicit that the installed runtime is usable.
+      return (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', color: 'var(--text-secondary)', fontSize: 'var(--font-size-xs)', marginTop: 4, flexWrap: 'wrap' }}>
+          <ShieldAlert size={13} />
+          <span title={security.error ?? undefined}>{t('settings.java_security_unavailable')}</span>
+          <Button size="sm" variant="ghost" onClick={() => void loadJavaSecurity()}>
+            {t('common.retry')}
+          </Button>
         </div>
       );
     }

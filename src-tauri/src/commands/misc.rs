@@ -1919,7 +1919,7 @@ pub async fn cmd_save_config(
             _ => "g1gc".to_string(),
         };
         if !crate::config::AFTER_LAUNCH_ACTIONS.contains(&new_config.after_launch_action.as_str()) {
-            new_config.after_launch_action = "do_nothing".to_string();
+            new_config.after_launch_action = "minimize".to_string();
         }
         new_config
             .validate_memory_and_gc()

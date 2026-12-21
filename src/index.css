@@ -4855,14 +4855,14 @@ input[type="range"]:active::-moz-range-thumb {
    right shows the selection; switching is an explicit action). */
 .account-card {
   cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+  /* Do not geometrically transform the card on hover/active: the pixel-art
+     avatar is an <img> with image-rendering: pixelated, and a fractional
+     translate/scale on an ancestor promotes it to a composited layer and
+     resamples its pixels unevenly. Hover feedback is a background tint. */
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
 }
 .account-card:hover {
-  transform: translateY(-1px);
   box-shadow: var(--shadow-md);
-}
-.account-card:active {
-  transform: scale(0.997);
 }
 .account-card:focus-visible {
   outline: 2px solid var(--primary);
@@ -5030,9 +5030,9 @@ input[type="range"]:active::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
-  /* Room for the first/last card's -1px hover lift and 2px focus outline;
-     the list itself is the scroll container, so without this padding the
-     top edge clips the hovered card. */
+  /* Room for the first/last card's 2px focus outline; the list itself is
+     the scroll container, so without this padding the top edge clips the
+     focused card. */
   padding: 6px 4px 8px;
 }
 

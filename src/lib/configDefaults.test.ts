@@ -82,13 +82,29 @@ describe('withConfigDefaults', () => {
       withConfigDefaults({ ...base, close_on_launch: false } as unknown as AppConfig)
         .after_launch_action,
     ).toBe('do_nothing');
-    expect(withConfigDefaults(base).after_launch_action).toBe('do_nothing');
+  });
+
+  it('defaults a config with no stored after-launch preference to minimize', () => {
+    const fresh = { ...base } as Record<string, unknown>;
+    delete fresh.close_on_launch;
+    expect(withConfigDefaults(fresh as unknown as AppConfig).after_launch_action).toBe(
+      'minimize',
+    );
+    expect(
+      withConfigDefaults({
+        ...(fresh as unknown as AppConfig),
+        after_launch_action: 'do_nothing',
+      }).after_launch_action,
+    ).toBe('do_nothing');
   });
 
   it('keeps an explicit after-launch action', () => {
     expect(
       withConfigDefaults({ ...base, after_launch_action: 'minimize' }).after_launch_action,
     ).toBe('minimize');
+    expect(
+      withConfigDefaults({ ...base, after_launch_action: 'do_nothing' }).after_launch_action,
+    ).toBe('do_nothing');
   });
 
   it('defaults the system-proxy source on for legacy payloads and keeps an explicit choice', () => {

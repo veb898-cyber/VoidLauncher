@@ -188,11 +188,14 @@ pub struct AppConfig {
     pub java_path: Option<PathBuf>,
     /// What to do with the launcher window after the game process has
     /// successfully started: "do_nothing" | "minimize" | "close".
+    /// New configs default to "minimize".
     #[serde(default = "default_after_launch_action")]
     pub after_launch_action: String,
     /// Deprecated pre-1.6 setting: migrated into `after_launch_action`.
+    /// `Some` marks a legacy config that actually saved the old boolean;
+    /// `None` means a new config or a config with no stored preference.
     #[serde(default, skip_serializing)]
-    pub close_on_launch: bool,
+    pub close_on_launch: Option<bool>,
     /// Route all launcher HTTP traffic through a proxy
     #[serde(default)]
     pub proxy_enabled: bool,
@@ -267,7 +270,7 @@ fn default_proxy_only() -> bool {
 }
 
 fn default_after_launch_action() -> String {
-    "do_nothing".to_string()
+    "minimize".to_string()
 }
 
 fn default_true() -> bool {
@@ -334,7 +337,7 @@ impl Default for AppConfig {
             config_version: CONFIG_VERSION,
             java_path: None,
             after_launch_action: default_after_launch_action(),
-            close_on_launch: false,
+            close_on_launch: None,
             proxy_enabled: false,
             proxy_addr: String::new(),
             proxy_port: 0,
@@ -457,14 +460,19 @@ impl AppConfig {
             changed = true;
         }
 
-        // Pre-1.6 had a single "close on launch" boolean. Keep the old
-        // preference: on -> close, off -> do nothing. The new selector value
-        // wins if it is already set (new configs never write the old field).
-        if self.close_on_launch {
-            if self.after_launch_action == "do_nothing" {
-                self.after_launch_action = "close".into();
+        // Pre-1.6 had a single "close on launch" boolean. Preserve a saved
+        // legacy preference: on -> close, off -> do nothing. New configs (and
+        // configs with no stored preference) never set this deprecated field,
+        // so they keep the new "minimize" default. If the new selector is
+        // already set to something other than the default, it wins.
+        if let Some(close_on_launch) = self.close_on_launch.take() {
+            if self.after_launch_action == default_after_launch_action() {
+                self.after_launch_action = if close_on_launch {
+                    "close".into()
+                } else {
+                    "do_nothing".into()
+                };
             }
-            self.close_on_launch = false;
             changed = true;
         }
         if !AFTER_LAUNCH_ACTIONS.contains(&self.after_launch_action.as_str()) {
@@ -1101,7 +1109,7 @@ mod tests {
         assert_eq!(config.proxy_port, 8080);
         assert!(config.proxy_only);
         assert_eq!(config.after_launch_action, "close");
-        assert!(!config.close_on_launch);
+        assert!(config.close_on_launch.is_none());
         assert_eq!(config.default_memory_mb, 6144);
         assert_eq!(config.max_memory_mb, 8192);
         assert_eq!(config.curseforge_api_key, "user-key");
@@ -1126,6 +1134,11 @@ mod tests {
         assert!(auto.proxy_enabled);
         assert_eq!(auto.use_system_proxy, Some(true));
         assert!(auto.proxy_only);
+        assert_eq!(
+            auto.after_launch_action, "do_nothing",
+            "a legacy close_on_launch=false preference is preserved"
+        );
+        assert!(auto.close_on_launch.is_none());
 
         // Explicit new-style choices are never rewritten by migration:
         // manual/fallback and system/fallback combinations both survive.
@@ -1276,26 +1289,68 @@ mod tests {
     }
 
     #[test]
+    fn after_launch_defaults_to_minimize_for_new_and_unspecified_configs() {
+        assert_eq!(AppConfig::default().after_launch_action, "minimize");
+
+        // No after_launch_action and no legacy close_on_launch field: a
+        // config with no stored preference gets the new default.
+        let unspecified = serde_json::json!({
+            "data_dir": "C:\\VoidLauncher",
+            "default_memory_mb": 4096,
+            "max_memory_mb": 8192,
+            "default_jvm_args": ["-XX:+DisableExplicitGC"],
+            "java_path": null,
+            "show_snapshots": false,
+            "show_old_versions": false
+        });
+        let mut fresh: AppConfig =
+            serde_json::from_value(unspecified).expect("config without a preference parses");
+        assert_eq!(fresh.after_launch_action, "minimize");
+        let _ = fresh.migrate();
+        assert_eq!(fresh.after_launch_action, "minimize");
+
+        // Explicit new-style choices (including "do nothing") are preserved
+        // across load/save and migration.
+        for action in AFTER_LAUNCH_ACTIONS {
+            let mut config = base();
+            config.after_launch_action = action.to_string();
+            assert!(!config.migrate());
+            assert_eq!(config.after_launch_action, action);
+        }
+    }
+
+    #[test]
     fn legacy_close_on_launch_migrates_to_close_action() {
         let mut c = base();
-        c.close_on_launch = true;
-        c.after_launch_action = "do_nothing".into();
+        c.close_on_launch = Some(true);
+        c.after_launch_action = "minimize".into();
         assert!(c.migrate());
         assert_eq!(c.after_launch_action, "close");
-        assert!(!c.close_on_launch);
+        assert!(c.close_on_launch.is_none());
+
+        let mut off = base();
+        off.close_on_launch = Some(false);
+        off.after_launch_action = "minimize".into();
+        assert!(off.migrate());
+        assert_eq!(off.after_launch_action, "do_nothing");
+        assert!(off.close_on_launch.is_none());
     }
 
     #[test]
     fn explicit_after_launch_action_survives_migration() {
         let mut c = base();
         c.after_launch_action = "minimize".into();
-        c.close_on_launch = false;
+        c.close_on_launch = None;
         assert!(!c.migrate());
         assert_eq!(c.after_launch_action, "minimize");
 
+        c.after_launch_action = "do_nothing".into();
+        assert!(!c.migrate());
+        assert_eq!(c.after_launch_action, "do_nothing");
+
         c.after_launch_action = "bogus".into();
         assert!(c.migrate());
-        assert_eq!(c.after_launch_action, "do_nothing");
+        assert_eq!(c.after_launch_action, "minimize");
     }
 
     #[test]
