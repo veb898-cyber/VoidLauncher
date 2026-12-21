@@ -8,12 +8,15 @@ import type { AppConfig } from '../stores/settingsStore';
  */
 export function withConfigDefaults(config: AppConfig): AppConfig {
   // Backends from before 1.6 only know the boolean `close_on_launch`.
-  // Keep that preference for a cached/older payload; the Rust side performs
-  // the same migration for configs read from disk.
+  // Keep that saved preference for a cached/older payload; the Rust side
+  // performs the same migration for configs read from disk. When neither
+  // field is present, new configurations default to minimizing the launcher.
   const legacy = config as AppConfig & { close_on_launch?: boolean };
   const afterLaunchAction =
     config.after_launch_action ??
-    (legacy.close_on_launch ? 'close' : 'do_nothing');
+    (typeof legacy.close_on_launch === 'boolean'
+      ? (legacy.close_on_launch ? 'close' : 'do_nothing')
+      : 'minimize');
   return {
     ...config,
     after_launch_action: afterLaunchAction,
