@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { checkReleaseAppSecrets } from "./check-release-app-secrets.mjs";
+import { checkReleaseAppSecrets, checkReleaseSigningSecrets } from "./check-release-app-secrets.mjs";
 
 const PEM_BEGIN = ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ");
 const PEM_END = ["-----END", "RSA PRIVATE KEY-----"].join(" ");
@@ -72,5 +72,52 @@ test("error messages never contain secret values", () => {
   } catch (error) {
     assert.ok(!error.message.includes(key));
     assert.ok(!error.message.includes(id));
+  }
+});
+
+test("accepts raw and base64 minisign signing credentials without printing them", () => {
+  const rawKey = [
+    "untrusted comment: minisign encrypted secret key",
+    "RWRTY0IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy",
+  ].join("\n");
+  const base64Key = Buffer.from(rawKey, "utf8").toString("base64");
+  const password = "test-password-value";
+
+  assert.deepEqual(
+    checkReleaseSigningSecrets({
+      TAURI_SIGNING_PRIVATE_KEY: rawKey,
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
+    }),
+    { format: "raw-minisign" },
+  );
+  assert.deepEqual(
+    checkReleaseSigningSecrets({
+      TAURI_SIGNING_PRIVATE_KEY: base64Key,
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
+    }),
+    { format: "base64-minisign" },
+  );
+});
+
+test("rejects missing or malformed signing credentials without echoing them", () => {
+  const password = "very-secret-password-value";
+  const badKey = "not-a-minisign-key-very-secret-value";
+  for (const env of [
+    {},
+    { TAURI_SIGNING_PRIVATE_KEY: "untrusted comment: test" },
+    { TAURI_SIGNING_PRIVATE_KEY: badKey },
+    {
+      TAURI_SIGNING_PRIVATE_KEY: "untrusted comment: test",
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "",
+    },
+  ]) {
+    assert.throws(
+      () => checkReleaseSigningSecrets(env),
+      (error) => {
+        assert.ok(!error.message.includes(password));
+        assert.ok(!error.message.includes(badKey));
+        return true;
+      },
+    );
   }
 });

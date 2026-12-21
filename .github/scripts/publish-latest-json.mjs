@@ -10,7 +10,7 @@
 //
 // `--dry-run` performs only GET requests and prints the planned mutations.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
   assertNoSecrets,
@@ -42,6 +42,28 @@ function manifestIdentity(manifest) {
     signature: platform?.signature,
     url: platform?.url,
   });
+}
+
+function manifestSummary(manifest) {
+  const platform = platformOf(manifest);
+  return {
+    version: manifest.version,
+    url: platform?.url,
+    signature: platform?.signature,
+  };
+}
+
+async function verifyBranchManifest(client, branch, desiredIdentity) {
+  const current = await client.getFile(branch);
+  if (!current) {
+    throw new Error(`Release branch ${branch} does not contain ${MANIFEST_PATH}`);
+  }
+  const parsed = parseJson(current.text, `${MANIFEST_PATH} on ${branch}`);
+  if (manifestIdentity(parsed) !== desiredIdentity) {
+    throw new Error(
+      `Release branch ${branch} does not contain the generated updater manifest`,
+    );
+  }
 }
 
 function readDesiredManifest(text, expectedTag) {
@@ -205,6 +227,9 @@ function createClient({ repo, token, fetchImpl, apiUrl }) {
 }
 
 function assertOnlyManifest(files, context) {
+  if (!Array.isArray(files)) {
+    throw new Error(`${context} file list is unavailable`);
+  }
   if (files.length >= 100) {
     throw new Error(
       `${context} contains too many changed files to verify safely. ` +
@@ -219,6 +244,9 @@ function assertOnlyManifest(files, context) {
       `${context} contains files other than ${MANIFEST_PATH}: ${foreign.join(", ")}. ` +
         "Refusing to include unrelated changes in the release manifest PR.",
     );
+  }
+  if (!files.some((file) => file.filename === MANIFEST_PATH)) {
+    throw new Error(`${context} does not contain ${MANIFEST_PATH}`);
   }
 }
 
@@ -325,6 +353,12 @@ export async function publishLatestJson({
     ],
   });
   const desired = readDesiredManifest(manifestText, tag);
+  const desiredPlatform = platformOf(desired);
+  validateManifest(desired, {
+    tag,
+    repository: repo,
+    installer: desiredPlatform.url.split("/").pop(),
+  });
   const parsedTag = parseTag(tag);
   const releaseBranch =
     branch ?? `release/latest-json-v${parsedTag.version}`;
@@ -371,6 +405,7 @@ export async function publishLatestJson({
         branch: releaseBranch,
         prNumber: existing?.number ?? null,
         prUrl: existing?.html_url ?? null,
+        manifest: manifestSummary(desired),
       };
     }
   }
@@ -437,6 +472,13 @@ export async function publishLatestJson({
         body: pullBody,
       });
     }
+    if (!dryRun) {
+      await verifyBranchManifest(client, releaseBranch, desiredIdentity);
+      assertOnlyManifest(
+        await client.getPullFiles(openPull.number),
+        `Release PR #${openPull.number}`,
+      );
+    }
     const prUrl = pull?.html_url ?? openPull.html_url;
     if (dryRun) {
       log(
@@ -457,6 +499,7 @@ export async function publishLatestJson({
       updatedBranch,
       updatedMetadata: needsMetadataUpdate,
       dryRun,
+      manifest: manifestSummary(desired),
     };
   }
 
@@ -497,6 +540,7 @@ export async function publishLatestJson({
       createdBranch,
       committed,
       dryRun,
+      manifest: manifestSummary(desired),
     };
   }
 
@@ -525,6 +569,11 @@ export async function publishLatestJson({
       throw error;
     }
   }
+  await verifyBranchManifest(client, releaseBranch, desiredIdentity);
+  assertOnlyManifest(
+    await client.getPullFiles(pull.number),
+    `Release PR #${pull.number}`,
+  );
 
   log(`Opened release PR #${pull.number}: ${pull.html_url}`);
   return {
@@ -535,6 +584,7 @@ export async function publishLatestJson({
     createdBranch,
     committed,
     dryRun: false,
+    manifest: manifestSummary(desired),
   };
 }
 
@@ -598,7 +648,7 @@ async function runCli(argv) {
     body = options.body;
   }
 
-  await publishLatestJson({
+  const result = await publishLatestJson({
     repo,
     tag,
     manifestText,
@@ -608,6 +658,9 @@ async function runCli(argv) {
     body,
     dryRun: Boolean(options["dry-run"]),
   });
+  if (options["result-file"]) {
+    writeFileSync(options["result-file"], `${JSON.stringify(result, null, 2)}\n`);
+  }
 }
 
 const isMain =
