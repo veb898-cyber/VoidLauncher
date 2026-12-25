@@ -223,7 +223,10 @@ fn wrong_loader(line: &str) -> Option<CrashSignal> {
 }
 
 fn wrong_game(line: &str) -> Option<CrashSignal> {
-    let low = line.to_lowercase();
+    // The needles below are ASCII-only. `to_ascii_lowercase` preserves every
+    // byte/index in the original string; Unicode `to_lowercase` can expand
+    // characters (e.g. İ -> i + combining dot) and invalidate slice indices.
+    let low = line.to_ascii_lowercase();
     let file = if low.contains("missing language") {
         let at = low.find(" wanted by ")?;
         file_name(line[at + 11..].split(',').next().unwrap_or(""))
@@ -589,6 +592,16 @@ mod tests {
         let signal = analyze_text(game).unwrap();
         assert_eq!(signal.kind, "wrong_game");
         assert_eq!(signal.file.as_deref(), Some("old.jar"));
+    }
+
+    #[test]
+    fn wrong_game_handles_unicode_case_expansion_without_panicking() {
+        // U+0130 lowercases to two code points; using that lowercased string
+        // for slicing the original line used to index past its end.
+        let line = "\u{130} missing language wanted by sodium.jar, ignored";
+        let signal = analyze_text(line).expect("unicode crash line must classify");
+        assert_eq!(signal.kind, "wrong_game");
+        assert_eq!(signal.culprit.as_deref(), Some("sodium.jar"));
     }
 
     #[test]

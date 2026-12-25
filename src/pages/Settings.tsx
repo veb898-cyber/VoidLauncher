@@ -10,7 +10,7 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { RefreshIcon } from '../components/ui/RefreshIcon';
 import { SlidingTabs, slidingPanelId, slidingTabId, type SlidingTabDef } from '../components/ui/SlidingTabs';
 import { addToast } from '../components/ui/Toast';
-import { useT } from '../lib/i18n';
+import { useT, getLanguage } from '../lib/i18n';
 import { consumeSettingsFocus } from '../lib/settingsNavigation';
 import { JavaSettings } from './settings/JavaSettings';
 import { AppearanceSettings } from './settings/AppearanceSettings';
@@ -118,7 +118,18 @@ export function Settings() {
   const performSave = useCallback(async (cfg: AppConfig) => {
     setSaving(true);
     try {
-      await saveConfig(cfg);
+      let toSave = cfg;
+      if (config && cfg.rooms_enabled !== config.rooms_enabled) {
+        // Rooms permission changes go through a backend-authorised command
+        // (native confirmation when enabling); cmd_save_config preserves the
+        // persisted value.
+        const updated = await invoke<AppConfig>('cmd_set_rooms_enabled', {
+          enabled: cfg.rooms_enabled,
+          lang: getLanguage(),
+        });
+        toSave = { ...cfg, rooms_enabled: updated.rooms_enabled };
+      }
+      await saveConfig(toSave);
       setSaveSuccess(true);
       addToast(t('settings.save_success'), 'success');
       setTimeout(() => setSaveSuccess(false), 2000);
@@ -127,7 +138,7 @@ export function Settings() {
     } finally {
       setSaving(false);
     }
-  }, [saveConfig, t]);
+  }, [config, saveConfig, t]);
 
   const handleSave = useCallback(async () => {
     if (!localConfig) return;

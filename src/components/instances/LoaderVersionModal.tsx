@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Modal } from '../ui/Modal';
@@ -57,6 +57,19 @@ export function LoaderVersionModal({
   const [stage, setStage] = useState<'idle' | 'installing' | 'done' | 'error'>('idle');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const updateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearUpdateTimer = useCallback(() => {
+    if (updateTimerRef.current !== null) {
+      clearTimeout(updateTimerRef.current);
+      updateTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearUpdateTimer(), [clearUpdateTimer]);
+  useEffect(() => {
+    if (!open) clearUpdateTimer();
+  }, [open, clearUpdateTimer]);
 
   const loadVersions = useCallback(async () => {
     const cmd = LOADER_COMMANDS[loader];
@@ -116,6 +129,7 @@ export function LoaderVersionModal({
 
   const handleInstall = useCallback(async () => {
     if (!selected) return;
+    clearUpdateTimer();
     setStage('installing');
     setMessage(t('loader_install.installing', { loader }));
     try {
@@ -126,12 +140,16 @@ export function LoaderVersionModal({
       });
       setStage('done');
       addToast(t('loader_update.done_toast', { loader, version: selected }), 'success');
-      setTimeout(() => onUpdated(selected), 1200);
+      clearUpdateTimer();
+      updateTimerRef.current = setTimeout(() => {
+        updateTimerRef.current = null;
+        onUpdated(selected);
+      }, 1200);
     } catch (e: any) {
       setStage('error');
       setError(e.toString());
     }
-  }, [instanceName, loader, selected, t, onUpdated]);
+  }, [instanceName, loader, selected, t, onUpdated, clearUpdateTimer]);
 
   if (!open) return null;
 

@@ -3116,6 +3116,68 @@ fn extract_mrpack_layers(
     Ok((extracted_any, embedded, override_keys))
 }
 
+fn mrpack_paths_conflict(left: &str, right: &str) -> bool {
+    left == right
+        || left.starts_with(&format!("{right}/"))
+        || right.starts_with(&format!("{left}/"))
+}
+
+/// Validate and plan all client destinations before the archive extracts or
+/// downloads anything. Uses the same Windows-aware `destination_key` as the
+/// extraction layer, so case-only, `./` and trailing-dot/space aliases collide
+/// instead of racing on one physical file.
+fn plan_mrpack_client_files(
+    index: &serde_json::Value,
+    entry_names: &[String],
+) -> Result<Vec<serde_json::Value>> {
+    let mut override_keys: HashSet<String> = HashSet::new();
+    for name in entry_names {
+        let Some(relative) = extract_mrpack_override(name) else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        check_safe_relative(relative)?;
+        if let Some(key) = destination_key(relative) {
+            override_keys.insert(key);
+        }
+    }
+
+    let files = index["files"].as_array().cloned().unwrap_or_default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut client_files = Vec::new();
+    for file_entry in files {
+        if !mrpack_client_required(&file_entry) {
+            continue;
+        }
+        let path = file_entry["path"].as_str().unwrap_or("");
+        if path.is_empty() {
+            return Err(LauncherError::Instance(
+                "Invalid or empty archive destination path: ".to_string(),
+            ));
+        }
+        let key = destination_key(path).ok_or_else(|| {
+            LauncherError::Instance(format!("Invalid or empty archive destination path: {path}"))
+        })?;
+        if seen.contains(&key)
+            || seen
+                .iter()
+                .any(|claimed| mrpack_paths_conflict(&key, claimed))
+            || override_keys
+                .iter()
+                .any(|claimed| mrpack_paths_conflict(&key, claimed))
+        {
+            return Err(LauncherError::Instance(format!(
+                "Duplicate or conflicting archive destination: {path}"
+            )));
+        }
+        seen.insert(key);
+        client_files.push(file_entry);
+    }
+    Ok(client_files)
+}
+
 /// Import the files inside an `.mrpack`.
 ///
 /// The caller decides whether the archive itself was publisher-verified:
@@ -3161,6 +3223,23 @@ pub(crate) async fn import_mrpack(
     validate_import_versions(&mc_version, loader_version.as_deref())?;
     let ldr_type = mrpack_loader_type(loader.as_deref())?;
 
+    // Preflight every destination (including override aliases) before creating
+    // the target tree, extracting overrides or downloading any file.
+    let entry_names: Vec<String> = (0..archive.len())
+        .map(|i| {
+            archive
+                .by_index(i)
+                .map_err(|e| LauncherError::Instance(e.to_string()))
+                .and_then(|entry| {
+                    entry
+                        .name()
+                        .map(|name| name.to_string())
+                        .map_err(|e| LauncherError::Instance(e.to_string()))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let client_files = plan_mrpack_client_files(&index, &entry_names)?;
+
     let target_dir = instances_dir.join(instance_name);
     let mc_dir = target_dir.join(".minecraft");
     std::fs::create_dir_all(&mc_dir)?;
@@ -3175,7 +3254,7 @@ pub(crate) async fn import_mrpack(
     // helper shares one operation-wide resource budget across both layers and
     // the embedded payload while keeping path claims per layer.
     let operation_budget = ExtractBudget::new();
-    let (extracted_any, embedded, override_keys) =
+    let (extracted_any, embedded, _override_keys) =
         extract_mrpack_layers(&mut archive, &mc_dir, &operation_budget)?;
     let embedded = Arc::new(embedded);
 
@@ -3184,44 +3263,6 @@ pub(crate) async fn import_mrpack(
     }
 
     // Install files listed in modrinth.index.json (embedded, overrides, or download)
-    let files = index["files"].as_array().cloned().unwrap_or_default();
-    // A malformed pack can list the same destination twice (or with different
-    // case on Windows). Concurrent writers would truncate each other, so keep
-    // the first entry per normalized, case-folded path.
-    let mut seen_paths = std::collections::HashSet::new();
-    let client_files: Vec<_> = files
-        .iter()
-        .filter(|f| mrpack_client_required(f))
-        .filter(|f| {
-            let path = f["path"].as_str().unwrap_or("");
-            if path.is_empty() {
-                return true;
-            }
-            seen_paths.insert(normalize_zip_path(path).to_ascii_lowercase())
-        })
-        .collect();
-
-    // Index files and extracted overrides share the real Windows destination
-    // space. Reject a collision before any concurrent install task starts.
-    for file_entry in &client_files {
-        if let Some(path) = file_entry["path"].as_str().filter(|path| !path.is_empty()) {
-            let key = destination_key(path).ok_or_else(|| {
-                LauncherError::Instance(format!(
-                    "Invalid or empty archive destination path: {path}"
-                ))
-            })?;
-            let conflicts = override_keys.iter().any(|claimed| {
-                key == *claimed
-                    || key.starts_with(&format!("{claimed}/"))
-                    || claimed.starts_with(&format!("{key}/"))
-            });
-            if conflicts {
-                return Err(LauncherError::Instance(format!(
-                    "Duplicate or conflicting archive destination: {path}"
-                )));
-            }
-        }
-    }
 
     let total = client_files.len();
     let mod_count = client_files
@@ -3325,6 +3366,7 @@ pub(crate) async fn import_mrpack(
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
         id: uuid::Uuid::new_v4().to_string(),
+        display_name: None,
         name: instance_name.to_string(),
         mc_version,
         loader: ldr_type,
@@ -3407,6 +3449,7 @@ fn publish_curseforge_file<F>(
 where
     F: FnOnce() -> std::io::Result<()>,
 {
+    let _transaction_guard = instances::ContentTransactionGuard::begin(content_dir);
     let stashed = match instances::stash_old_content_files(content_dir, filename) {
         Ok(stashed) => stashed,
         Err(error) => {
@@ -3538,6 +3581,107 @@ pub(crate) async fn install_curseforge_file(
     Ok(display)
 }
 
+/// Retry requests must name files that are actually part of the imported
+/// CurseForge pack manifest. A stale report or direct IPC call cannot install
+/// unrelated projects/files into the instance.
+pub(crate) fn validate_cf_retry_pairs(
+    manifest: &serde_json::Value,
+    files: &[(u64, u64)],
+) -> Result<()> {
+    let manifest_files = crate::packlock::manifest_files(manifest);
+    for (pid, fid) in files {
+        let expected = manifest_files.get(&pid.to_string());
+        if expected.map(String::as_str) != Some(fid.to_string().as_str()) {
+            return Err(LauncherError::Instance(format!(
+                "File {}:{} is not part of this instance's CurseForge pack manifest",
+                pid, fid
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate publisher metadata against the actual instance version/loader.
+/// Sparse metadata that carries no recognizable version/loader tag is allowed;
+/// when tags are present they must include a compatible one.
+pub(crate) fn cf_file_supports_instance(
+    cf_file: &CfFile,
+    mc_version: &str,
+    loader_slug: &str,
+    class: crate::curseforge::CfContentClass,
+) -> std::result::Result<(), String> {
+    let versions = &cf_file.game_versions;
+    if versions.is_empty() {
+        return Ok(());
+    }
+    let has_version_tag = versions
+        .iter()
+        .any(|value| value.trim().starts_with(|c: char| c.is_ascii_digit()));
+    if has_version_tag
+        && !versions
+            .iter()
+            .any(|value| value.trim().eq_ignore_ascii_case(mc_version))
+    {
+        return Err(format!(
+            "CurseForge file {} does not declare support for Minecraft {}",
+            cf_file.file_name, mc_version
+        ));
+    }
+    if class == crate::curseforge::CfContentClass::Mod {
+        let loader_names = ["forge", "fabric", "neoforge", "quilt"];
+        let declared_loaders: Vec<String> = versions
+            .iter()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| loader_names.contains(&value.as_str()))
+            .collect();
+        if !declared_loaders.is_empty()
+            && !declared_loaders
+                .iter()
+                .any(|value| value == &loader_slug.to_ascii_lowercase())
+        {
+            return Err(format!(
+                "CurseForge file {} does not declare support for loader '{}'",
+                cf_file.file_name,
+                if loader_slug.is_empty() {
+                    "Vanilla"
+                } else {
+                    loader_slug
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Existing files may only be replaced when their sidecar proves the same
+/// CurseForge project owns them (the disabled twin is parked together with
+/// the enabled file, so both must be owned).
+fn verify_existing_cf_ownership(
+    content_dir: &Path,
+    class: crate::curseforge::CfContentClass,
+    filename: &str,
+    project_id: u64,
+) -> std::result::Result<(), String> {
+    let expected_pid = project_id.to_string();
+    for candidate in [filename.to_string(), format!("{filename}.disabled")] {
+        let path = content_dir.join(&candidate);
+        if !path.exists() {
+            continue;
+        }
+        let installed =
+            content::InstalledContent::read(content_dir, &candidate, class.content_type());
+        if installed.provider != "curseforge"
+            || installed.project_id.as_deref() != Some(expected_pid.as_str())
+        {
+            return Err(format!(
+                "Existing file '{}' is not owned by CurseForge project {}; refusing to overwrite it",
+                candidate, project_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Retry a subset of a CurseForge import (the files reported as failed by a
 /// previous import). Best-effort: the returned report lists what still could
 /// not be downloaded; the instance itself is never removed here.
@@ -3555,20 +3699,51 @@ pub(crate) async fn retry_curseforge_import_files(
             instance_name
         )));
     }
+    if crate::instance_readiness::read_pending(&instance_dir).is_some() {
+        return Err(LauncherError::Instance(format!(
+            "Instance '{}' is still being set up; missing files can be retried after setup finishes",
+            instance_name
+        )));
+    }
+    let lock = crate::packlock::PackLock::read(&instance_dir).ok_or_else(|| {
+        LauncherError::Instance(format!(
+            "Instance '{}' is not tracked as an imported modpack; files cannot be retried",
+            instance_name
+        ))
+    })?;
+    if lock.provider != "curseforge" {
+        return Err(LauncherError::Instance(
+            "Only CurseForge packs support import-file retries".to_string(),
+        ));
+    }
+    validate_cf_retry_pairs(&lock.manifest, files)?;
+    let instance = instances::get_instance(instances_dir, instance_name)?;
+    let loader_slug = crate::packlock::loader_slug(&instance.loader).to_string();
+
+    // Rebuild the pack's override claim registry so a retried manifest file
+    // can never overwrite an override extracted during the original import.
+    let claims_budget = ExtractBudget::new();
+    for rel in &lock.overrides {
+        claims_budget
+            .claim_path(rel)
+            .map_err(|e| LauncherError::Instance(format!("Invalid pack override path: {e}")))?;
+    }
+    let claims = Mutex::new(claims_budget);
+
     for dir in ["mods", "resourcepacks", "shaderpacks"] {
         std::fs::create_dir_all(mc_dir.join(dir))?;
     }
 
-    // Resolve the project class once for the whole retry. A failed metadata
-    // request is a per-file failure with a retryable reason, not a silent
-    // fallback to `mods/`.
+    let total = files.len();
+    let mut report = ImportReport::complete(total, 0);
+
+    // Resolve project classes and publisher file metadata before any write.
     let mut project_ids: Vec<u64> = files.iter().map(|(pid, _)| *pid).collect();
     project_ids.sort_unstable();
     project_ids.dedup();
     let projects = match crate::curseforge::get_mods_by_ids_chunked(&project_ids, api_key).await {
         Ok(projects) => projects,
         Err(e) => {
-            let total = files.len();
             return Ok(ImportReport {
                 total_files: total,
                 installed: 0,
@@ -3591,8 +3766,25 @@ pub(crate) async fn retry_curseforge_import_files(
         }
     };
 
-    let total = files.len();
-    let mut report = ImportReport::complete(total, 0);
+    let mut file_ids: Vec<u64> = files.iter().map(|(_, fid)| *fid).collect();
+    file_ids.sort_unstable();
+    file_ids.dedup();
+    let mut files_by_id: std::collections::HashMap<u64, CfFile> = std::collections::HashMap::new();
+    let mut metadata_error: Option<String> = None;
+    for chunk in file_ids.chunks(50) {
+        match crate::curseforge::get_files_by_ids(chunk, api_key).await {
+            Ok(entries) => {
+                for entry in entries {
+                    files_by_id.insert(entry.id, entry);
+                }
+            }
+            Err(e) => {
+                metadata_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
     for (pid, fid) in files {
         let Some(class) = crate::curseforge::content_class_from_bulk(&projects, *pid) else {
             report.failed.push(FailedImportFile {
@@ -3606,7 +3798,79 @@ pub(crate) async fn retry_curseforge_import_files(
             });
             continue;
         };
-        match install_curseforge_file(&mc_dir, class, *pid, *fid, api_key, None, None).await {
+        if let Some(error) = &metadata_error {
+            report.failed.push(FailedImportFile {
+                file_name: format!("{pid}:{fid}"),
+                project_id: Some(*pid),
+                file_id: Some(*fid),
+                reason: format!(
+                    "CurseForge file metadata is unavailable, so compatibility and ownership \
+                     could not be verified: {error}"
+                ),
+                retryable: true,
+            });
+            continue;
+        }
+        let Some(cf_file) = files_by_id.get(fid).cloned() else {
+            report.failed.push(FailedImportFile {
+                file_name: format!("{pid}:{fid}"),
+                project_id: Some(*pid),
+                file_id: Some(*fid),
+                reason: "CurseForge metadata did not return this file; it was not installed."
+                    .to_string(),
+                retryable: true,
+            });
+            continue;
+        };
+        if cf_file.mod_id != *pid {
+            report.failed.push(FailedImportFile {
+                file_name: cf_file.file_name.clone(),
+                project_id: Some(*pid),
+                file_id: Some(*fid),
+                reason: format!(
+                    "CurseForge file {} belongs to project {}, not the manifest's project {}",
+                    cf_file.id, cf_file.mod_id, pid
+                ),
+                retryable: false,
+            });
+            continue;
+        }
+        if let Err(reason) =
+            cf_file_supports_instance(&cf_file, &instance.mc_version, &loader_slug, class)
+        {
+            report.failed.push(FailedImportFile {
+                file_name: cf_file.display_name.clone(),
+                project_id: Some(*pid),
+                file_id: Some(*fid),
+                reason,
+                retryable: false,
+            });
+            continue;
+        }
+        let content_dir = mc_dir.join(class.folder());
+        if let Err(reason) =
+            verify_existing_cf_ownership(&content_dir, class, &cf_file.file_name, *pid)
+        {
+            report.failed.push(FailedImportFile {
+                file_name: cf_file.display_name.clone(),
+                project_id: Some(*pid),
+                file_id: Some(*fid),
+                reason,
+                retryable: false,
+            });
+            continue;
+        }
+        match install_curseforge_file(
+            &mc_dir,
+            class,
+            *pid,
+            *fid,
+            api_key,
+            Some(&claims),
+            Some(cf_file),
+        )
+        .await
+        {
             Ok(_) => report.installed += 1,
             Err((name, reason)) => report.failed.push(FailedImportFile {
                 file_name: name,
@@ -3940,6 +4204,7 @@ pub(crate) async fn import_curseforge_pack(
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
         id: uuid::Uuid::new_v4().to_string(),
+        display_name: None,
         name: instance_name.to_string(),
         mc_version: mc_version.clone(),
         loader: ldr_type,
@@ -4362,6 +4627,7 @@ fn import_atlauncher_pack(
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
         id: uuid::Uuid::new_v4().to_string(),
+        display_name: None,
         name: instance_name.to_string(),
         mc_version,
         loader,
@@ -4430,6 +4696,195 @@ pub(crate) fn detect_mrpack_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cf_file_fixture(file_name: &str, mod_id: u64, versions: &[&str]) -> CfFile {
+        serde_json::from_value(serde_json::json!({
+            "id": 99,
+            "modId": mod_id,
+            "displayName": file_name,
+            "fileName": file_name,
+            "downloadUrl": null,
+            "fileLength": 10,
+            "fileDate": "2026-01-01T00:00:00Z",
+            "gameVersions": versions,
+            "dependencies": [],
+            "releaseType": 1,
+            "hashes": [],
+            "isAvailable": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cf_retry_validation_requires_exact_manifest_pair() {
+        let manifest = serde_json::json!({
+            "files": [
+                {"projectID": 10, "fileID": 100},
+                {"projectID": 11, "fileID": 110}
+            ]
+        });
+        validate_cf_retry_pairs(&manifest, &[(10, 100), (11, 110)]).unwrap();
+        let err = validate_cf_retry_pairs(&manifest, &[(10, 999)])
+            .expect_err("wrong file id must be rejected");
+        assert!(err.to_string().contains("not part"), "got: {err}");
+        let err = validate_cf_retry_pairs(&manifest, &[(99, 100)])
+            .expect_err("unknown project must be rejected");
+        assert!(err.to_string().contains("not part"), "got: {err}");
+    }
+
+    #[test]
+    fn cf_file_compatibility_checks_version_and_loader_when_declared() {
+        let file = cf_file_fixture("sodium.jar", 10, &["1.21.1", "Fabric"]);
+        assert!(cf_file_supports_instance(
+            &file,
+            "1.21.1",
+            "fabric",
+            crate::curseforge::CfContentClass::Mod
+        )
+        .is_ok());
+        assert!(cf_file_supports_instance(
+            &file,
+            "1.20.1",
+            "fabric",
+            crate::curseforge::CfContentClass::Mod
+        )
+        .is_err());
+        assert!(cf_file_supports_instance(
+            &file,
+            "1.21.1",
+            "forge",
+            crate::curseforge::CfContentClass::Mod
+        )
+        .is_err());
+        // Resource packs ignore loader tags; sparse metadata stays accepted.
+        let pack = cf_file_fixture("pack.zip", 11, &["1.21.1", "Fabric"]);
+        assert!(cf_file_supports_instance(
+            &pack,
+            "1.21.1",
+            "forge",
+            crate::curseforge::CfContentClass::ResourcePack
+        )
+        .is_ok());
+        let sparse = cf_file_fixture("sparse.jar", 12, &[]);
+        assert!(cf_file_supports_instance(
+            &sparse,
+            "1.21.1",
+            "fabric",
+            crate::curseforge::CfContentClass::Mod
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn cf_retry_ownership_refuses_unowned_or_disabled_twin_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_cf_retry_owner_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("sodium.jar"), b"user-mod").unwrap();
+        assert!(
+            verify_existing_cf_ownership(
+                &mods,
+                crate::curseforge::CfContentClass::Mod,
+                "sodium.jar",
+                10
+            )
+            .is_err(),
+            "a sidecar-less file is not pack-owned"
+        );
+        content::write_sidecar(
+            &mods,
+            "sodium.jar",
+            &content::SidecarWrite {
+                provider: "curseforge",
+                content_type: "mod",
+                project_id: Some("10"),
+                project_name: Some("Sodium"),
+                version_id: None,
+                version_number: Some("1"),
+                file_id: Some("1"),
+                hash: None,
+            },
+        )
+        .unwrap();
+        assert!(verify_existing_cf_ownership(
+            &mods,
+            crate::curseforge::CfContentClass::Mod,
+            "sodium.jar",
+            10
+        )
+        .is_ok());
+        assert!(
+            verify_existing_cf_ownership(
+                &mods,
+                crate::curseforge::CfContentClass::Mod,
+                "sodium.jar",
+                11
+            )
+            .is_err(),
+            "another project may not overwrite the owned file"
+        );
+        // The disabled twin shares the stem's sidecar, so the same project may
+        // replace it; a different unowned disabled file is still rejected.
+        std::fs::write(mods.join("sodium.jar.disabled"), b"disabled-same").unwrap();
+        assert!(verify_existing_cf_ownership(
+            &mods,
+            crate::curseforge::CfContentClass::Mod,
+            "sodium.jar",
+            10
+        )
+        .is_ok());
+        std::fs::write(mods.join("other.jar.disabled"), b"user-disabled").unwrap();
+        assert!(verify_existing_cf_ownership(
+            &mods,
+            crate::curseforge::CfContentClass::Mod,
+            "other.jar",
+            10
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cf_retry_rejects_untracked_or_mismatched_instance_before_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_cf_retry_reject_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let instances = dir.join("instances");
+        std::fs::create_dir_all(instances.join("Pack/.minecraft")).unwrap();
+        let err = retry_curseforge_import_files(&instances, "Pack", &[(10, 100)], "")
+            .await
+            .expect_err("untracked instance must be rejected");
+        assert!(err.to_string().contains("not tracked"), "got: {err}");
+
+        let lock = crate::packlock::PackLock {
+            provider: "curseforge".to_string(),
+            pack_project_id: "1".to_string(),
+            pack_name: "Pack".to_string(),
+            file_id: "2".to_string(),
+            file_name: "Pack.zip".to_string(),
+            file_display_name: "1".to_string(),
+            channel: "release".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            mc_version: "1.21.1".to_string(),
+            loader: "fabric".to_string(),
+            manifest: serde_json::json!({"files": [{"projectID": 10, "fileID": 100}]}),
+            overrides: vec![],
+            overrides_prefix: "overrides/".to_string(),
+            override_hashes: std::collections::BTreeMap::new(),
+        };
+        lock.write(&instances.join("Pack")).unwrap();
+        let err = retry_curseforge_import_files(&instances, "Pack", &[(10, 999)], "")
+            .await
+            .expect_err("mismatched file pair must be rejected before network");
+        assert!(err.to_string().contains("not part"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn safe_relative_allows_normal_paths() {
@@ -4661,6 +5116,58 @@ mod tests {
             "a rejected entry must not leave a temp file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mrpack_client_plan_rejects_windows_alias_destinations_before_import() {
+        let make = |files: serde_json::Value| {
+            serde_json::json!({
+                "dependencies": { "minecraft": "1.21.1" },
+                "files": files
+            })
+        };
+        let duplicate_trailing_dot = make(serde_json::json!([
+            {"path": "mods/a.jar", "hashes": {}},
+            {"path": "mods/a.jar.", "hashes": {}}
+        ]));
+        let err = plan_mrpack_client_files(&duplicate_trailing_dot, &[])
+            .expect_err("trailing-dot alias must be rejected");
+        assert!(
+            err.to_string().contains("Duplicate or conflicting"),
+            "got: {err}"
+        );
+
+        let duplicate_dot_segment = make(serde_json::json!([
+            {"path": "mods/a.jar", "hashes": {}},
+            {"path": "mods/./a.jar", "hashes": {}}
+        ]));
+        assert!(
+            plan_mrpack_client_files(&duplicate_dot_segment, &[]).is_err(),
+            "./ alias must collide with the same destination"
+        );
+
+        let override_alias = make(serde_json::json!([
+            {"path": "mods/a.jar.", "hashes": {}}
+        ]));
+        assert!(
+            plan_mrpack_client_files(&override_alias, &["overrides/mods/a.jar".to_string()])
+                .is_err(),
+            "index alias must collide with extracted override"
+        );
+
+        let valid = make(serde_json::json!([
+            {"path": "mods/a.jar", "hashes": {}},
+            {"path": "mods/b.jar", "hashes": {}}
+        ]));
+        let planned = plan_mrpack_client_files(
+            &valid,
+            &[
+                "overrides/config/a.toml".to_string(),
+                "client-overrides/config/b.toml".to_string(),
+            ],
+        )
+        .expect("distinct destinations are accepted");
+        assert_eq!(planned.len(), 2);
     }
 
     #[test]

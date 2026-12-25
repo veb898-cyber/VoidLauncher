@@ -14,6 +14,147 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, State};
 
+// ==================== Update ownership proof ====================
+
+/// Ownership proofs recorded by a successful backend update check for files
+/// that have no sidecar identity (manually dropped JARs matched by hash).
+/// A renderer-supplied `old_filename` for such a file is accepted only while
+/// this proof exists and the file still has the same content hash.
+struct UpdateOwnershipProof {
+    dir_key: String,
+    provider: String,
+    project_id: String,
+    filename: String,
+    old_sha1: String,
+    recorded_at: std::time::Instant,
+}
+
+static UPDATE_OWNERSHIP_PROOFS: OnceLock<Mutex<Vec<UpdateOwnershipProof>>> = OnceLock::new();
+
+fn update_ownership_key(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved.to_string_lossy().to_ascii_lowercase()
+}
+
+fn record_update_ownership(
+    packs_dir: &std::path::Path,
+    provider: &str,
+    project_id: &str,
+    filename: &str,
+    old_sha1: Option<String>,
+) {
+    let Some(old_sha1) = old_sha1.filter(|hash| !hash.trim().is_empty()) else {
+        return;
+    };
+    let dir_key = update_ownership_key(packs_dir);
+    let proofs = UPDATE_OWNERSHIP_PROOFS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut proofs = proofs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Keep the registry bounded; verification only happens soon after a
+    // check, so an hour is plenty for a stale UI.
+    let cutoff = std::time::Duration::from_secs(60 * 60);
+    proofs.retain(|proof| proof.recorded_at.elapsed() < cutoff);
+    let excess = proofs.len().saturating_sub(4096);
+    if excess > 0 {
+        proofs.drain(..excess);
+    }
+    proofs.push(UpdateOwnershipProof {
+        dir_key,
+        provider: provider.to_ascii_lowercase(),
+        project_id: project_id.to_string(),
+        filename: filename.to_ascii_lowercase(),
+        old_sha1: old_sha1.to_ascii_lowercase(),
+        recorded_at: std::time::Instant::now(),
+    });
+}
+
+fn update_ownership_proof_valid(
+    packs_dir: &std::path::Path,
+    provider: &str,
+    project_id: &str,
+    filename: &str,
+    current_sha1: Option<&str>,
+) -> bool {
+    let Some(current_sha1) = current_sha1.filter(|hash| !hash.trim().is_empty()) else {
+        return false;
+    };
+    let dir_key = update_ownership_key(packs_dir);
+    let provider = provider.to_ascii_lowercase();
+    let filename = filename.to_ascii_lowercase();
+    let proofs = UPDATE_OWNERSHIP_PROOFS.get_or_init(|| Mutex::new(Vec::new()));
+    let proofs = proofs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    proofs.iter().any(|proof| {
+        proof.dir_key == dir_key
+            && proof.provider == provider
+            && proof.project_id == project_id
+            && proof.filename == filename
+            && proof.old_sha1 == current_sha1.to_ascii_lowercase()
+    })
+}
+
+/// Resolve which installed file (if any) a provider install is allowed to
+/// replace. Sidecars are backend-owned ownership evidence. A caller-supplied
+/// name for a sidecar-less file additionally requires a matching proof from
+/// `cmd_check_mod_updates` plus an unchanged content hash. A tracked file of
+/// another project is never accepted.
+fn resolve_replacement_filename(
+    content_dir: &std::path::Path,
+    content_type: &str,
+    provider: &str,
+    project_id: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>, String> {
+    let provider = provider.to_ascii_lowercase();
+    let installed = content::list_installed(content_dir, content_type);
+    let owned = |entry: &content::InstalledContent| {
+        entry.project_id.as_deref() == Some(project_id)
+            && entry.provider.eq_ignore_ascii_case(&provider)
+    };
+    match requested {
+        Some(raw) => {
+            let requested_name = std::path::Path::new(raw)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+                .ok_or_else(|| "Invalid installed file name for update.".to_string())?;
+            if let Some(entry) = installed
+                .iter()
+                .find(|entry| entry.filename.eq_ignore_ascii_case(requested_name) && owned(entry))
+            {
+                return Ok(Some(entry.filename.clone()));
+            }
+            if let Some(entry) = installed.iter().find(|entry| {
+                entry.filename.eq_ignore_ascii_case(requested_name) && entry.project_id.is_none()
+            }) {
+                let current_sha1 = entry
+                    .hash
+                    .clone()
+                    .or_else(|| download::hash_file_sha1(&content_dir.join(&entry.filename)).ok());
+                if update_ownership_proof_valid(
+                    content_dir,
+                    &provider,
+                    project_id,
+                    &entry.filename,
+                    current_sha1.as_deref(),
+                ) {
+                    return Ok(Some(entry.filename.clone()));
+                }
+            }
+            Err(format!(
+                "Installed file '{}' is not owned by {} project {}; review the update and try again.",
+                requested_name, provider, project_id
+            ))
+        }
+        None => Ok(installed
+            .iter()
+            .find(|entry| owned(entry))
+            .map(|entry| entry.filename.clone())),
+    }
+}
+
 // ==================== Modrinth API ====================
 
 #[tauri::command]
@@ -375,6 +516,7 @@ pub async fn cmd_check_mod_updates(
 
     let loader_for_scan = loader.clone();
     let mc_version_for_scan = mc_version.clone();
+    let ownership_dir = packs_dir.clone();
     let scan = tokio::task::spawn_blocking(move || {
         scan_mod_files(
             &packs_dir,
@@ -624,6 +766,22 @@ pub async fn cmd_check_mod_updates(
         }
     }
 
+    // Backend ownership proof for sidecar-less files found by hash: the
+    // download command accepts the reported old filename only while this
+    // exact check (provider/project/file/hash) is current.
+    for result in &results {
+        let old_hash = mod_files
+            .iter()
+            .find(|file| file.filename.eq_ignore_ascii_case(&result.filename))
+            .and_then(|file| file.hash.clone());
+        record_update_ownership(
+            &ownership_dir,
+            &result.provider,
+            &result.project_id,
+            &result.filename,
+            old_hash,
+        );
+    }
     Ok(results)
 }
 
@@ -2208,6 +2366,7 @@ fn install_local_content_into(
     // Roll back a directory parked by an interrupted replacement before any
     // new operation starts (the listings already do this for files).
     crate::instances::recover_stashed_content_files(&content_dir);
+    let _transaction_guard = crate::instances::ContentTransactionGuard::begin(&content_dir);
     let source_metadata = std::fs::metadata(source).map_err(|error| {
         LocalImportError::new("notFound", format!("Local file not found: {error}"))
     })?;
@@ -2800,16 +2959,6 @@ pub async fn cmd_download_compatibility_batch(
             );
         }
         let is_mod = item.subfolder.eq_ignore_ascii_case("mods");
-        let project_id = item.project_id.clone();
-        let replaced_file = item.old_filename.clone().or_else(|| {
-            if !is_mod {
-                return None;
-            }
-            content::list_installed(&mods_dir, "mod")
-                .into_iter()
-                .find(|installed| installed.project_id.as_deref() == project_id.as_deref())
-                .map(|installed| installed.filename)
-        });
         let result = download_to_folder_inner(
             state.inner(),
             instance_name.clone(),
@@ -2821,7 +2970,7 @@ pub async fn cmd_download_compatibility_batch(
             item.version_id,
             item.version_number,
             item.provider,
-            replaced_file,
+            item.old_filename,
             item.expected_sha1,
             item.file_id,
             item.request_id,
@@ -3065,17 +3214,19 @@ async fn download_to_folder_inner(
         (dest_dir, safe_name)
     };
 
-    // No caller-provided old filename? Resolve it from the sidecar index by
-    // project id: installing another version of an already-installed project
-    // (or a dependency that is already present) must replace the old file
-    // instead of adding a second jar next to it.
-    let old_filename = match old_filename {
-        Some(f) => Some(f),
-        None => content::list_installed(&dest_dir, content::content_type_for_dir(safe_subfolder))
-            .into_iter()
-            .find(|ic| ic.project_id.as_deref() == Some(resolved.project_id.as_str()))
-            .map(|ic| ic.filename),
-    };
+    // The content directory is now known; keep listings from running stale
+    // stash recovery while this install parks/commits/rolls back files.
+    let _transaction_guard = crate::instances::ContentTransactionGuard::begin(&dest_dir);
+    // Resolve the replacement from backend-owned sidecars/transaction proof;
+    // never trust a renderer-supplied filename as proof of ownership.
+    let content_type = content::content_type_for_dir(safe_subfolder);
+    let old_filename = resolve_replacement_filename(
+        &dest_dir,
+        content_type,
+        resolved.provider,
+        &resolved.project_id,
+        old_filename.as_deref(),
+    )?;
     // An update of a DISABLED file must stay disabled: the `.disabled`
     // suffix is the enable switch the game honors, and dropping it silently
     // re-enabled the mod on every update.
@@ -6035,6 +6186,111 @@ mod meta_cache_file_tests {
             zip.write_all(contents).expect("write zip entry");
         }
         zip.finish().expect("finish jar");
+    }
+
+    #[test]
+    fn replacement_resolution_requires_backend_ownership_and_handles_disabled_files() {
+        let dir = test_dir("replacement-ownership");
+        let mods = dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(mods.join("owned.jar"), b"old").unwrap();
+        content::write_sidecar(
+            &mods,
+            "owned.jar",
+            &content::SidecarWrite {
+                provider: "modrinth",
+                content_type: "mod",
+                project_id: Some("project-1"),
+                project_name: Some("Owned"),
+                version_id: Some("v1"),
+                version_number: Some("1"),
+                file_id: None,
+                hash: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(mods.join("unrelated.jar"), b"user").unwrap();
+        std::fs::write(mods.join("owned.jar.disabled"), b"disabled").unwrap();
+
+        // Same project/provider sidecar authorizes replacing its file.
+        assert_eq!(
+            resolve_replacement_filename(&mods, "mod", "modrinth", "project-1", Some("owned.jar"))
+                .unwrap()
+                .as_deref(),
+            Some("owned.jar")
+        );
+        // Case-insensitive requested name resolves the canonical sidecar name.
+        assert_eq!(
+            resolve_replacement_filename(&mods, "mod", "modrinth", "project-1", Some("OWNED.JAR"))
+                .unwrap()
+                .as_deref(),
+            Some("owned.jar")
+        );
+        assert_eq!(
+            resolve_replacement_filename(
+                &mods,
+                "mod",
+                "modrinth",
+                "project-1",
+                Some("owned.jar.disabled")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("owned.jar.disabled")
+        );
+        // Default resolution (no caller name) also comes from the sidecar.
+        assert_eq!(
+            resolve_replacement_filename(&mods, "mod", "modrinth", "project-1", None)
+                .unwrap()
+                .as_deref(),
+            Some("owned.jar")
+        );
+        // An unrelated file, or the same project id under another provider,
+        // is rejected rather than parked/deleted.
+        assert!(resolve_replacement_filename(
+            &mods,
+            "mod",
+            "modrinth",
+            "project-1",
+            Some("unrelated.jar")
+        )
+        .is_err());
+        assert!(resolve_replacement_filename(
+            &mods,
+            "mod",
+            "curseforge",
+            "project-1",
+            Some("owned.jar")
+        )
+        .is_err());
+        assert!(mods.join("unrelated.jar").is_file());
+
+        // Sidecar-less files require a backend update-check proof pinned to
+        // the current content hash.
+        std::fs::write(mods.join("manual.jar"), b"manual-v1").unwrap();
+        assert!(resolve_replacement_filename(
+            &mods,
+            "mod",
+            "modrinth",
+            "project-3",
+            Some("manual.jar")
+        )
+        .is_err());
+        let hash = download::hash_file_sha1(&mods.join("manual.jar")).unwrap();
+        record_update_ownership(&mods, "modrinth", "project-3", "manual.jar", Some(hash));
+        assert_eq!(
+            resolve_replacement_filename(&mods, "mod", "modrinth", "project-3", Some("manual.jar"))
+                .unwrap()
+                .as_deref(),
+            Some("manual.jar")
+        );
+        std::fs::write(mods.join("manual.jar"), b"manual-changed").unwrap();
+        assert!(
+            resolve_replacement_filename(&mods, "mod", "modrinth", "project-3", Some("manual.jar"))
+                .is_err(),
+            "a changed file invalidates the update proof"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn jar_bytes(tag: &str, id: &str) -> (PathBuf, Vec<u8>) {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { Plus, Package, Play, Settings, FolderOpen, Trash2, ShieldCheck, Download, Archive, RotateCcw, Copy, RefreshCw } from 'lucide-react';
-import { useInstanceStore } from '../../stores/instanceStore';
+import { instanceDisplayName, useInstanceStore } from '../../stores/instanceStore';
 import { useBrowserGuardStore } from '../../stores/browserGuardStore';
 import { t } from '../../lib/i18n';
 import { Button } from '../ui/Button';
@@ -76,17 +76,11 @@ export function InstanceList({ onCreateClick }: InstanceListProps) {
   };
 
   // Export the instance as a Prism-compatible .zip the user can import
-  // into Prism Launcher or share. The save dialog suggests `<name>.zip`.
+  // into Prism Launcher or share. The backend owns the native save dialog.
   const handleExport = async (name: string) => {
     try {
-      const { save } = await import('@tauri-apps/plugin-dialog');
-      const selected = await save({
-        defaultPath: `${name}.zip`,
-        filters: [{ name: 'Zip archive', extensions: ['zip'] }],
-      });
-      if (!selected) return;
-      const path = selected.toLowerCase().endsWith('.zip') ? selected : `${selected}.zip`;
-      await invoke('cmd_export_instance', { name, outputPath: path });
+      const exported = await invoke<string | null>('cmd_export_instance', { name });
+      if (!exported) return;
       addToast(t('instances.export_success', { name }), 'success');
     } catch (e: any) {
       addToast(t('instances.export_error', { error: e.toString() }), 'error');
@@ -205,7 +199,7 @@ export function InstanceList({ onCreateClick }: InstanceListProps) {
                 role="button"
                 tabIndex={0}
                 aria-pressed={isSelected}
-                aria-label={instance.name}
+                aria-label={instanceDisplayName(instance)}
                 onClick={() => useBrowserGuardStore.getState().askLeave(() => selectInstance(instance.name))}
                 onKeyDown={(e) => {
                   if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -267,7 +261,7 @@ export function InstanceList({ onCreateClick }: InstanceListProps) {
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {instance.name}
+                    {instanceDisplayName(instance)}
                   </div>
                   <div
                     style={{

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { Play, Plus, Package, Clock, Image, Upload, X } from 'lucide-react';
 import { useAccountsStore } from '../stores/accountsStore';
-import { useInstanceStore } from '../stores/instanceStore';
+import { instanceDisplayName, useInstanceStore } from '../stores/instanceStore';
 import { useBrowserGuardStore } from '../stores/browserGuardStore';
 import { SnakeSpinner } from '../components/ui/SnakeSpinner';
 import { Tooltip } from '../components/ui/Tooltip';
@@ -286,13 +286,13 @@ export function Home({ onNavigate }: HomeProps) {
                     <img
                       className="instance-card__banner-img"
                       src={inst.banner}
-                      alt={inst.name}
+                      alt={instanceDisplayName(inst)}
                     />
                   ) : inst.icon && !inst.banner ? (
                     <img
                       className="instance-card__banner-img"
                       src={inst.icon}
-                      alt={inst.name}
+                      alt={instanceDisplayName(inst)}
                     />
                   ) : (
                     <div className="instance-card__banner-fallback">
@@ -335,7 +335,7 @@ export function Home({ onNavigate }: HomeProps) {
                     }}
                   >
                     {inst.icon ? (
-                      <img src={inst.icon} alt={inst.name} />
+                      <img src={inst.icon} alt={instanceDisplayName(inst)} />
                     ) : (
                       <div className="instance-card__icon-fallback">
                         <Package size={20} />
@@ -346,7 +346,7 @@ export function Home({ onNavigate }: HomeProps) {
                   <button
                     type="button"
                     className="instance-card__open instance-card__info"
-                    aria-label={`${t('home.open_instance')}: ${inst.name}`}
+                    aria-label={`${t('home.open_instance')}: ${instanceDisplayName(inst)}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       useBrowserGuardStore.getState().askLeave(() => {
@@ -355,7 +355,7 @@ export function Home({ onNavigate }: HomeProps) {
                       });
                     }}
                   >
-                    <div className="instance-card__name">{inst.name}</div>
+                    <div className="instance-card__name">{instanceDisplayName(inst)}</div>
                     <div className="instance-card__meta">
                       <span className="instance-card__version">{inst.mc_version}</span>
                       {inst.loader && inst.loader !== 'Vanilla' && (

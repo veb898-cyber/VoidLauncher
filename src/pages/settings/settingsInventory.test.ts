@@ -138,6 +138,18 @@ describe('Settings inventory is backed by rendered controls', () => {
     expect(rendered.sort()).toEqual(expected);
   });
 
+  it('renders the simplified memory allocation row without obsolete limit controls', async () => {
+    const { Settings } = await import('../Settings');
+    const html = renderSettings(Settings);
+    expect(html).toContain('data-setting-id="default_memory_mb"');
+    expect(html).toContain('id="min-memory-input"');
+    expect(html).toContain('id="reset-memory-btn"');
+    expect(html).not.toContain('data-setting-id="max_memory_mb"');
+    expect(html).not.toContain('id="raise-memory-limit-btn"');
+    expect(html).not.toContain('Current limit:');
+    expect(html).not.toContain('This system supports up to');
+  });
+
   it('renders a real tabpanel for every category', async () => {
     const { Settings } = await import('../Settings');
     const html = renderSettings(Settings);

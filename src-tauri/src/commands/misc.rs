@@ -1895,51 +1895,13 @@ pub async fn cmd_save_config(
 ) -> Result<(), String> {
     events::emit_log(&app, "info", "config", "Saving configuration...");
     let total_ram_mb = crate::config::detect_total_ram_mb();
-    // Keep the std::sync::MutexGuard in an inner scope: it is not `Send`, so
-    // it must be dropped before the async room teardown below.
-    let rooms_disabled = {
+    {
         let mut config = state.config.lock().map_err(|e| e.to_string())?;
         let previous = config.clone();
-        // Turning the experimental Rooms feature off must end an active room
-        // gracefully (hostname restored, bridge stopped, state cleared)
-        // instead of leaving a hidden listener or a stale room behind.
-        let rooms_disabled = previous.rooms_enabled && !new_config.rooms_enabled;
-        // The renderer is not a trust boundary for numeric limits: clamp here
-        // so a bad IPC payload can never persist a 0 MB / multi-TB heap.
-        let mut new_config = new_config;
-        new_config.default_memory_mb = new_config
-            .default_memory_mb
-            .clamp(crate::config::MIN_MEMORY_MB, crate::config::MAX_MEMORY_MB);
-        new_config.max_memory_mb = new_config
-            .max_memory_mb
-            .clamp(crate::config::MIN_MEMORY_MB, crate::config::MAX_MEMORY_MB);
-        let gc = new_config.default_gc_preset.trim().to_lowercase();
-        new_config.default_gc_preset = match gc.as_str() {
-            "standard" | "g1gc" | "zgc" => gc,
-            _ => "g1gc".to_string(),
-        };
-        if !crate::config::AFTER_LAUNCH_ACTIONS.contains(&new_config.after_launch_action.as_str()) {
-            new_config.after_launch_action = "minimize".to_string();
-        }
-        new_config
-            .validate_memory_and_gc()
-            .map_err(|e| e.to_string())?;
-        crate::config::validate_memory_cap(
-            previous.max_memory_mb,
-            new_config.max_memory_mb,
-            total_ram_mb,
-        )
-        .map_err(|e| e.to_string())?;
-        crate::config::validate_default_memory_cap(
-            previous.default_memory_mb,
-            new_config.default_memory_mb,
-            total_ram_mb,
-        )
-        .map_err(|e| e.to_string())?;
-        // The renderer does not know about the migration marker; saving
-        // settings must not downgrade a current config back to the legacy
-        // schema.
-        new_config.config_version = crate::config::CONFIG_VERSION;
+        // The renderer may edit user preferences only. `merge_saved_config`
+        // keeps data_dir/client_id/CurseForge identifier/rooms_enabled and the
+        // migration marker backend-owned, and validates memory/GC/enum limits.
+        let new_config = crate::config::merge_saved_config(&previous, new_config, total_ram_mb)?;
         *config = new_config;
         if let Err(e) = config.save() {
             // Keep the running session consistent with the disk: a failed
@@ -1954,23 +1916,6 @@ pub async fn cmd_save_config(
             config.proxy_url(),
             config.proxy_only,
         );
-        rooms_disabled
-    };
-    if rooms_disabled {
-        if let Err(e) = crate::commands::rooms::teardown_room_session(&state).await {
-            events::emit_log(
-                &app,
-                "error",
-                "rooms",
-                &format!("Rooms disabled, but session cleanup failed: {}", e),
-            );
-            events::emit_room_error(&format!(
-                "Rooms were disabled, but the previous room could not be fully cleaned up: {}",
-                e
-            ));
-        } else {
-            events::emit_log(&app, "info", "rooms", "Rooms disabled: session ended");
-        }
     }
     events::emit_log(&app, "info", "config", "Configuration saved");
     Ok(())

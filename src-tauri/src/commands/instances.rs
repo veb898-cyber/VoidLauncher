@@ -6,6 +6,7 @@ use crate::instances;
 use crate::playtime;
 use crate::AppState;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_dialog::DialogExt;
 
 /// Maximum size for a Base64-encoded instance icon.
 /// 3 MB of Base64 ≈ 2.2 MB decoded — enough for any reasonable image.
@@ -412,24 +413,52 @@ pub async fn cmd_import_prism_instance(
 
 #[tauri::command]
 pub async fn cmd_export_instance(
+    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
-    output_path: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     validate_instance_name(&name)?;
     ensure_instance_not_running(state.inner(), &name)?;
-    // Export reads the whole tree; a concurrent rename/delete would produce a
-    // truncated or mixed archive.
+
+    // Native destination selection lives in the backend; the renderer only
+    // supplies the instance to export. Returns None when the user cancels.
+    let suggested = format!("{}.zip", name);
+    let Some(chosen) = app
+        .dialog()
+        .file()
+        .set_file_name(suggested)
+        .add_filter("Zip archive", &["zip"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let mut path = chosen
+        .into_path()
+        .map_err(|error| format!("Invalid export destination: {error}"))?;
+    if !path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".zip")
+    {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".zip");
+        path = std::path::PathBuf::from(os);
+    }
+    instances::validate_export_target(&path).map_err(|error| error.to_string())?;
+
     let _guard = InstanceMutationGuard::acquire(state.inner(), &name)?;
     let instances_dir = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.instances_dir()
     };
+    let output_path = path.to_string_lossy().to_string();
+    let exported_path = output_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         instances::export_instance(&instances_dir, &name, &output_path).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    Ok(Some(exported_path))
 }
 
 #[tauri::command]

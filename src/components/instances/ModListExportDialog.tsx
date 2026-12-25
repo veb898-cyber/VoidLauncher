@@ -24,7 +24,8 @@ import {
 } from '../../lib/modListExport';
 import {
   copyModListText,
-  saveModListExport,
+  shouldAddUtf8Bom,
+  suggestedExportFilename,
 } from '../../lib/modListExportFile';
 import { useModListExportStore } from '../../stores/modListExportStore';
 import { ModListPreview } from './ModListPreview';
@@ -196,33 +197,15 @@ export function ModListExportDialog({
     setSaving(true);
     setError(null);
     try {
-      const result = await saveModListExport(
-        { content, instanceName, format, customExtension },
-        {
-          choosePath: async (defaultPath, selectedExtension) => {
-            const { save } = await import('@tauri-apps/plugin-dialog');
-            return save({
-              title: t('mod_export.title'),
-              defaultPath,
-              filters: [
-                {
-                  name: t('mod_export.file_filter'),
-                  extensions: [selectedExtension],
-                },
-              ],
-            });
-          },
-          writeFile: async (path, text, addUtf8Bom) => {
-            await invoke('cmd_save_export_file', {
-              path,
-              content: text,
-              addUtf8Bom,
-            });
-          },
-        },
-      );
-      if (result.status === 'saved') {
-        const name = result.path.split(/[\\/]/).pop() || result.path;
+      const extension = exportExtension(format, customExtension);
+      const savedPath = await invoke<string | null>('cmd_save_export_file', {
+        suggestedName: suggestedExportFilename(instanceName, extension),
+        extension,
+        content,
+        addUtf8Bom: shouldAddUtf8Bom(format, customExtension),
+      });
+      if (savedPath) {
+        const name = savedPath.split(/[\\/]/).pop() || savedPath;
         addToast(t('mod_export.save_success', { name }), 'success');
       }
     } catch (e) {

@@ -660,6 +660,9 @@ struct ApplyRollback {
     /// Parked originals: (original path, parked path).
     stashes: Vec<(PathBuf, PathBuf)>,
     sidecars: Vec<SidecarSnapshot>,
+    /// Content files removed by this transaction. Their sidecars are deleted
+    /// only after the whole plan commits; rollback uses `sidecars` snapshots.
+    removed_content: Vec<(PathBuf, String)>,
     /// Directories the apply phase created (removed again on rollback when
     /// they are empty).
     created_dirs: Vec<PathBuf>,
@@ -673,6 +676,45 @@ impl ApplyRollback {
             .any(|s| s.dir == dir && s.filename == filename)
         {
             self.sidecars.push(take_sidecar_snapshot(dir, filename));
+        }
+    }
+
+    /// Remove sidecars of content removed by a committed plan. Metadata for a
+    /// path that the same plan installed is kept (same stem/case-only twin).
+    fn commit_removed_sidecars(&self, plan: &ApplyPlan) {
+        let mut installed_sidecars: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        for install in &plan.installs {
+            if let Some(parent) = install.dest.parent() {
+                if let Some(name) = install.dest.file_name().and_then(|n| n.to_str()) {
+                    installed_sidecars.insert(
+                        instances::sidecar_meta_path(parent, name)
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .into(),
+                    );
+                }
+            }
+            if let Some(previous) = &install.previous_name {
+                if let Some(parent) = install.dest.parent() {
+                    installed_sidecars.insert(
+                        instances::sidecar_meta_path(parent, previous)
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .into(),
+                    );
+                }
+            }
+        }
+        for (dir, filename) in &self.removed_content {
+            let target: PathBuf = instances::sidecar_meta_path(dir, filename)
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .into();
+            if installed_sidecars.contains(&target) {
+                continue;
+            }
+            instances::remove_sidecar_meta(dir, filename);
         }
     }
 
@@ -1312,7 +1354,26 @@ fn remove_one(rb: &mut ApplyRollback, mc_dir: &Path, path: &Path) -> Result<(), 
     rb.snapshot_sidecar(parent, name);
     let stashed = instances::stash_old_content_files(parent, name).map_err(|e| e.to_string())?;
     rb.stashes.extend(stashed);
+    rb.removed_content
+        .push((parent.to_path_buf(), name.to_string()));
     Ok(())
+}
+
+fn apply_transaction_guards(plan: &ApplyPlan) -> Vec<instances::ContentTransactionGuard> {
+    let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for install in &plan.installs {
+        if let Some(parent) = install.dest.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    for removal in &plan.removals {
+        if let Some(parent) = removal.path.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| instances::ContentTransactionGuard::begin(&dir))
+        .collect()
 }
 
 fn apply_ops(
@@ -1378,9 +1439,11 @@ fn apply_plan(
             e
         ));
     }
+    let _transaction_guards = apply_transaction_guards(plan);
     let mut rb = ApplyRollback::default();
     match apply_ops(&mut rb, mc_dir, plan) {
         Ok(outcome) => {
+            rb.commit_removed_sidecars(plan);
             instances::discard_stashed_files(&rb.stashes);
             cleanup_files(staging, temp_zip);
             Ok(outcome)
@@ -1413,6 +1476,7 @@ fn apply_and_commit(
             e
         ));
     }
+    let _transaction_guards = apply_transaction_guards(plan);
     let mut rb = ApplyRollback::default();
     let outcome = match apply_ops(&mut rb, mc_dir, plan) {
         Ok(outcome) => outcome,
@@ -1435,6 +1499,7 @@ fn apply_and_commit(
             temp_zip,
         ));
     }
+    rb.commit_removed_sidecars(plan);
     instances::discard_stashed_files(&rb.stashes);
     cleanup_files(staging, temp_zip);
     Ok(outcome)
@@ -4389,7 +4454,50 @@ mod update_integrity_tests {
             std::fs::read(pack.mc.join("saves/world/level.dat")).unwrap(),
             b"world"
         );
-        assert!(!pack.mods().join("pack.jar").exists());
+        assert!(
+            !pack.mods().join("pack.jar").exists(),
+            "the pack-owned mod file must be removed"
+        );
+        assert!(
+            !pack.index().join("pack.voidlauncher.json").exists(),
+            "the removed mod's sidecar must not linger"
+        );
+    }
+
+    #[test]
+    fn failed_removal_transaction_restores_content_and_sidecar() {
+        let pack = TestPack::new("removal_rollback");
+        write(&pack.mods().join("pack.jar"), b"pack");
+        write_sidecar(&pack, "pack.jar", "curseforge", "7");
+        let sidecar_before = std::fs::read(pack.index().join("pack.voidlauncher.json")).unwrap();
+        fail_pack_lock_write(&pack);
+        let plan = ApplyPlan {
+            installs: vec![],
+            removals: vec![PlannedRemoval {
+                path: pack.mods().join("pack.jar"),
+                counted: true,
+                is_mod: true,
+            }],
+        };
+        let err = apply_and_commit(
+            &pack.mc,
+            &pack.instance,
+            &plan,
+            &pack.staging,
+            &pack.temp_zip,
+            &sample_lock("8"),
+        )
+        .expect_err("blocked lock write must roll back removal");
+        clear_pack_lock_write(&pack);
+        assert!(err.contains("rolled back"), "got: {err}");
+        assert_eq!(
+            std::fs::read(pack.mods().join("pack.jar")).unwrap(),
+            b"pack"
+        );
+        assert_eq!(
+            std::fs::read(pack.index().join("pack.voidlauncher.json")).unwrap(),
+            sidecar_before
+        );
     }
 
     #[test]

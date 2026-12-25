@@ -641,6 +641,7 @@ mod tests {
     fn test_instance(name: &str, id: &str, created_at: &str) -> Instance {
         Instance {
             id: id.to_string(),
+            display_name: None,
             name: name.to_string(),
             mc_version: "1.20.1".to_string(),
             loader: crate::instances::LoaderType::Vanilla,

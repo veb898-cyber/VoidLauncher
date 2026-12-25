@@ -141,17 +141,11 @@ function OnlineNumbers({ status, stale }: { status: ServerStatus; stale?: boolea
 /** Compact, always-visible indicator of the saved resource-pack mode. */
 function PackModeBadge({ mode }: { mode: PackMode }) {
   const label = t(`servers.pack_mode_${mode}`);
-  const color =
-    mode === 'enabled'
-      ? 'var(--color-warning)'
-      : mode === 'disabled'
-        ? 'var(--color-success)'
-        : 'var(--text-tertiary)';
   return (
     <Tooltip content={`${t('servers.resource_packs_label')}: ${label}`}>
       <span
         aria-label={`${t('servers.resource_packs_label')}: ${label}`}
-        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color, flexShrink: 0 }}
+        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-tertiary)', flexShrink: 0, marginRight: 'var(--space-xs)' }}
       >
         {mode === 'enabled' ? <ShieldCheck size={14} /> : mode === 'disabled' ? <ShieldOff size={14} /> : <HelpCircle size={14} />}
       </span>

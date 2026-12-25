@@ -58,6 +58,16 @@ describe('InstanceList create action', () => {
     expect(html).toMatch(/<button[^>]*aria-label="Создать сборку"/);
   });
 
+  it('prefers display_name for visible labels and falls back to the folder identity', async () => {
+    const { instanceDisplayName } = await import('../../stores/instanceStore');
+    expect(instanceDisplayName({ name: 'FolderName', display_name: 'Prism Display' }))
+      .toBe('Prism Display');
+    expect(instanceDisplayName({ name: 'FolderName', display_name: '   ' }))
+      .toBe('FolderName');
+    expect(instanceDisplayName({ name: 'FolderName', display_name: null }))
+      .toBe('FolderName');
+  });
+
   it('has an English accessible name for the icon-only create button', async () => {
     useLanguageStore.setState({ language: 'en' });
     const html = await renderList();

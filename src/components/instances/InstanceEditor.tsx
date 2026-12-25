@@ -559,8 +559,9 @@ export function InstanceEditor({ open, instance, onClose, onSaved }: Props) {
         onClose={() => setLoaderModalOpen(false)}
         onUpdated={() => {
           setLoaderModalOpen(false);
+          // Refresh the instance list, but keep the editor open: closing it
+          // here discarded unsaved form edits without confirmation.
           onSaved(instance.name);
-          onClose();
         }}
       />
     )}

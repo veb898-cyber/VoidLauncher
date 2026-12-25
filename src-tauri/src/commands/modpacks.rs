@@ -377,6 +377,27 @@ fn retry_pairs(files: &[RetryCurseForgeFile]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+pub(crate) async fn retry_curseforge_import_files_guarded(
+    state: &crate::AppState,
+    instance_name: &str,
+    pairs: &[(u64, u64)],
+) -> Result<crate::import::ImportReport, String> {
+    // Retrying writes content into the instance: it needs the same exclusive
+    // mutation/running reservation as every other content install.
+    let _mutation_guard =
+        crate::commands::instances::InstanceMutationGuard::acquire(state, instance_name)?;
+    let (instances_dir, api_key) = {
+        let config = state.config.lock().map_err(|e| e.to_string())?;
+        (
+            config.instances_dir().clone(),
+            config.curseforge_api_key.clone(),
+        )
+    };
+    crate::import::retry_curseforge_import_files(&instances_dir, instance_name, pairs, &api_key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Re-download the files that a previous CurseForge import could not install.
 /// The instance is kept as-is; the returned report lists what still failed.
 #[tauri::command]
@@ -389,22 +410,13 @@ pub async fn cmd_retry_curseforge_import_files(
     if files.is_empty() {
         return Ok(crate::import::ImportReport::default());
     }
-    let (instances_dir, api_key) = {
-        let config = state.config.lock().map_err(|e| e.to_string())?;
-        (
-            config.instances_dir().clone(),
-            config.curseforge_api_key.clone(),
-        )
-    };
     let pairs = retry_pairs(&files);
     if pairs.is_empty() {
         // Silently returning an empty report would make the UI announce a
         // successful retry while nothing was downloaded.
         return Err("No retryable CurseForge files were provided.".to_string());
     }
-    crate::import::retry_curseforge_import_files(&instances_dir, &instance_name, &pairs, &api_key)
-        .await
-        .map_err(|e| e.to_string())
+    retry_curseforge_import_files_guarded(state.inner(), &instance_name, &pairs).await
 }
 
 #[cfg(test)]
@@ -441,6 +453,43 @@ mod tests {
         ];
 
         assert_eq!(retry_pairs(&files), vec![(1, 2)]);
+    }
+
+    #[tokio::test]
+    async fn retry_requires_exclusive_instance_mutation_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "vl_cf_retry_guard_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("instances/Pack/.minecraft")).unwrap();
+        let state = crate::AppState {
+            config: std::sync::Mutex::new(crate::AppConfig {
+                data_dir: dir.clone(),
+                ..crate::AppConfig::default()
+            }),
+            auth_state: std::sync::Mutex::new(crate::auth::AuthState::default()),
+            launches: crate::launch_state::LaunchRegistry::new(),
+            pack_watcher: std::sync::Mutex::new(None),
+            active_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            room_state: std::sync::Arc::new(crate::rooms::room_state::RoomStateManager::new(&dir)),
+            tailscale: crate::rooms::tailscale::TailscaleManager::new(dir.clone()),
+            cache_gate: crate::cache_gate::new_cache_gate(),
+        };
+        let first =
+            crate::commands::instances::InstanceMutationGuard::acquire(&state, "Pack").unwrap();
+        let err = super::retry_curseforge_import_files_guarded(&state, "Pack", &[(10, 100)])
+            .await
+            .expect_err("a concurrent retry must not enter the write phase");
+        assert!(err.contains("already modifying"), "got: {err}");
+        drop(first);
+        // The slot is free again; the next attempt reaches the (network-free)
+        // pack-lock validation because the fixture is not a tracked pack.
+        let err = super::retry_curseforge_import_files_guarded(&state, "Pack", &[(10, 100)])
+            .await
+            .expect_err("untracked instance is rejected");
+        assert!(err.contains("not tracked"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
