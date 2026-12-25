@@ -294,7 +294,12 @@ pub struct Instance {
     /// (playtime) cannot leak to the replacement.
     #[serde(default)]
     pub id: String,
-    /// Unique instance name
+    /// User-visible name when it differs from the stable directory identity.
+    /// The directory/API identity is always `name`; Prism imports keep the
+    /// folder name there and store the `Name=` value from `instance.cfg` here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Unique instance name (stable on-disk directory identity)
     pub name: String,
     /// Minecraft version ID (e.g., "26.1.2")
     pub mc_version: String,
@@ -368,6 +373,7 @@ impl Instance {
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: name.to_string(),
             mc_version: mc_version.to_string(),
             loader,
@@ -459,6 +465,15 @@ impl Instance {
         self.gc_preset.as_deref().unwrap_or(default_gc_preset)
     }
 
+    /// User-visible label: the explicit display name when present, otherwise
+    /// the stable directory name.
+    pub fn visible_name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
     /// Get the instance directory path
     pub fn dir(&self, instances_dir: &Path) -> PathBuf {
         instances_dir.join(&self.name)
@@ -485,6 +500,29 @@ impl Instance {
     }
 }
 
+/// Reconcile metadata loaded from a folder with the stable directory identity.
+/// Older builds could migrate a Prism `instance.cfg` whose `Name=` differed
+/// from the folder into `instance.json` using that display value as `name`;
+/// keep the old value as `display_name` and restore the folder name as the
+/// canonical identity so lookups always resolve the physical directory.
+fn reconcile_instance_identity(instance: &mut Instance, dir_name: &str) -> bool {
+    if dir_name.is_empty() || instance.name == dir_name {
+        return false;
+    }
+    if instance
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+        && !instance.name.trim().is_empty()
+    {
+        instance.display_name = Some(instance.name.clone());
+    }
+    instance.name = dir_name.to_string();
+    true
+}
+
 /// Ensure the metadata file has a stable id and return the current file object
 /// to the caller. The file is read under its per-path lock; the on-disk JSON
 /// is the source of truth, not the snapshot the caller parsed earlier.
@@ -495,10 +533,17 @@ impl Instance {
 /// - On a read/parse/write error the caller's object is left untouched and
 ///   the failure is logged; no unpersisted id is reported as a success.
 fn ensure_instance_id_at(json_path: &Path, instance: &mut Instance) {
+    let dir_name = json_path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
     let result = with_atomic_file_lock(json_path, || -> Result<Instance> {
         let current = std::fs::read_to_string(json_path)?;
         let mut actual: Instance = serde_json::from_str(&current)?;
-        if actual.ensure_id() {
+        let id_changed = actual.ensure_id();
+        let identity_changed = reconcile_instance_identity(&mut actual, &dir_name);
+        if id_changed || identity_changed {
             let json = serde_json::to_string_pretty(&actual)?;
             write_file_atomic_locked(json_path, json.as_bytes())?;
         }
@@ -572,11 +617,18 @@ fn migrate_cfg_to_json(json_path: &Path, cfg_path: &Path) -> Option<Instance> {
                     return None;
                 }
             };
-            if instance.ensure_id() {
+            let dir_name = json_path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let id_changed = instance.ensure_id();
+            let identity_changed = reconcile_instance_identity(&mut instance, &dir_name);
+            if id_changed || identity_changed {
                 publish_instance_json_locked(
                     json_path,
                     &mut instance,
-                    "persist an id for an existing instance",
+                    "persist identity for an existing instance",
                 );
             }
             return Some(instance);
@@ -804,6 +856,9 @@ fn save_instance_reserved_with_id_policy(
     // Rename directory if name changed
     if let Some(prev) = old_name {
         if prev != instance.name {
+            // A directory rename changes the user-visible name too; do not
+            // carry an unrelated Prism display label onto the new folder.
+            instance.display_name = None;
             let old_dir = instances_dir.join(prev);
             let new_dir = instances_dir.join(&instance.name);
             if !old_dir.exists() {
@@ -934,6 +989,9 @@ pub(crate) fn save_instance_existing_preserving_media(
         let mut instance = instance.clone();
         if !current.id.trim().is_empty() {
             instance.id = current.id;
+        }
+        if instance.display_name.is_none() {
+            instance.display_name = current.display_name;
         }
         instance.icon = current.icon;
         instance.banner = current.banner;
@@ -1098,7 +1156,7 @@ pub(crate) fn write_file_atomic_locked(path: &Path, contents: &[u8]) -> Result<(
 }
 
 #[cfg(windows)]
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -1129,7 +1187,7 @@ fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
     // POSIX rename is an atomic replace and keeps the old inode alive for
     // readers that already opened it.
     std::fs::rename(tmp, target)
@@ -1378,6 +1436,7 @@ pub fn duplicate_instance(
         }
     };
     instance.name = new_name.to_string();
+    instance.display_name = None;
     // A duplicate is a new lifecycle: it must not inherit the source id or
     // its playtime, even though it was copied from the same directory tree.
     instance.id = uuid::Uuid::new_v4().to_string();
@@ -1579,10 +1638,19 @@ fn copy_dir_filtered(
         if skip(&rel) {
             continue;
         }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if crate::import::is_unsafe_reparse_point(&metadata) {
+            tracing::warn!(
+                target: "launcher",
+                "Skipping junction/symlink while copying instance data: {}",
+                path.display()
+            );
+            continue;
+        }
         let dst_path = dst.join(&name);
-        if path.is_dir() {
+        if metadata.is_dir() {
             copy_dir_filtered(&path, &dst_path, &rel, skip)?;
-        } else {
+        } else if metadata.is_file() {
             std::fs::copy(&path, &dst_path)?;
         }
     }
@@ -2386,6 +2454,64 @@ pub(crate) fn remove_sidecar_meta(content_dir: &std::path::Path, filename: &str)
 /// launcher's own content listings ignore it until it is restored or removed.
 pub(crate) const STASH_SUFFIX: &str = ".voidlauncher-old";
 
+/// Content directories with a live park/replace transaction in this process.
+///
+/// Read-only listings run `recover_stashed_content_files` to clean stashes left
+/// by a crash. Without this registry they can observe the short window between
+/// parking the old file and publishing the replacement and delete/restore a
+/// park that rollback still needs. The map is process-local (the launcher has a
+/// single-instance mutex); after a crash it is empty, so normal startup
+/// recovery remains unchanged.
+static ACTIVE_CONTENT_TRANSACTIONS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn content_transaction_key(content_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(content_dir).unwrap_or_else(|_| content_dir.to_path_buf());
+    resolved.to_string_lossy().to_ascii_lowercase()
+}
+
+fn active_content_transactions() -> &'static Mutex<HashMap<String, usize>> {
+    ACTIVE_CONTENT_TRANSACTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// RAII guard marking a content directory as having an active update
+/// transaction. Dropped on every success/error/rollback path.
+pub(crate) struct ContentTransactionGuard {
+    key: String,
+}
+
+impl ContentTransactionGuard {
+    pub(crate) fn begin(content_dir: &Path) -> Self {
+        let key = content_transaction_key(content_dir);
+        let mut active = active_content_transactions()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active.entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for ContentTransactionGuard {
+    fn drop(&mut self) {
+        let mut active = active_content_transactions()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = active.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn content_transaction_active(content_dir: &Path) -> bool {
+    let key = content_transaction_key(content_dir);
+    active_content_transactions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&key)
+}
+
 /// Park the old content file(s) of an update aside by renaming them — never
 /// deleting: if the replacement download fails, the old file must still be
 /// there. An update replaces the mod regardless of the exact on-disk name, so
@@ -2501,6 +2627,11 @@ pub(crate) fn discard_stashed_files(stashed: &[(PathBuf, PathBuf)]) {
 /// if the original name is free the park is restored, if it is taken the park
 /// is stale and gets removed.
 pub(crate) fn recover_stashed_content_files(content_dir: &std::path::Path) {
+    // A read-only listing must never touch parks that belong to a transaction
+    // currently running in this process (its rollback journal needs them).
+    if content_transaction_active(content_dir) {
+        return;
+    }
     if let Some(base) = content_dir.parent() {
         if crate::import::ensure_no_reparse_points(base, content_dir).is_err() {
             return;
@@ -2545,7 +2676,12 @@ pub(crate) fn cleanup_old_sidecar_after_update(
     else {
         return;
     };
-    if content_stem(old) != content_stem(new_filename) {
+    // On Windows Foo.jar and foo.jar share one physical sidecar. Compare the
+    // normalized sidecar targets, not raw case-sensitive stems, or a case-only
+    // rename would delete the metadata just written for the new file.
+    let old_target = sidecar_meta_path(content_dir, old);
+    let new_target = sidecar_meta_path(content_dir, new_filename);
+    if normalized_file_key(&old_target) != normalized_file_key(&new_target) {
         remove_sidecar_meta(content_dir, old);
     }
 }
@@ -3590,9 +3726,13 @@ pub fn parse_prism_cfg(cfg_path: &std::path::Path) -> Option<Instance> {
 
     let icon_data = read_image_as_base64(&dir.join("pack.png"));
     let now = chrono::Utc::now().to_rfc3339();
+    let display_name = fields
+        .name
+        .filter(|name| !name.trim().is_empty() && name != &dir_name);
     Some(Instance {
         id: uuid::Uuid::new_v4().to_string(),
-        name: fields.name.unwrap_or(dir_name),
+        display_name,
+        name: dir_name,
         mc_version,
         loader,
         loader_version,
@@ -4005,6 +4145,7 @@ fn import_prism_pack_into(
     let now = chrono::Utc::now().to_rfc3339();
     let instance = Instance {
         id: uuid::Uuid::new_v4().to_string(),
+        display_name: None,
         name,
         mc_version,
         loader,
@@ -4052,6 +4193,62 @@ fn import_prism_pack_into(
 /// VoidLauncher-internal files (`instance.json`) and per-launch junk
 /// (logs, crash-reports, caches) are excluded. Files are streamed into the
 /// archive, so large saves do not load into memory.
+/// Validate a user-selected export destination before creating any temporary
+/// or final file. The path must be an absolute file path in an existing
+/// directory, must not name an existing directory or a symlink/reparse point,
+/// and must be a single ordinary Windows filename (no ADS/trailing dot).
+pub(crate) fn validate_export_target(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(LauncherError::Instance(
+            "The export destination must be an absolute path.".into(),
+        ));
+    }
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(LauncherError::Instance(
+            "The export destination does not point to a file.".into(),
+        ));
+    };
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(LauncherError::Instance(
+            "The export destination has an invalid file name.".into(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| LauncherError::Instance("The export destination has no parent directory.".into()))?;
+    if !parent.is_dir() {
+        return Err(LauncherError::Instance(
+            "The export destination directory does not exist.".into(),
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if crate::import::is_unsafe_reparse_point(&metadata) || metadata.is_dir() {
+                return Err(LauncherError::Instance(
+                    "Refusing to export to a directory, symlink or junction.".into(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // The parent itself must be a real directory, not a symlink/junction that
+    // redirects the atomic rename outside the user's chosen location.
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if crate::import::is_unsafe_reparse_point(&parent_meta) || !parent_meta.is_dir() {
+        return Err(LauncherError::Instance(
+            "Refusing to export into a symlinked/junction directory.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn export_instance(instances_dir: &Path, name: &str, output_path: &str) -> Result<()> {
     use zip::write::SimpleFileOptions;
 
@@ -4072,9 +4269,22 @@ pub fn export_instance(instances_dir: &Path, name: &str, output_path: &str) -> R
     }
 
     let out_path = std::path::Path::new(output_path);
-    let file = std::fs::File::create(out_path)?;
-    let mut zip_w = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    validate_export_target(out_path)?;
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| LauncherError::Instance("Export destination has no parent directory".into()))?;
+    let temp_path = parent.join(format!(
+        ".voidlauncher-export-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let mut zip_w = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     // Prism metadata files, generated fresh from our Instance so the archive
     // is always current even if on-disk copies are stale.
@@ -4105,7 +4315,15 @@ pub fn export_instance(instances_dir: &Path, name: &str, output_path: &str) -> R
         add_minecraft_dir_to_zip(&mut zip_w, &mc_dir, "minecraft", options)?;
     }
 
-    zip_w.finish()?;
+        let file = zip_w.finish()?;
+        file.sync_all()?;
+        replace_file(&temp_path, out_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result?;
 
     tracing::info!(target: "launcher", "Exported instance '{}' to {:?}", name, out_path);
     Ok(())
@@ -4125,7 +4343,7 @@ fn build_prism_cfg_content(instance: &Instance) -> String {
     lines.push("[General]".to_string());
     lines.push("ConfigVersion=1.3".to_string());
     lines.push("InstanceType=OneSix".to_string());
-    lines.push(format!("name={}", instance.name));
+    lines.push(format!("name={}", instance.visible_name()));
     lines.push(format!("iconKey={}", instance.name));
     lines.push(format!("notes={}", instance.notes.replace('\n', "\\n")));
     lines.push(format!("lastLaunchTime={}", last_launch));
@@ -5056,6 +5274,9 @@ fn sync_restored_instance_name(
 
     instance.name = target_name.to_string();
     if assign_new_id {
+        instance.display_name = None;
+    }
+    if assign_new_id {
         instance.id = uuid::Uuid::new_v4().to_string();
         instance.play_time_seconds = 0;
         instance.created_at = Utc::now().to_rfc3339();
@@ -5786,6 +6007,7 @@ version = '1.2.3'
     fn vanilla_instance(name: &str) -> Instance {
         Instance {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: name.into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,
@@ -5811,6 +6033,7 @@ version = '1.2.3'
         let instances_dir = dir.join("instances");
         let instance = Instance {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: "Test".into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,
@@ -6258,6 +6481,124 @@ version = 'hIibTfxn'
     }
 
     #[test]
+    fn prism_folder_identity_is_separate_from_display_name() {
+        let dir = temp_dir("prism_identity");
+        let instances_dir = dir.join("instances");
+        let folder = instances_dir.join("FolderName");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("instance.cfg"), b"[General]\nname=Display Name\n").unwrap();
+        std::fs::write(
+            folder.join("mmc-pack.json"),
+            br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#,
+        )
+        .unwrap();
+
+        let listed = list_instances(&instances_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "FolderName", "directory identity stays stable");
+        assert_eq!(listed[0].display_name.as_deref(), Some("Display Name"));
+
+        // The API key resolves the real physical folder, never a same-named
+        // display value that does not exist.
+        let resolved = get_instance(&instances_dir, "FolderName").unwrap();
+        assert_eq!(resolved.name, "FolderName");
+        assert_eq!(resolved.display_name.as_deref(), Some("Display Name"));
+        assert!(get_instance(&instances_dir, "Display Name").is_err());
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(folder.join("instance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["name"], "FolderName");
+        assert_eq!(persisted["display_name"], "Display Name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_prism_display_names_resolve_to_distinct_folders() {
+        let dir = temp_dir("prism_duplicate_display");
+        let instances_dir = dir.join("instances");
+        for (folder, marker) in [("AlphaFolder", "alpha"), ("BetaFolder", "beta")] {
+            let path = instances_dir.join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("instance.cfg"),
+                b"[General]\nname=Shared Name\n",
+            )
+            .unwrap();
+            std::fs::write(path.join("marker.txt"), marker).unwrap();
+            std::fs::write(
+                path.join("mmc-pack.json"),
+                br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#,
+            )
+            .unwrap();
+        }
+        let listed = list_instances(&instances_dir).unwrap();
+        assert_eq!(listed.len(), 2);
+        let names: std::collections::HashSet<_> = listed.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            std::collections::HashSet::from(["AlphaFolder", "BetaFolder"])
+        );
+        assert!(listed
+            .iter()
+            .all(|instance| instance.display_name.as_deref() == Some("Shared Name")));
+        assert!(get_instance(&instances_dir, "AlphaFolder").is_ok());
+        assert!(get_instance(&instances_dir, "BetaFolder").is_ok());
+        assert!(get_instance(&instances_dir, "Shared Name").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_mismatched_instance_json_is_reconciled_to_folder_identity() {
+        let dir = temp_dir("prism_legacy_reconcile");
+        let instances_dir = dir.join("instances");
+        let folder = instances_dir.join("OldFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let legacy = Instance {
+            id: "stable-id".to_string(),
+            display_name: None,
+            name: "Display Name".to_string(),
+            mc_version: "1.20.1".to_string(),
+            loader: LoaderType::Vanilla,
+            loader_version: None,
+            loader_profile: None,
+            memory_mb: None,
+            jvm_args: None,
+            gc_preset: None,
+            java_path: None,
+            resolution: None,
+            icon: None,
+            banner: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            last_played: None,
+            play_time_seconds: 0,
+            notes: String::new(),
+        };
+        std::fs::write(
+            folder.join("instance.json"),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let listed = list_instances(&instances_dir).unwrap();
+        assert_eq!(listed[0].name, "OldFolder");
+        assert_eq!(listed[0].display_name.as_deref(), Some("Display Name"));
+        let resolved = get_instance(&instances_dir, "OldFolder").unwrap();
+        assert_eq!(resolved.name, "OldFolder");
+        let repaired: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(folder.join("instance.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(repaired["name"], "OldFolder");
+        assert_eq!(repair_key(&repaired), "Display Name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn repair_key(value: &serde_json::Value) -> &str {
+        value["display_name"].as_str().unwrap_or("")
+    }
+
+    #[test]
     fn prism_folder_without_version_metadata_is_not_presented_as_vanilla() {
         let dir = temp_dir("prism_folder_no_pack");
         let inst = dir.join("Broken");
@@ -6322,6 +6663,7 @@ version = 'hIibTfxn'
     fn test_instance(name: &str, mc: &str, loader: LoaderType, lv: Option<&str>) -> Instance {
         Instance {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: name.into(),
             mc_version: mc.into(),
             loader,
@@ -6446,6 +6788,81 @@ version = 'hIibTfxn'
         assert_eq!(comps[1]["uid"], "net.fabricmc.fabric-loader");
         assert_eq!(comps[1]["version"], "0.15.11");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_validates_destination_and_never_truncates_on_rejection() {
+        let dir = temp_dir("export_target_validation");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("SafeExport", "1.21.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        make_instance_files(&instances_dir, &instance);
+
+        // Existing directory target is rejected and left untouched.
+        let existing_dir = dir.join("not-a-file");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        assert!(validate_export_target(&existing_dir).is_err());
+        assert!(export_instance(
+            &instances_dir,
+            "SafeExport",
+            existing_dir.to_str().unwrap()
+        )
+        .is_err());
+        assert!(existing_dir.is_dir());
+
+        // Trailing-dot alias and relative paths are rejected.
+        assert!(validate_export_target(&dir.join("bad.")).is_err());
+        assert!(validate_export_target(std::path::Path::new("relative.zip")).is_err());
+
+        // Existing regular file is replaced atomically only after a successful
+        // archive build (temp file removed, last bytes are a valid ZIP).
+        let out = dir.join("existing.zip");
+        std::fs::write(&out, b"old-output").unwrap();
+        export_instance(&instances_dir, "SafeExport", out.to_str().unwrap()).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"), "valid zip must replace old file");
+        assert!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".voidlauncher-export-")),
+            "export temp file must be cleaned up"
+        );
+
+        // A rejected later export must leave the existing archive intact.
+        let before = std::fs::read(&out).unwrap();
+        let err = export_instance(&instances_dir, "MissingInstance", out.to_str().unwrap())
+            .expect_err("missing instance must fail");
+        assert!(err.to_string().contains("not found"), "got: {err}");
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_rejects_junction_parent_destination() {
+        use std::os::windows::process::CommandExt;
+        let dir = temp_dir("export_junction_parent");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = dir.join("linked-out");
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                outside.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("skipping export junction test: mklink /J failed");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(validate_export_target(&link.join("export.zip")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6646,6 +7063,7 @@ version = 'hIibTfxn'
         let now = chrono::Utc::now().to_rfc3339();
         let instance = Instance {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: "P".to_string(),
             mc_version: "1.20.1".to_string(),
             loader: LoaderType::Vanilla,
@@ -7000,6 +7418,45 @@ version = 'hIibTfxn'
     }
 
     #[test]
+    fn recovery_skips_an_active_transaction_and_rollback_can_restore_the_old_file() {
+        use std::sync::{Arc, Barrier};
+        let dir = temp_dir("stash_active_transaction");
+        std::fs::write(dir.join("sodium.jar"), b"old-bytes").unwrap();
+        let _transaction = ContentTransactionGuard::begin(&dir);
+        let stashed = stash_old_content_files(&dir, "sodium.jar").unwrap();
+        // The replacement is published; the old file is still parked while
+        // another thread runs a read-only listing/recovery pass.
+        std::fs::write(dir.join("sodium.jar"), b"new-bytes").unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let thread_dir = dir.clone();
+        let thread_barrier = Arc::clone(&barrier);
+        let listing = std::thread::spawn(move || {
+            thread_barrier.wait();
+            recover_stashed_content_files(&thread_dir);
+        });
+        barrier.wait();
+        listing.join().unwrap();
+        assert!(
+            dir.join(format!("sodium.jar{STASH_SUFFIX}")).exists(),
+            "listing must not delete a park needed by rollback"
+        );
+
+        // Simulate the transaction failing after the replacement was moved.
+        restore_stashed_files_checked(&stashed).unwrap();
+        assert_eq!(std::fs::read(dir.join("sodium.jar")).unwrap(), b"old-bytes");
+        assert!(!dir.join(format!("sodium.jar{STASH_SUFFIX}")).exists());
+
+        // After the guard is dropped the ordinary crash-recovery behavior is
+        // restored: a stale park with an occupied original is removed.
+        drop(_transaction);
+        std::fs::write(dir.join(format!("sodium.jar{STASH_SUFFIX}")), b"stale").unwrap();
+        recover_stashed_content_files(&dir);
+        assert!(!dir.join(format!("sodium.jar{STASH_SUFFIX}")).exists());
+        assert_eq!(std::fs::read(dir.join("sodium.jar")).unwrap(), b"old-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cleanup_old_sidecar_only_on_stem_change() {
         let dir = temp_dir("stash_sidecar");
         std::fs::create_dir_all(dir.join(".index")).unwrap();
@@ -7020,6 +7477,13 @@ version = 'hIibTfxn'
         assert!(
             dir.join(".index").join("sodium.voidlauncher.json").exists(),
             "same-stem sidecar must survive"
+        );
+
+        // Case-only rename refers to the same sidecar on Windows: keep it.
+        cleanup_old_sidecar_after_update(&dir, "Sodium.JAR", "sodium.jar");
+        assert!(
+            dir.join(".index").join("sodium.voidlauncher.json").exists(),
+            "case-only rename must not delete the sidecar"
         );
 
         // Stem changed: the old sidecar would describe a file that is gone.
@@ -8985,6 +9449,99 @@ version = 'hIibTfxn'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn duplicate_and_copy_world_do_not_follow_junctions() {
+        use std::os::windows::process::CommandExt;
+        let dir = temp_dir("copy_junction");
+        let instances_dir = dir.join("instances");
+        let instance = test_instance("CopyJunction", "1.21.1", LoaderType::Vanilla, None);
+        save_instance(&instances_dir, &instance, None).unwrap();
+        make_instance_files(&instances_dir, &instance);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"do-not-copy").unwrap();
+        let mc = instance.minecraft_dir(&instances_dir);
+        let linked = mc.join("linked-outside");
+        let cyclic = mc.join("loop");
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                linked.display(),
+                outside.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("skipping copy junction test: mklink /J failed");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let cycle_status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                cyclic.display(),
+                mc.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !cycle_status.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("skipping cyclic junction test: mklink /J failed");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let copy = duplicate_instance(
+            &instances_dir,
+            "CopyJunction",
+            "Copied",
+            DuplicateExclusions::default(),
+            &crate::launch_state::LaunchRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(copy.name, "Copied");
+        let copied_mc = copy.minecraft_dir(&instances_dir);
+        assert!(!copied_mc.join("linked-outside").exists());
+        assert!(!copied_mc.join("loop").exists());
+        assert!(
+            !copied_mc.join("linked-outside/secret.txt").exists(),
+            "external junction target must not be copied"
+        );
+
+        // World copies use the same traversal and must skip links too.
+        let saves = mc.join("saves");
+        let world = saves.join("LinkedWorld");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"level").unwrap();
+        let world_link = world.join("linked-outside");
+        let world_status = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                world_link.display(),
+                outside.display()
+            ))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if world_status.map(|s| s.success()).unwrap_or(false) {
+            copy_world(&instances_dir, "CopyJunction", "LinkedWorld", "CopiedWorld").unwrap();
+            let copied_world = instance
+                .minecraft_dir(&instances_dir)
+                .join("saves")
+                .join("CopiedWorld");
+            assert!(copied_world.join("level.dat").is_file());
+            assert!(!copied_world.join("linked-outside").exists());
+            assert!(!copied_world.join("linked-outside/secret.txt").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn duplicate_instance_copies_everything_except_backup_history() {
         let dir = temp_dir("dup_default");
@@ -9672,6 +10229,7 @@ version = 'hIibTfxn'
 
         let inst = Instance {
             id: uuid::Uuid::new_v4().to_string(),
+            display_name: None,
             name: instance_name.into(),
             mc_version: "1.20.1".into(),
             loader: LoaderType::Vanilla,

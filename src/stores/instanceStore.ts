@@ -75,7 +75,10 @@ export interface InstanceSetupState {
 export interface Instance {
   /** Stable backend identity; survives renames and is never reused. */
   id: string;
+  /** Stable on-disk directory identity used by every IPC command. */
   name: string;
+  /** User-visible label when it differs from the directory identity. */
+  display_name?: string | null;
   mc_version: string;
   loader: 'Vanilla' | 'Fabric' | 'Forge' | 'NeoForge';
   loader_version: string | null;
@@ -98,6 +101,11 @@ export interface Instance {
    * disabled; the backend refuses the launch independently.
    */
   setup_state?: InstanceSetupState | null;
+}
+
+export function instanceDisplayName(instance: { name: string; display_name?: string | null }): string {
+  const label = instance.display_name?.trim();
+  return label ? label : instance.name;
 }
 
 interface InstanceState {

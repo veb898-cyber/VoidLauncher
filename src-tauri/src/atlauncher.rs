@@ -520,6 +520,7 @@ fn publish_atl_staged_file(dest: &Path, staging: &Path, md5: &str, name: &str) -
         .file_name()
         .and_then(|file_name| file_name.to_str())
         .ok_or_else(|| LauncherError::Download("Invalid ATLauncher destination".to_string()))?;
+    let _transaction_guard = instances::ContentTransactionGuard::begin(parent);
     let stashed = match instances::stash_old_content_files(parent, filename) {
         Ok(stashed) => stashed,
         Err(error) => {
@@ -596,6 +597,7 @@ pub async fn install_atlauncher_pack(
 
     let mut instance = Instance {
         id: uuid::Uuid::new_v4().to_string(),
+        display_name: None,
         name: instance_name.to_string(),
         mc_version: detail.minecraft.clone(),
         loader: loader_enum.clone().unwrap_or(LoaderType::Vanilla),

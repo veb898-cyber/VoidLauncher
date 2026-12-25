@@ -13,6 +13,7 @@ use crate::rooms::tailscale::{TailscaleManager, TailscaleStatus, TailscaleStatus
 use crate::rooms::void_link::VoidLinkStatus;
 use crate::AppState;
 use serde::Serialize;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +45,95 @@ fn require_rooms_enabled(state: &State<'_, AppState>) -> Result<(), String> {
     } else {
         Err("Rooms are disabled. Enable them in Settings -> Experimental features.".to_string())
     }
+}
+
+/// Persist a Rooms permission change after the caller has performed any
+/// required interactive confirmation. Returns the saved config and whether a
+/// teardown is needed because the feature just transitioned on -> off.
+fn apply_rooms_enabled(
+    state: &AppState,
+    enabled: bool,
+) -> Result<(crate::config::AppConfig, bool), String> {
+    let mut config = state.config.lock().map_err(|e| e.to_string())?;
+    if config.rooms_enabled == enabled {
+        return Ok((config.clone(), false));
+    }
+    let previous = config.clone();
+    let rooms_disabled = previous.rooms_enabled && !enabled;
+    config.rooms_enabled = enabled;
+    if let Err(error) = config.save() {
+        *config = previous;
+        return Err(error.to_string());
+    }
+    Ok((config.clone(), rooms_disabled))
+}
+
+/// Enable or disable the experimental Rooms feature through a backend-owned
+/// confirmation. `cmd_save_config` deliberately ignores renderer changes to
+/// `rooms_enabled`; enabling requires the native OS confirmation below, which
+/// a compromised renderer cannot silently bypass.
+#[tauri::command]
+pub async fn cmd_set_rooms_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    lang: Option<String>,
+) -> Result<crate::config::AppConfig, String> {
+    let previous_enabled = state
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .rooms_enabled;
+    if enabled && !previous_enabled {
+        let russian = lang.as_deref().map(|l| l.starts_with("ru")).unwrap_or(false);
+        let (title, message) = if russian {
+            (
+                "Включить экспериментальные Rooms?",
+                "Rooms используют Tailscale для сетевого доступа между компьютерами. \
+                 Включайте функцию только если понимаете её экспериментальный характер.",
+            )
+        } else {
+            (
+                "Enable experimental Rooms?",
+                "Rooms uses Tailscale for network access between computers. \
+                 Enable it only if you understand that this feature is experimental.",
+            )
+        };
+        let confirmed = app
+            .dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show();
+        if !confirmed {
+            return Err(if russian {
+                "Включение Rooms отменено.".to_string()
+            } else {
+                "Rooms were not enabled.".to_string()
+            });
+        }
+    }
+
+    let (saved_config, rooms_disabled) = apply_rooms_enabled(state.inner(), enabled)?;
+
+    if rooms_disabled {
+        if let Err(error) = teardown_room_session(&state).await {
+            events::emit_log(
+                &app,
+                "error",
+                "rooms",
+                &format!("Rooms disabled, but session cleanup failed: {}", error),
+            );
+            events::emit_room_error(&format!(
+                "Rooms were disabled, but the previous room could not be fully cleaned up: {}",
+                error
+            ));
+        } else {
+            events::emit_log(&app, "info", "rooms", "Rooms disabled: session ended");
+        }
+    }
+    Ok(saved_config)
 }
 
 /// A LAN port of 0 is never a real Minecraft server and must not be
@@ -2288,6 +2378,32 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rooms_permission_changes_are_persisted_only_through_backend_switch() {
+        let dir = room_command_test_dir("permission");
+        let state = room_command_test_state(&dir, true);
+        let (saved, disabled) = apply_rooms_enabled(&state, false).unwrap();
+        assert!(disabled, "on -> off must request session teardown");
+        assert!(!saved.rooms_enabled);
+        assert!(!state.config.lock().unwrap().rooms_enabled);
+        let disk: crate::config::AppConfig = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!disk.rooms_enabled);
+
+        // Repeating the same value is an idempotent no-op, not another teardown.
+        let (same, disabled_again) = apply_rooms_enabled(&state, false).unwrap();
+        assert!(!same.rooms_enabled);
+        assert!(!disabled_again);
+
+        let (enabled, disabled_enable) = apply_rooms_enabled(&state, true).unwrap();
+        assert!(enabled.rooms_enabled);
+        assert!(!disabled_enable);
+        assert!(state.config.lock().unwrap().rooms_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

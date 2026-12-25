@@ -150,6 +150,49 @@ pub fn validate_default_memory_cap(
     Ok(())
 }
 
+/// Merge an IPC config save into the existing configuration.
+///
+/// Backend-owned identity/permission fields (`data_dir`, OAuth client id,
+/// CurseForge identifier, `config_version`, `rooms_enabled`) are always taken
+/// from `previous`; the renderer may only change ordinary user preferences.
+/// Memory caps and enum-like fields are validated/clamped here as before.
+pub(crate) fn merge_saved_config(
+    previous: &AppConfig,
+    mut incoming: AppConfig,
+    total_ram_mb: u64,
+) -> Result<AppConfig, String> {
+    incoming.data_dir = previous.data_dir.clone();
+    incoming.client_id = previous.client_id.clone();
+    incoming.curseforge_api_key = previous.curseforge_api_key.clone();
+    incoming.rooms_enabled = previous.rooms_enabled;
+    incoming.config_version = CONFIG_VERSION;
+    incoming.close_on_launch = previous.close_on_launch;
+
+    incoming.default_memory_mb =
+        incoming.default_memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
+    incoming.max_memory_mb = incoming.max_memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
+    let gc = incoming.default_gc_preset.trim().to_lowercase();
+    incoming.default_gc_preset = match gc.as_str() {
+        "standard" | "g1gc" | "zgc" => gc,
+        _ => "g1gc".to_string(),
+    };
+    if !AFTER_LAUNCH_ACTIONS.contains(&incoming.after_launch_action.as_str()) {
+        incoming.after_launch_action = "minimize".to_string();
+    }
+    incoming.validate_memory_and_gc()?;
+    validate_memory_cap(
+        previous.max_memory_mb,
+        incoming.max_memory_mb,
+        total_ram_mb,
+    )?;
+    validate_default_memory_cap(
+        previous.default_memory_mb,
+        incoming.default_memory_mb,
+        total_ram_mb,
+    )?;
+    Ok(incoming)
+}
+
 /// Detect total system RAM in MB using sysinfo. Returns 0 on failure.
 pub fn detect_total_ram_mb() -> u64 {
     use sysinfo::System;
@@ -1372,5 +1415,49 @@ mod tests {
         c.proxy_addr = String::new();
         c.proxy_port = 8080;
         assert_eq!(c.proxy_url(), None);
+    }
+
+    #[test]
+    fn merge_saved_config_preserves_backend_owned_fields() {
+        let mut previous = base();
+        previous.data_dir = std::path::PathBuf::from("C:\\OriginalData");
+        previous.client_id = "trusted-client".into();
+        previous.curseforge_api_key = "trusted-key".into();
+        previous.rooms_enabled = false;
+        previous.config_version = CONFIG_VERSION;
+        previous.default_memory_mb = 4096;
+        previous.max_memory_mb = 8192;
+
+        let mut incoming = previous.clone();
+        incoming.data_dir = std::path::PathBuf::from("C:\\Pivot");
+        incoming.client_id = "evil-client".into();
+        incoming.curseforge_api_key = "evil-key".into();
+        incoming.rooms_enabled = true;
+        incoming.config_version = 0;
+        incoming.after_launch_action = "bogus".into();
+        incoming.default_gc_preset = "bogus".into();
+        incoming.auto_update_java = false;
+        incoming.proxy_enabled = true;
+        incoming.proxy_addr = "127.0.0.1".into();
+        incoming.proxy_port = 8080;
+
+        let merged = merge_saved_config(&previous, incoming, 16 * 1024).unwrap();
+        assert_eq!(merged.data_dir, previous.data_dir);
+        assert_eq!(merged.client_id, "trusted-client");
+        assert_eq!(merged.curseforge_api_key, "trusted-key");
+        assert!(!merged.rooms_enabled, "renderer cannot flip Rooms on");
+        assert_eq!(merged.config_version, CONFIG_VERSION);
+        assert_eq!(merged.after_launch_action, "minimize");
+        assert_eq!(merged.default_gc_preset, "g1gc");
+        assert!(!merged.auto_update_java, "legitimate preference still applies");
+        assert!(merged.proxy_enabled);
+        assert_eq!(merged.proxy_addr, "127.0.0.1");
+
+        let mut raising = previous.clone();
+        raising.max_memory_mb = 32768;
+        assert!(
+            merge_saved_config(&previous, raising, 16 * 1024).is_err(),
+            "unsafe memory growth is still rejected"
+        );
     }
 }

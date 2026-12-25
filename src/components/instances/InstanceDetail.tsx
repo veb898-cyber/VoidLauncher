@@ -4,7 +4,7 @@ import { useT, type MessageKey } from '../../lib/i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import { Package, Settings, Palette, Image, Upload, Trash2, X } from 'lucide-react';
-import { useInstanceStore } from '../../stores/instanceStore';
+import { instanceDisplayName, useInstanceStore } from '../../stores/instanceStore';
 import { Button } from '../ui/Button';
 import { SlidingTabs, slidingPanelId, slidingTabId } from '../ui/SlidingTabs';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -276,7 +276,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
               custom icon, then to the letter tile. */}
           {isGradientBanner(instance.banner ?? '') ? (
             <div style={{ width: '100%', height: '100%', background: getGradientValue(instance.banner!), display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, fontWeight: 700, color: 'white' }}>
-              {instance.name.charAt(0).toUpperCase()}
+              {instanceDisplayName(instance).charAt(0).toUpperCase()}
             </div>
           ) : instance.banner ? (
             <img src={instance.banner} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
@@ -284,7 +284,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
             <img src={instance.icon} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
           ) : (
             <div style={{ width: '100%', height: '100%', background: 'var(--gradient-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18, fontWeight: 700, color: 'white' }}>
-              {instance.name.charAt(0).toUpperCase()}
+              {instanceDisplayName(instance).charAt(0).toUpperCase()}
             </div>
           )}
           <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.4)', display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: 0, transition: 'opacity 0.15s' }}
@@ -426,7 +426,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
 
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-md)', marginBottom: 2, flexWrap: 'wrap' }}>
-            <h1 style={{ fontSize: 'var(--font-size-xl)', fontWeight: 700, margin: 0 }}>{instance.name}</h1>
+            <h1 style={{ fontSize: 'var(--font-size-xl)', fontWeight: 700, margin: 0 }}>{instanceDisplayName(instance)}</h1>
             <span className={`instance-card__tag instance-card__tag--${instance.loader.toLowerCase()}`}>{instance.loader}</span>
             <span style={{ color: 'var(--text-secondary)', fontSize: 'var(--font-size-sm)' }}>{instance.mc_version}</span>
             {instance.loader_version && <span style={{ color: 'var(--text-tertiary)', fontSize: 'var(--font-size-xs)' }}>{instance.loader_version}</span>}
@@ -437,7 +437,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
             <Button
               size="sm"
               variant="ghost"
-              aria-label={`${t('instances.ctx_settings')}: ${instance.name}`}
+              aria-label={`${t('instances.ctx_settings')}: ${instanceDisplayName(instance)}`}
               onClick={() => setShowEditor(true)}
             >
               <Settings size={14} />
@@ -447,7 +447,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
             <Button
               size="sm"
               variant="ghost"
-              aria-label={`${t('common.delete')}: ${instance.name}`}
+              aria-label={`${t('common.delete')}: ${instanceDisplayName(instance)}`}
               onClick={() => setShowDeleteConfirm(true)}
               style={{ color: 'var(--color-danger)' }}
             >
@@ -543,7 +543,7 @@ export function InstanceDetail({ onNavigate }: InstanceDetailProps) {
       <ConfirmDialog
         open={showDeleteConfirm}
         title={t('instance_detail.confirm_delete_title')}
-        description={t('instance_detail.confirm_delete_text', { name: instance.name })}
+        description={t('instance_detail.confirm_delete_text', { name: instanceDisplayName(instance) })}
         onConfirm={() => {
           deleteInstance(instance.name);
           setShowDeleteConfirm(false);

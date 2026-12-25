@@ -947,6 +947,20 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
     void applyResolution(next);
   };
 
+  const clearSelection = () => {
+    // Invalidate any in-flight dependency/auto-fix work before clearing so a
+    // late response cannot repopulate the cart or resurrect stale blockers.
+    ++resolveReqRef.current;
+    ++autoFixReqRef.current;
+    commitSelectedItems([]);
+    setConflicts([]);
+    setUnresolved([]);
+    setResolving(false);
+    setAutoFix(null);
+    setAutoFixBusy(false);
+    setAutoFixError(null);
+  };
+
   const removeByProjectId = (projectId: string) => {
     removeSelectedProject(providerId, projectId);
   };
@@ -2006,7 +2020,7 @@ export function ContentBrowser({ instanceName, contentType, mcVersion, loader, o
               </div>
             ))}
           </div>
-          <Button size="sm" variant="ghost" onClick={() => setSelectedItems([])} style={{ flexShrink: 0 }}>{t('common.clear')}</Button>
+          <Button size="sm" variant="ghost" onClick={clearSelection} style={{ flexShrink: 0 }}>{t('common.clear')}</Button>
           <Button size="sm" onClick={() => { void openInstallConfirmation(); }} disabled={resolving || selectedItems.length === 0} style={{ flexShrink: 0 }}>
             {t('common.confirm')}
           </Button>

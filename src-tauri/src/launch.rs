@@ -324,29 +324,55 @@ struct PlaceholderContext<'a> {
 }
 
 impl PlaceholderContext<'_> {
+    /// Expand every known `${...}` token in one pass over the *template*.
+    ///
+    /// Substituted values are appended literally and never scanned again: an
+    /// instance directory, username or other value containing placeholder-like
+    /// text (for example `${auth_access_token}`) must stay data and must not
+    /// leak another value into the resulting argument.
     fn expand(&self, arg: &str) -> String {
-        arg.replace("${auth_player_name}", self.username)
-            .replace("${version_name}", self.version_name)
-            .replace("${game_directory}", &self.game_dir.to_string_lossy())
-            .replace("${assets_root}", &self.assets_dir.to_string_lossy())
-            .replace("${game_assets}", &self.game_assets_dir.to_string_lossy())
-            .replace("${assets_index_name}", self.assets_index)
-            .replace("${auth_uuid}", self.uuid)
-            .replace("${auth_access_token}", self.access_token)
-            .replace("${auth_session}", self.auth_session)
-            .replace("${user_type}", self.user_type)
-            .replace("${version_type}", self.version_type)
-            .replace("${auth_xuid}", "0")
-            .replace("${clientid}", "")
-            .replace("${user_properties}", "{}")
-            .replace("${resolution_width}", self.resolution_width)
-            .replace("${resolution_height}", self.resolution_height)
-            .replace("${natives_directory}", &self.natives_dir.to_string_lossy())
-            .replace("${library_directory}", &self.library_dir.to_string_lossy())
-            .replace("${classpath_separator}", CLASSPATH_SEPARATOR)
-            .replace("${classpath}", self.classpath)
-            .replace("${launcher_name}", LAUNCHER_NAME)
-            .replace("${launcher_version}", LAUNCHER_VERSION)
+        let mut out = String::with_capacity(arg.len());
+        let mut rest = arg;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let token_start = &rest[start..];
+            let Some(close) = token_start[2..].find('}') else {
+                out.push_str(token_start);
+                return out;
+            };
+            let token_end = 2 + close + 1;
+            let token = &token_start[..token_end];
+            match token {
+                "${auth_player_name}" => out.push_str(self.username),
+                "${version_name}" => out.push_str(self.version_name),
+                "${game_directory}" => out.push_str(&self.game_dir.to_string_lossy()),
+                "${assets_root}" => out.push_str(&self.assets_dir.to_string_lossy()),
+                "${game_assets}" => out.push_str(&self.game_assets_dir.to_string_lossy()),
+                "${assets_index_name}" => out.push_str(self.assets_index),
+                "${auth_uuid}" => out.push_str(self.uuid),
+                "${auth_access_token}" => out.push_str(self.access_token),
+                "${auth_session}" => out.push_str(self.auth_session),
+                "${user_type}" => out.push_str(self.user_type),
+                "${version_type}" => out.push_str(self.version_type),
+                "${auth_xuid}" => out.push_str("0"),
+                "${clientid}" => {}
+                "${user_properties}" => out.push_str("{}"),
+                "${resolution_width}" => out.push_str(self.resolution_width),
+                "${resolution_height}" => out.push_str(self.resolution_height),
+                "${natives_directory}" => out.push_str(&self.natives_dir.to_string_lossy()),
+                "${library_directory}" => out.push_str(&self.library_dir.to_string_lossy()),
+                "${classpath_separator}" => out.push_str(CLASSPATH_SEPARATOR),
+                "${classpath}" => out.push_str(self.classpath),
+                "${launcher_name}" => out.push_str(LAUNCHER_NAME),
+                "${launcher_version}" => out.push_str(LAUNCHER_VERSION),
+                // Unknown tokens are left verbatim for `expand_checked` /
+                // caller handling; they are never re-interpreted.
+                _ => out.push_str(token),
+            }
+            rest = &token_start[token_end..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Tokens [`Self::expand`] knows how to replace. Kept next to `expand` so
@@ -1016,6 +1042,44 @@ pub fn prepare_and_build_launch_profile(
     Ok((profile, prepared.game_dir))
 }
 
+/// Mask credentials in argv before logging it.
+///
+/// In addition to the dedicated token flags, every occurrence of the actual
+/// access token is replaced in every argument, so a value that happened to be
+/// embedded in `--gameDir` or another argument can never leak through the log.
+fn sanitize_launch_args(args: &[String], access_token: &str) -> Vec<String> {
+    const SECRET_VALUE_FLAGS: [&str; 3] = ["--accessToken", "--authAccessToken", "--session"];
+    let mut out = Vec::with_capacity(args.len());
+    let mut mask_next = false;
+    for arg in args {
+        if mask_next {
+            out.push("***".to_string());
+            mask_next = false;
+            continue;
+        }
+        if SECRET_VALUE_FLAGS.contains(&arg.as_str()) {
+            out.push(arg.clone());
+            mask_next = true;
+            continue;
+        }
+        // Also cover the single-token `--flag=value` form used by some
+        // metadata: the flag stays visible, the entire value is masked.
+        if let Some(flag) = SECRET_VALUE_FLAGS
+            .iter()
+            .find(|flag| arg.starts_with(&format!("{flag}=")))
+        {
+            out.push(format!("{flag}=***"));
+            continue;
+        }
+        let mut safe = arg.clone();
+        if !access_token.is_empty() && safe.contains(access_token) {
+            safe = safe.replace(access_token, "***");
+        }
+        out.push(safe);
+    }
+    out
+}
+
 /// Compose the Java command line for an instance.
 ///
 /// Thin wrapper around [`prepare_and_build_launch_profile`] +
@@ -1152,27 +1216,7 @@ pub fn launch_minecraft(
     // 4. Spawn.
     tracing::debug!(target: "launcher", "Game dir: {:?}", game_dir);
     tracing::debug!(target: "launcher", "argv:");
-    let sanitized: Vec<String> = command
-        .args
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            if a == "--accessToken" || a == "--authAccessToken" {
-                command
-                    .args
-                    .get(i + 1)
-                    .map(|_| format!("{} ***", a))
-                    .unwrap_or_else(|| a.clone())
-            } else if i > 0
-                && (command.args[i - 1] == "--accessToken"
-                    || command.args[i - 1] == "--authAccessToken")
-            {
-                "***".to_string()
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>();
+    let sanitized = sanitize_launch_args(&command.args, auth.access_token);
     for (i, a) in sanitized.iter().enumerate() {
         tracing::info!(target: "launcher", "  [{}] {}", i, a);
     }
@@ -1669,6 +1713,123 @@ mod tests {
             profile.jvm_args.first().map(String::as_str),
             Some("-Xms4096M")
         );
+    }
+
+    #[test]
+    fn placeholder_values_are_not_reexpanded_and_secrets_are_redacted() {
+        let root = std::env::temp_dir().join(format!(
+            "voidlauncher-placeholder-profile-{}-does-not-exist",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let version: VersionInfo = serde_json::from_value(serde_json::json!({
+            "id": "1.20.1",
+            "type": "release",
+            "mainClass": "synthetic.Main",
+            "arguments": {
+                "game": [
+                    "--gameDir", "${game_directory}",
+                    "--accessToken", "${auth_access_token}",
+                    "--session", "${auth_session}"
+                ],
+                "jvm": ["-cp", "${classpath}"]
+            },
+            "libraries": [],
+            "downloads": { "client": { "sha1": "", "size": 0, "url": "" } },
+            "assetIndex": { "id": "1", "sha1": "", "size": 0, "totalSize": 0, "url": "" },
+            "assets": "1"
+        }))
+        .expect("synthetic version JSON");
+        let instance = crate::instances::Instance::new(
+            "Pack${auth_access_token}",
+            "1.20.1",
+            crate::instances::LoaderType::Vanilla,
+            None,
+        );
+        let client_jar = root.join("versions/1.20.1/client.jar");
+        let entry_jar = root.join("versions/1.20.1/entry/VoidLauncherEntry.jar");
+        let files = [client_jar.clone(), entry_jar.clone()]
+            .into_iter()
+            .collect();
+        let fs = FakeLaunchFs { files, srg: false };
+        let secret = "SECRET-ACCESS-TOKEN";
+        let auth = LaunchAuth {
+            access_token: secret,
+            uuid: "uuid",
+            username: "Player",
+            user_type: "msa",
+            authlib_injector: None,
+        };
+        let default_jvm_args = Vec::new();
+        let versions_dir = root.join("versions");
+        let libraries_dir = root.join("libraries");
+        let assets_dir = root.join("assets");
+        let game_dir = root.join("instances/Pack${auth_access_token}/.minecraft");
+        let request = LaunchProfileRequest {
+            instance: &instance,
+            version_info: &version,
+            auth: &auth,
+            server: None,
+            session_log_path: None,
+            java_major: 17,
+            target_arch: crate::versions::TargetArch::X86_64,
+            versions_dir: &versions_dir,
+            libraries_dir: &libraries_dir,
+            assets_dir: &assets_dir,
+            game_dir: &game_dir,
+            default_memory_mb: 4096,
+            max_memory_mb: 8192,
+            total_ram_mb: 0,
+            default_gc_preset: "g1gc",
+            default_jvm_args: &default_jvm_args,
+        };
+        let profile = build_launch_profile(&request, &fs).expect("profile builds");
+        let game_dir_arg = profile
+            .game_args
+            .windows(2)
+            .find(|pair| pair[0] == "--gameDir")
+            .map(|pair| pair[1].clone())
+            .expect("--gameDir argument");
+        assert!(
+            game_dir_arg.ends_with("Pack${auth_access_token}\\.minecraft")
+                || game_dir_arg.ends_with("Pack${auth_access_token}/.minecraft"),
+            "literal placeholder-like instance name must remain data: {game_dir_arg}"
+        );
+        assert!(
+            !game_dir_arg.contains(secret),
+            "access token leaked into --gameDir: {game_dir_arg}"
+        );
+        let token_arg = profile
+            .game_args
+            .windows(2)
+            .find(|pair| pair[0] == "--accessToken")
+            .map(|pair| pair[1].clone())
+            .expect("--accessToken argument");
+        assert_eq!(token_arg, secret, "the real token argument still expands");
+
+        let args = vec![
+            "--gameDir".to_string(),
+            format!("C:\\games\\{secret}\\.minecraft"),
+            "--accessToken".to_string(),
+            secret.to_string(),
+            "--session".to_string(),
+            format!("token:{secret}:uuid"),
+            "--session=0:uuid:Player".to_string(),
+            "--accessToken=inline-credential".to_string(),
+            "--userProperties".to_string(),
+            "{}".to_string(),
+        ];
+        let logged = sanitize_launch_args(&args, secret);
+        assert!(
+            logged.iter().all(|a| !a.contains(secret)),
+            "all token occurrences must be masked: {logged:?}"
+        );
+        assert_eq!(logged[1], "C:\\games\\***\\.minecraft");
+        assert_eq!(logged[3], "***");
+        assert_eq!(logged[5], "***");
+        assert_eq!(logged[6], "--session=***");
+        assert_eq!(logged[7], "--accessToken=***");
+        assert!(!logged.iter().any(|a| a.contains("inline-credential")));
     }
 
     #[test]

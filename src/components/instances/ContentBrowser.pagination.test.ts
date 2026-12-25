@@ -14,10 +14,11 @@ const providerMocks = vi.hoisted(() => ({
   getProject: vi.fn(),
   getVersions: vi.fn(),
   openUrl: vi.fn(async () => {}),
+  invoke: vi.fn<(command: string, args?: unknown) => Promise<unknown>>(async () => null),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(async () => null),
+  invoke: providerMocks.invoke,
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async () => () => {}),
@@ -120,6 +121,8 @@ describe('ContentBrowser pagination', () => {
     providerMocks.getProject.mockReset();
     providerMocks.getVersions.mockReset();
     providerMocks.openUrl.mockClear();
+    providerMocks.invoke.mockReset();
+    providerMocks.invoke.mockResolvedValue(null);
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -229,6 +232,94 @@ describe('ContentBrowser pagination', () => {
       50,
       50,
     ]);
+  });
+
+  it('clearing while dependency resolution is running does not resurrect the selection', async () => {
+    providerMocks.popular.mockResolvedValue(page(0, 1, 1));
+    providerMocks.getProject.mockResolvedValue(project(0));
+    const version = {
+      id: 'v1',
+      name: '1.0',
+      version_number: '1.0',
+      version_type: 'release',
+      game_versions: ['1.21.1'],
+      loaders: ['fabric'],
+      files: [
+        {
+          url: 'https://cdn.example/project-0.jar',
+          filename: 'project-0.jar',
+          primary: true,
+          hashes: { sha1: 'abc' },
+          size: 10,
+        },
+      ],
+    };
+    providerMocks.getVersions.mockResolvedValue([version]);
+
+    let resolveDeps: ((value: unknown) => void) | null = null;
+    providerMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'cmd_resolve_dependencies') {
+        return new Promise((resolve) => {
+          resolveDeps = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    await renderBrowser();
+    const row = container.querySelector('.content-list-row');
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await flush();
+    });
+    const add = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Add',
+    );
+    expect(add).toBeDefined();
+    await act(async () => {
+      add?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await flush();
+    });
+    expect(container.querySelector('.selection-bar')).not.toBeNull();
+    expect(resolveDeps).not.toBeNull();
+
+    const clear = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Clear',
+    );
+    expect(clear).toBeDefined();
+    await act(async () => {
+      clear?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await flush();
+    });
+    expect(container.querySelector('.selection-bar')).toBeNull();
+
+    await act(async () => {
+      resolveDeps?.({
+        install: [
+          {
+            name: 'Project 0',
+            icon_url: null,
+            file: {
+              url: 'https://cdn.example/project-0.jar',
+              filename: 'project-0.jar',
+              sha1: 'abc',
+              file_id: null,
+              size: 10,
+            },
+            provider: 'modrinth',
+            project_id: 'p0',
+            version_id: 'v1',
+            version_label: '1.0',
+            is_root: true,
+            required_by: [],
+          },
+        ],
+        conflicts: [],
+        unresolved: [],
+      });
+      await flush();
+    });
+    expect(container.querySelector('.selection-bar')).toBeNull();
   });
 
   it('never navigates the WebView from Markdown and opens only HTTP(S) externally', async () => {

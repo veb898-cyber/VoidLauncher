@@ -134,6 +134,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   const [importReport, setImportReport] = useState<ImportReport | null>(null);
   const [importReportName, setImportReportName] = useState('');
   const [retryingImport, setRetryingImport] = useState(false);
+  const busy = isCreating || retryingImport;
 
   useLogPlaque(importError, 'error', 'import');
   useLogPlaque(importProgress?.message ?? null, 'info', 'import');
@@ -153,6 +154,12 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
     Vanilla: false, Fabric: false, Forge: false, NeoForge: false,
   });
   const versionsRequestRef = useRef(0);
+  const importProbeRef = useRef(0);
+  // Bumped on every wizard open/reset. Async continuations capture the session
+  // they started in and must not mutate a newer wizard session.
+  const sessionRef = useRef(0);
+  const operationSeqRef = useRef(0);
+  const operationRef = useRef<{ id: number; session: number } | null>(null);
 
   // The dialog must occupy exactly the same frame in both modes (owner: «размер
   // окна … должен быть одинаковый» — a jumping dialog reads as broken). While
@@ -182,13 +189,23 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   }, [open]);
 
   const reset = () => {
+    // Abandon all loader requests and any in-flight create/import continuation
+    // from the previous session before resetting visible state.
+    sessionRef.current += 1;
+    operationSeqRef.current += 1;
+    operationRef.current = null;
+    versionsRequestRef.current += 1;
+    importProbeRef.current += 1;
+    invalidateLoaderRequests();
     setMode('new');
     setSelectedVersion('');
     setLoaderType('Vanilla');
     setSelectedLoaderVersion('');
+    setLoaderVersions({ Vanilla: [], Fabric: [], Forge: [], NeoForge: [] });
     setInstanceName('');
     setIsCreating(false);
     setSearchQuery('');
+    setVersionsLoading(false);
     setVersionsError(null);
     setVersionsLoaded(false);
     setLoaderListState(emptyLoaderStates());
@@ -231,6 +248,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   };
 
   const fetchLoaderPage = useCallback(async (loader?: LoaderType, resetOffset = false, mcVersionOverride?: string) => {
+    const session = sessionRef.current;
     const target: LoaderType = loader ?? loaderType;
     if (target === 'Vanilla') return;
     const mcVersion = mcVersionOverride ?? selectedVersion;
@@ -272,7 +290,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
       } else {
         page = { versions: [], total: 0 };
       }
-      if (reqId !== loaderRequestIds.current[target]) return;
+      if (session !== sessionRef.current || reqId !== loaderRequestIds.current[target]) return;
       setLoaderVersions(prev => ({
         ...prev,
         [target]: offset === 0 ? page.versions : [...(prev[target] ?? []), ...page.versions],
@@ -285,14 +303,16 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         setSelectedLoaderVersion(page.versions[0].version);
       }
     } catch (e) {
-      if (reqId !== loaderRequestIds.current[target]) return;
+      if (session !== sessionRef.current || reqId !== loaderRequestIds.current[target]) return;
       console.error('Failed to fetch loader versions:', e);
       setLoaderListState(prev => ({
         ...prev,
         [target]: { ...prev[target], loading: false, error: String(e) },
       }));
     } finally {
-      if (reqId === loaderRequestIds.current[target]) loaderInFlight.current[target] = false;
+      if (session === sessionRef.current && reqId === loaderRequestIds.current[target]) {
+        loaderInFlight.current[target] = false;
+      }
     }
   }, [loaderType, selectedVersion, loaderVersions, loaderListState]);
 
@@ -330,6 +350,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   };
 
   const handleVersionSelect = (id: string) => {
+    if (busy) return;
     setSelectedVersion(id);
     setSelectedLoaderVersion('');
     invalidateLoaderRequests();
@@ -340,6 +361,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   };
 
   const handleLoaderChange = (loader: LoaderType) => {
+    if (busy) return;
     setLoaderType(loader);
     setSelectedLoaderVersion('');
     invalidateLoaderRequests();
@@ -377,15 +399,15 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
 
   // Rebuilt per render so the labels always follow the active language.
   const versionFilterOptions: SlidingTabDef<VersionFilter>[] = [
-    { id: 'all', label: t('create_instance.filter_all') },
-    { id: 'release', label: t('create_instance.filter_release') },
-    { id: 'snapshot', label: t('create_instance.filter_snapshot') },
+    { id: 'all', label: t('create_instance.filter_all'), disabled: busy },
+    { id: 'release', label: t('create_instance.filter_release'), disabled: busy },
+    { id: 'snapshot', label: t('create_instance.filter_snapshot'), disabled: busy },
   ];
   const loaderOptions: SlidingTabDef<LoaderType>[] = [
-    { id: 'Vanilla', label: t('create_instance.loader_vanilla') },
-    { id: 'Fabric', label: t('create_instance.loader_fabric') },
-    { id: 'Forge', label: t('create_instance.loader_forge') },
-    { id: 'NeoForge', label: t('create_instance.loader_neoforge') },
+    { id: 'Vanilla', label: t('create_instance.loader_vanilla'), disabled: busy },
+    { id: 'Fabric', label: t('create_instance.loader_fabric'), disabled: busy },
+    { id: 'Forge', label: t('create_instance.loader_forge'), disabled: busy },
+    { id: 'NeoForge', label: t('create_instance.loader_neoforge'), disabled: busy },
   ];
 
   const currentLoaderState = loaderListState[loaderType];
@@ -405,11 +427,31 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
     && (awaitingMcVersions || currentLoaderState.loading || currentLoaderState.total === null);
 
   // New instance validation
-  const canCreate = mode === 'new' && instanceName.trim() !== '' && selectedVersion !== '' && !isCreating
+  const canCreate = mode === 'new' && instanceName.trim() !== '' && selectedVersion !== '' && !busy
     && (loaderType === 'Vanilla' || selectedLoaderVersion !== '');
 
   // Import validation
-  const canImport = mode === 'import' && instanceName.trim() !== '' && importMeta !== null && !isCreating;
+  const canImport = mode === 'import' && instanceName.trim() !== '' && importMeta !== null && !busy;
+
+  const beginOperation = (): number | null => {
+    if (operationRef.current) return null;
+    const id = ++operationSeqRef.current;
+    operationRef.current = { id, session: sessionRef.current };
+    return id;
+  };
+
+  const operationIsCurrent = (id: number) =>
+    operationRef.current?.id === id && operationRef.current.session === sessionRef.current;
+
+  const finishOperation = (id: number) => {
+    const current = operationRef.current;
+    if (!current || current.id !== id) return;
+    operationRef.current = null;
+    if (current.session === sessionRef.current) {
+      setIsCreating(false);
+      setImportProgress(null);
+    }
+  };
 
   /**
    * Report a create/install failure without inviting a duplicate creation.
@@ -421,6 +463,8 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
     stage: CreateInstanceStage,
     error: unknown,
     existedBefore: boolean,
+    operationId: number,
+    session: number,
   ) => {
     const name = instanceName.trim();
     // Refresh first: a create error may still have written the directory.
@@ -429,6 +473,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
     } catch {
       // The store already reports loading errors; never block the toast.
     }
+    if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
     const existsNow = useInstanceStore.getState().instances.some(
       (instance) => instance.name === name,
     );
@@ -438,13 +483,15 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
     const createdByThisAttempt = stage !== 'create' || (!existedBefore && existsNow);
     const plan = planCreateFailure(stage, createdByThisAttempt);
 
-    setIsCreating(false);
     addToast(t(plan.toastKey, { name, error: String(error) }), 'error');
     if (plan.closeWizard) onClose();
   };
 
   const handleCreate = async () => {
     if (!canCreate) return;
+    const operationId = beginOperation();
+    if (operationId === null) return;
+    const session = sessionRef.current;
     const name = instanceName.trim();
     // Baseline for the partial-success decision: an instance with this name
     // that exists BEFORE the attempt was not created by it.
@@ -462,9 +509,10 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
       try {
         await createInstance(name, selectedVersion, ldr, ldrVer);
       } catch (e: any) {
-        await reportCreateFailure('create', e, existedBefore);
+        await reportCreateFailure('create', e, existedBefore, operationId, session);
         return;
       }
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
 
       try {
         await installVersion(versionEntry.url, name);
@@ -472,9 +520,10 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         // The instance exists and is safe; only its game files are missing.
         // Never delete it here — close the wizard and let the user finish
         // from the instance page (Verify & Repair).
-        await reportCreateFailure('game-files', e, existedBefore);
+        await reportCreateFailure('game-files', e, existedBefore, operationId, session);
         return;
       }
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
 
       if (loaderType !== 'Vanilla' && selectedLoaderVersion) {
         const cmd = loaderType === 'Fabric' ? 'cmd_install_fabric'
@@ -484,23 +533,30 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         try {
           await invoke(cmd, { mcVersion: selectedVersion, loaderVersion: selectedLoaderVersion, instanceName: name, lang: getLanguage() });
         } catch (e: any) {
-          await reportCreateFailure('loader', e, existedBefore);
+          await reportCreateFailure('loader', e, existedBefore, operationId, session);
           return;
         }
+        if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
       }
 
       addToast(t('create_instance.created', { name }), 'success');
       await loadInstances();
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
       onClose();
     } catch (e: any) {
       // Failure before/around instance creation (e.g. version lookup).
-      await reportCreateFailure('create', e, existedBefore);
+      await reportCreateFailure('create', e, existedBefore, operationId, session);
     } finally {
-      setIsCreating(false);
+      finishOperation(operationId);
     }
   };
 
   const handlePickFile = async () => {
+    if (busy || importLoading) return;
+    const session = sessionRef.current;
+    const probeId = ++importProbeRef.current;
+    const probeIsCurrent = () =>
+      session === sessionRef.current && probeId === importProbeRef.current;
     try {
       const selected = await openFileDialog({
         multiple: false,
@@ -508,19 +564,20 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
           { name: t('create_instance.filter_modpack_archives'), extensions: ['zip', 'mrpack'] },
         ],
       });
-      if (!selected) return;
+      if (!selected || !probeIsCurrent()) return;
       setImportPath(selected);
       setImportLoading(true);
       setImportError(null);
       setImportMeta(null);
       try {
         const meta = await invoke<ModpackMetadata>('cmd_probe_modpack', { path: selected });
+        if (!probeIsCurrent()) return;
         setImportMeta(meta);
         setInstanceName(meta.name);
       } catch (e: any) {
-        setImportError(e.toString());
+        if (probeIsCurrent()) setImportError(e.toString());
       }
-      setImportLoading(false);
+      if (probeIsCurrent()) setImportLoading(false);
     } catch (e) {
       console.error('File dialog error:', e);
     }
@@ -528,41 +585,56 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
 
   const handleImport = async () => {
     if (!canImport || !importPath) return;
+    const operationId = beginOperation();
+    if (operationId === null) return;
+    const session = sessionRef.current;
+    const importName = instanceName.trim();
     setIsCreating(true);
     setImportReport(null);
     setImportProgress({ current: 0, total: 1, stage: 'starting', message: t('create_instance.import_starting') });
     let unlisten: UnlistenFn | undefined;
     try {
-      unlisten = await listen<{ current: number; total: number; stage: string; message: string }>('import-progress', (event) => {
-        setImportProgress(event.payload);
+      const stopListening = await listen<{ current: number; total: number; stage: string; message: string }>('import-progress', (event) => {
+        if (operationIsCurrent(operationId) && session === sessionRef.current) {
+          setImportProgress(event.payload);
+        }
       });
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) {
+        stopListening();
+        return;
+      }
+      unlisten = stopListening;
       const outcome = await invoke<ImportOutcome>('cmd_import_modpack', {
         path: importPath,
-        instanceName: instanceName.trim(),
+        instanceName: importName,
       });
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
       await loadInstances();
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
       if (reportHasGaps(outcome.report)) {
         // Keep the dialog open: the user must see which files are missing
         // and can retry them right here.
         setImportReport(outcome.report);
-        setImportReportName(outcome.instance.name || instanceName.trim());
+        setImportReportName(outcome.instance.name || importName);
         addToast(t('create_instance.imported_partial', {
           installed: String(outcome.report.installed),
           total: String(outcome.report.total_files),
         }), 'warning');
       } else if (outcome.report.warnings.length > 0) {
-        addToast(t('create_instance.imported_incomplete', { name: instanceName }), 'warning');
+        addToast(t('create_instance.imported_incomplete', { name: importName }), 'warning');
         onClose();
       } else {
-        addToast(t('create_instance.imported', { name: instanceName }), 'success');
+        addToast(t('create_instance.imported', { name: importName }), 'success');
         onClose();
       }
     } catch (e: any) {
-      addToast(t('create_instance.failed', { error: e.toString() }), 'error');
+      if (operationIsCurrent(operationId) && session === sessionRef.current) {
+        addToast(t('create_instance.failed', { error: e.toString() }), 'error');
+      }
+    } finally {
+      if (unlisten) unlisten();
+      finishOperation(operationId);
     }
-    if (unlisten) unlisten();
-    setIsCreating(false);
-    setImportProgress(null);
   };
 
   const handleRetryImport = async () => {
@@ -571,12 +643,16 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
       (f) => f.retryable && f.project_id != null && f.file_id != null,
     );
     if (retryable.length === 0) return;
+    const operationId = beginOperation();
+    if (operationId === null) return;
+    const session = sessionRef.current;
     setRetryingImport(true);
     try {
       const result = await invoke<ImportReport>('cmd_retry_curseforge_import_files', {
         instanceName: importReportName,
         files: retryable.map((f) => ({ projectId: f.project_id, fileId: f.file_id })),
       });
+      if (!operationIsCurrent(operationId) || session !== sessionRef.current) return;
       const stillFailed = [
         ...importReport.failed.filter((f) => !retryable.includes(f)),
         ...result.failed,
@@ -587,7 +663,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         setImportReport(null);
         addToast(t('create_instance.imported_retry_done'), 'success');
         await loadInstances();
-        onClose();
+        if (operationIsCurrent(operationId) && session === sessionRef.current) onClose();
       } else {
         setImportReport(updated);
         if (result.failed.length > 0) {
@@ -601,9 +677,12 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
         await loadInstances();
       }
     } catch (e: any) {
-      addToast(t('modpacks.retry_error', { error: e.toString() }), 'error');
+      if (operationIsCurrent(operationId) && session === sessionRef.current) {
+        addToast(t('modpacks.retry_error', { error: e.toString() }), 'error');
+      }
     } finally {
-      setRetryingImport(false);
+      finishOperation(operationId);
+      if (session === sessionRef.current) setRetryingImport(false);
     }
   };
 
@@ -620,13 +699,14 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={busy ? () => {} : onClose}
       title={t('create_instance.title')}
       growWithContent
       dense
+      dismissible={!busy}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
-          <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button variant="ghost" onClick={onClose} disabled={busy}>{t('common.cancel')}</Button>
           {mode === 'new' ? (
             <Button onClick={handleCreate} loading={isCreating} disabled={!canCreate}>
               <Plus size={14} />
@@ -658,12 +738,13 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
           <SlidingTabs<ModeTab>
             orientation="vertical"
             tabs={[
-              { id: 'new', label: <><Plus size={16} /> {t('create_instance.mode_new')}</> },
-              { id: 'modpacks', label: <><Compass size={16} /> {t('modpacks.title')}</> },
-              { id: 'import', label: <><Upload size={16} /> {t('create_instance.mode_import')}</> },
+              { id: 'new', label: <><Plus size={16} /> {t('create_instance.mode_new')}</>, disabled: busy },
+              { id: 'modpacks', label: <><Compass size={16} /> {t('modpacks.title')}</>, disabled: busy },
+              { id: 'import', label: <><Upload size={16} /> {t('create_instance.mode_import')}</>, disabled: busy },
             ]}
             active={viaModpacks ? 'modpacks' : mode}
             onChange={(id) => {
+              if (busy) return;
               if (id === 'modpacks') onOpenModpacks?.();
               else { setMode(id); onClearViaModpacks?.(); }
             }}
@@ -684,6 +765,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
               type="text"
               value={instanceName}
               onChange={(e) => setInstanceName(e.target.value)}
+              disabled={busy}
               autoFocus={mode === 'new'}
             />
           </div>
@@ -705,6 +787,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
                     <Search size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-tertiary)', zIndex: 1, pointerEvents: 'none' }} />
                     <input className="input" type="text"
                       value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
+                      disabled={busy}
                       placeholder={t('create_instance.version_search_placeholder')}
                       aria-label={t('create_instance.version_search_placeholder')}
                       style={{ paddingLeft: 32, fontSize: 'var(--font-size-sm)' }} />
@@ -712,7 +795,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
                   <SlidingTabs<VersionFilter>
                     tabs={versionFilterOptions}
                     active={versionFilter}
-                    onChange={setVersionFilter}
+                    onChange={(filter) => { if (!busy) setVersionFilter(filter); }}
                     ariaLabel={t('create_instance.version_label')}
                     className="wizard-switch"
                     style={{ marginBottom: 'var(--space-sm)', borderBottom: 'none' }}
@@ -824,6 +907,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
                               type="button"
                               className={`version-item${selectedLoaderVersion === lv.version ? ' version-item--selected' : ''}`}
                               aria-pressed={selectedLoaderVersion === lv.version}
+                              disabled={busy}
                               onClick={() => setSelectedLoaderVersion(lv.version)}
                             >
                               <span className="version-item__name">{lv.version}</span>
@@ -853,7 +937,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
                 {t('create_instance.import_desc')}
               </p>
 
-              <Button onClick={handlePickFile} variant="secondary" style={{ width: '100%', justifyContent: 'center', padding: 'var(--space-xl)' }}>
+              <Button onClick={handlePickFile} variant="secondary" disabled={busy || importLoading} style={{ width: '100%', justifyContent: 'center', padding: 'var(--space-xl)' }}>
                 <FileArchive size={20} />
                 {importPath ? t('create_instance.import_change_file') : t('create_instance.import_select_file')}
               </Button>
@@ -928,6 +1012,7 @@ export function CreateInstanceWizard({ open, onClose, onOpenModpacks, viaModpack
                   retrying={retryingImport}
                   onRetry={handleRetryImport}
                   onDismiss={() => {
+                    if (busy) return;
                     // The instance already exists and is usable. Closing the
                     // wizard is the only way forward when no file can be
                     // retried; without this the panel was a dead end.

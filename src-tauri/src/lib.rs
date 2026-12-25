@@ -731,6 +731,7 @@ pub fn run() {
             commands::modpacks::cmd_get_modrinth_modpack_versions,
             commands::modpacks::cmd_install_modrinth_modpack,
             commands::rooms::cmd_room_status,
+            commands::rooms::cmd_set_rooms_enabled,
             commands::rooms::cmd_room_check_link,
             commands::rooms::cmd_room_install_tailscale,
             commands::rooms::cmd_room_login,
