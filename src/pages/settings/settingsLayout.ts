@@ -96,9 +96,9 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
   { id: 'content_cards', category: 'appearance', kind: 'preference' },
   { id: 'reduce_interface_effects', category: 'appearance', kind: 'preference' },
 
-  // Java & performance — memory/GC defaults, the runtime, managed downloads.
+  // Java & performance — memory/GC defaults, the runtime, managed downloads,
+  // and the persisted max-memory limit (no Settings row; policy lives in backend).
   { id: 'default_memory_mb', category: 'java', kind: 'config' },
-  { id: 'max_memory_mb', category: 'java', kind: 'config' },
   { id: 'default_gc_preset', category: 'java', kind: 'config' },
   { id: 'java_path', category: 'java', kind: 'config' },
   { id: 'java_installations', category: 'java', kind: 'tool' },
@@ -125,7 +125,6 @@ export const SETTINGS_INVENTORY: readonly SettingsEntry[] = [
 export const SETTINGS_UI_CONFIG_KEYS = [
   'data_dir',
   'default_memory_mb',
-  'max_memory_mb',
   'default_gc_preset',
   'java_path',
   'after_launch_action',
@@ -144,12 +143,14 @@ export const SETTINGS_UI_CONFIG_KEYS = [
 
 /**
  * AppConfig fields that intentionally have no Settings row: backend-only
- * credentials and compatibility fields, plus `default_jvm_args`, which is
- * inherited by the per-instance editor rather than edited globally.
+ * credentials and compatibility fields, `default_jvm_args` (inherited by the
+ * per-instance editor), and `max_memory_mb` (persisted limit policy kept by
+ * the backend; the Settings limit/raise controls were intentionally removed).
  */
 export const SETTINGS_NON_UI_CONFIG_KEYS = [
   'client_id',
   'default_jvm_args',
+  'max_memory_mb',
   'show_snapshots',
   'show_old_versions',
   'curseforge_api_key',

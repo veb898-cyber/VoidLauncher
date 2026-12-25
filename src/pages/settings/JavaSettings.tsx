@@ -151,14 +151,7 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
           MIN_MEMORY_MB,
           Math.min(storedLimitMb, config.default_memory_mb),
         );
-  const memoryAboveLimit = config.default_memory_mb > uiLimitMb;
-  const canRaiseLimit =
-    safeMaxMb != null &&
-    safeMaxMb > storedLimitMb &&
-    (!memoryAboveLimit || safeMaxMb >= config.default_memory_mb);
-  const limitAboveSafe = safeMaxMb != null && storedLimitMb > safeMaxMb;
   const zgcBlocked = Math.min(config.default_memory_mb, uiLimitMb) < 8192;
-  const formatGb = (mb: number) => (mb / 1024).toFixed(1).replace(/\.0$/, '');
 
   const handleUpdateJava = async (major: number) => {
     setUpdatingJava(major);
@@ -332,64 +325,6 @@ export function JavaSettings({ config, updateConfig }: JavaSettingsProps) {
                 {t('settings.memory_reset')}
               </button>
             </Tooltip>
-          </div>
-        </div>
-
-        <div className="settings-row" style={{ paddingTop: 0 }} data-setting-id="max_memory_mb">
-          <div className="settings-row__info">
-            <div className="settings-row__desc">
-              {t('settings.memory_limit_current', {
-                limit: formatGb(storedLimitMb),
-              })}
-              {safeMaxMb != null && (
-                <>
-                  {' '}
-                  {t('settings.memory_limit_safe', {
-                    safe: formatGb(safeMaxMb),
-                  })}
-                </>
-              )}
-            </div>
-            {memoryAboveLimit && (
-              <div className="settings-row__note settings-row__note--active">
-                {t('settings.memory_limit_exceeded', {
-                  selected: formatGb(config.default_memory_mb),
-                  effective: formatGb(uiLimitMb),
-                })}
-              </div>
-            )}
-            {limitAboveSafe && (
-              <div className="settings-row__note settings-row__note--active">
-                {t('settings.memory_limit_above_safe', {
-                  limit: formatGb(storedLimitMb),
-                  safe: formatGb(safeMaxMb!),
-                })}
-              </div>
-            )}
-            {systemRamMb == null && (
-              <div className="settings-row__note settings-row__note--locked">
-                {t('settings.memory_limit_unknown')}
-              </div>
-            )}
-            {systemRamMb != null && safeMaxMb == null && (
-              <div className="settings-row__note settings-row__note--active">
-                {t('settings.memory_limit_low_ram')}
-              </div>
-            )}
-          </div>
-          <div className="settings-row__control">
-            {canRaiseLimit && (
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => updateConfig('max_memory_mb', safeMaxMb!)}
-                id="raise-memory-limit-btn"
-              >
-                {t('settings.memory_limit_raise', {
-                  safe: formatGb(safeMaxMb),
-                })}
-              </Button>
-            )}
           </div>
         </div>
 
