@@ -13,12 +13,12 @@ use crate::rooms::tailscale::{TailscaleManager, TailscaleStatus, TailscaleStatus
 use crate::rooms::void_link::VoidLinkStatus;
 use crate::AppState;
 use serde::Serialize;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 fn data_dir_of(state: &State<'_, AppState>) -> std::path::PathBuf {
     state
@@ -85,7 +85,10 @@ pub async fn cmd_set_rooms_enabled(
         .map_err(|e| e.to_string())?
         .rooms_enabled;
     if enabled && !previous_enabled {
-        let russian = lang.as_deref().map(|l| l.starts_with("ru")).unwrap_or(false);
+        let russian = lang
+            .as_deref()
+            .map(|l| l.starts_with("ru"))
+            .unwrap_or(false);
         let (title, message) = if russian {
             (
                 "Включить экспериментальные Rooms?",
@@ -2388,10 +2391,9 @@ mod tests {
         assert!(disabled, "on -> off must request session teardown");
         assert!(!saved.rooms_enabled);
         assert!(!state.config.lock().unwrap().rooms_enabled);
-        let disk: crate::config::AppConfig = serde_json::from_str(
-            &std::fs::read_to_string(dir.join("config.json")).unwrap(),
-        )
-        .unwrap();
+        let disk: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
         assert!(!disk.rooms_enabled);
 
         // Repeating the same value is an idempotent no-op, not another teardown.

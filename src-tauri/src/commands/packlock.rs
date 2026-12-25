@@ -1354,7 +1354,8 @@ fn remove_one(rb: &mut ApplyRollback, mc_dir: &Path, path: &Path) -> Result<(), 
     rb.snapshot_sidecar(parent, name);
     let stashed = instances::stash_old_content_files(parent, name).map_err(|e| e.to_string())?;
     rb.stashes.extend(stashed);
-    rb.removed_content.push((parent.to_path_buf(), name.to_string()));
+    rb.removed_content
+        .push((parent.to_path_buf(), name.to_string()));
     Ok(())
 }
 
@@ -4489,7 +4490,10 @@ mod update_integrity_tests {
         .expect_err("blocked lock write must roll back removal");
         clear_pack_lock_write(&pack);
         assert!(err.contains("rolled back"), "got: {err}");
-        assert_eq!(std::fs::read(pack.mods().join("pack.jar")).unwrap(), b"pack");
+        assert_eq!(
+            std::fs::read(pack.mods().join("pack.jar")).unwrap(),
+            b"pack"
+        );
         assert_eq!(
             std::fs::read(pack.index().join("pack.voidlauncher.json")).unwrap(),
             sidecar_before

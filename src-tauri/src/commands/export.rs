@@ -23,7 +23,8 @@ fn safe_suggested_name(suggested_name: &str, extension: &str) -> String {
     let cleaned: String = base
         .chars()
         .map(|ch| {
-            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
                 '_'
             } else {
                 ch
@@ -36,7 +37,11 @@ fn safe_suggested_name(suggested_name: &str, extension: &str) -> String {
     } else {
         cleaned.to_string()
     };
-    if !extension.is_empty() && !name.to_ascii_lowercase().ends_with(&format!(".{}", extension.to_ascii_lowercase())) {
+    if !extension.is_empty()
+        && !name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
+    {
         name.push('.');
         name.push_str(extension);
     }
@@ -197,9 +202,18 @@ mod tests {
 
     #[test]
     fn suggested_name_and_extension_are_sanitized() {
-        assert_eq!(safe_suggested_name("C:\\evil\\..\\my:list", "csv"), "my_list.csv");
-        assert_eq!(ensure_extension(PathBuf::from("C:\\out\\list"), "csv"), PathBuf::from("C:\\out\\list.csv"));
-        assert_eq!(ensure_extension(PathBuf::from("C:\\out\\list.CSV"), "csv"), PathBuf::from("C:\\out\\list.CSV"));
+        assert_eq!(
+            safe_suggested_name("C:\\evil\\..\\my:list", "csv"),
+            "my_list.csv"
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("C:\\out\\list"), "csv"),
+            PathBuf::from("C:\\out\\list.csv")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("C:\\out\\list.CSV"), "csv"),
+            PathBuf::from("C:\\out\\list.CSV")
+        );
         assert!(validate_extension("csv").is_ok());
         assert!(validate_extension("../x").is_err());
     }

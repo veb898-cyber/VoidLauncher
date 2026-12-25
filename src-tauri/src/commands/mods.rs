@@ -6247,14 +6247,22 @@ mod meta_cache_file_tests {
         );
         // An unrelated file, or the same project id under another provider,
         // is rejected rather than parked/deleted.
-        assert!(
-            resolve_replacement_filename(&mods, "mod", "modrinth", "project-1", Some("unrelated.jar"))
-                .is_err()
-        );
-        assert!(
-            resolve_replacement_filename(&mods, "mod", "curseforge", "project-1", Some("owned.jar"))
-                .is_err()
-        );
+        assert!(resolve_replacement_filename(
+            &mods,
+            "mod",
+            "modrinth",
+            "project-1",
+            Some("unrelated.jar")
+        )
+        .is_err());
+        assert!(resolve_replacement_filename(
+            &mods,
+            "mod",
+            "curseforge",
+            "project-1",
+            Some("owned.jar")
+        )
+        .is_err());
         assert!(mods.join("unrelated.jar").is_file());
 
         // Sidecar-less files require a backend update-check proof pinned to
@@ -6269,13 +6277,7 @@ mod meta_cache_file_tests {
         )
         .is_err());
         let hash = download::hash_file_sha1(&mods.join("manual.jar")).unwrap();
-        record_update_ownership(
-            &mods,
-            "modrinth",
-            "project-3",
-            "manual.jar",
-            Some(hash),
-        );
+        record_update_ownership(&mods, "modrinth", "project-3", "manual.jar", Some(hash));
         assert_eq!(
             resolve_replacement_filename(&mods, "mod", "modrinth", "project-3", Some("manual.jar"))
                 .unwrap()

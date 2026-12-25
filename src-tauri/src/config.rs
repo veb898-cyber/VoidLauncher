@@ -168,8 +168,9 @@ pub(crate) fn merge_saved_config(
     incoming.config_version = CONFIG_VERSION;
     incoming.close_on_launch = previous.close_on_launch;
 
-    incoming.default_memory_mb =
-        incoming.default_memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
+    incoming.default_memory_mb = incoming
+        .default_memory_mb
+        .clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
     incoming.max_memory_mb = incoming.max_memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
     let gc = incoming.default_gc_preset.trim().to_lowercase();
     incoming.default_gc_preset = match gc.as_str() {
@@ -180,11 +181,7 @@ pub(crate) fn merge_saved_config(
         incoming.after_launch_action = "minimize".to_string();
     }
     incoming.validate_memory_and_gc()?;
-    validate_memory_cap(
-        previous.max_memory_mb,
-        incoming.max_memory_mb,
-        total_ram_mb,
-    )?;
+    validate_memory_cap(previous.max_memory_mb, incoming.max_memory_mb, total_ram_mb)?;
     validate_default_memory_cap(
         previous.default_memory_mb,
         incoming.default_memory_mb,
@@ -1449,7 +1446,10 @@ mod tests {
         assert_eq!(merged.config_version, CONFIG_VERSION);
         assert_eq!(merged.after_launch_action, "minimize");
         assert_eq!(merged.default_gc_preset, "g1gc");
-        assert!(!merged.auto_update_java, "legitimate preference still applies");
+        assert!(
+            !merged.auto_update_java,
+            "legitimate preference still applies"
+        );
         assert!(merged.proxy_enabled);
         assert_eq!(merged.proxy_addr, "127.0.0.1");
 

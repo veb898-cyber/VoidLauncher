@@ -3158,9 +3158,7 @@ fn plan_mrpack_client_files(
             ));
         }
         let key = destination_key(path).ok_or_else(|| {
-            LauncherError::Instance(format!(
-                "Invalid or empty archive destination path: {path}"
-            ))
+            LauncherError::Instance(format!("Invalid or empty archive destination path: {path}"))
         })?;
         if seen.contains(&key)
             || seen
@@ -3670,7 +3668,8 @@ fn verify_existing_cf_ownership(
         if !path.exists() {
             continue;
         }
-        let installed = content::InstalledContent::read(content_dir, &candidate, class.content_type());
+        let installed =
+            content::InstalledContent::read(content_dir, &candidate, class.content_type());
         if installed.provider != "curseforge"
             || installed.project_id.as_deref() != Some(expected_pid.as_str())
         {
@@ -3849,7 +3848,9 @@ pub(crate) async fn retry_curseforge_import_files(
             continue;
         }
         let content_dir = mc_dir.join(class.folder());
-        if let Err(reason) = verify_existing_cf_ownership(&content_dir, class, &cf_file.file_name, *pid) {
+        if let Err(reason) =
+            verify_existing_cf_ownership(&content_dir, class, &cf_file.file_name, *pid)
+        {
             report.failed.push(FailedImportFile {
                 file_name: cf_file.display_name.clone(),
                 project_id: Some(*pid),
@@ -4785,8 +4786,13 @@ mod tests {
         std::fs::create_dir_all(&mods).unwrap();
         std::fs::write(mods.join("sodium.jar"), b"user-mod").unwrap();
         assert!(
-            verify_existing_cf_ownership(&mods, crate::curseforge::CfContentClass::Mod, "sodium.jar", 10)
-                .is_err(),
+            verify_existing_cf_ownership(
+                &mods,
+                crate::curseforge::CfContentClass::Mod,
+                "sodium.jar",
+                10
+            )
+            .is_err(),
             "a sidecar-less file is not pack-owned"
         );
         content::write_sidecar(
@@ -4804,13 +4810,21 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(verify_existing_cf_ownership(
+            &mods,
+            crate::curseforge::CfContentClass::Mod,
+            "sodium.jar",
+            10
+        )
+        .is_ok());
         assert!(
-            verify_existing_cf_ownership(&mods, crate::curseforge::CfContentClass::Mod, "sodium.jar", 10)
-                .is_ok()
-        );
-        assert!(
-            verify_existing_cf_ownership(&mods, crate::curseforge::CfContentClass::Mod, "sodium.jar", 11)
-                .is_err(),
+            verify_existing_cf_ownership(
+                &mods,
+                crate::curseforge::CfContentClass::Mod,
+                "sodium.jar",
+                11
+            )
+            .is_err(),
             "another project may not overwrite the owned file"
         );
         // The disabled twin shares the stem's sidecar, so the same project may
@@ -5118,7 +5132,10 @@ mod tests {
         ]));
         let err = plan_mrpack_client_files(&duplicate_trailing_dot, &[])
             .expect_err("trailing-dot alias must be rejected");
-        assert!(err.to_string().contains("Duplicate or conflicting"), "got: {err}");
+        assert!(
+            err.to_string().contains("Duplicate or conflicting"),
+            "got: {err}"
+        );
 
         let duplicate_dot_segment = make(serde_json::json!([
             {"path": "mods/a.jar", "hashes": {}},

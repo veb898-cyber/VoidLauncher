@@ -4219,9 +4219,9 @@ pub(crate) fn validate_export_target(path: &Path) -> Result<()> {
             "The export destination has an invalid file name.".into(),
         ));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("The export destination has no parent directory.".into()))?;
+    let parent = path.parent().ok_or_else(|| {
+        LauncherError::Instance("The export destination has no parent directory.".into())
+    })?;
     if !parent.is_dir() {
         return Err(LauncherError::Instance(
             "The export destination directory does not exist.".into(),
@@ -4270,9 +4270,9 @@ pub fn export_instance(instances_dir: &Path, name: &str, output_path: &str) -> R
 
     let out_path = std::path::Path::new(output_path);
     validate_export_target(out_path)?;
-    let parent = out_path
-        .parent()
-        .ok_or_else(|| LauncherError::Instance("Export destination has no parent directory".into()))?;
+    let parent = out_path.parent().ok_or_else(|| {
+        LauncherError::Instance("Export destination has no parent directory".into())
+    })?;
     let temp_path = parent.join(format!(
         ".voidlauncher-export-{}.tmp",
         uuid::Uuid::new_v4().simple()
@@ -4286,34 +4286,34 @@ pub fn export_instance(instances_dir: &Path, name: &str, output_path: &str) -> R
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    // Prism metadata files, generated fresh from our Instance so the archive
-    // is always current even if on-disk copies are stale.
-    zip_w.start_file("instance.cfg", options)?;
-    let cfg_lines = build_prism_cfg_content(&instance);
-    std::io::Write::write_all(&mut zip_w, cfg_lines.as_bytes())?;
+        // Prism metadata files, generated fresh from our Instance so the archive
+        // is always current even if on-disk copies are stale.
+        zip_w.start_file("instance.cfg", options)?;
+        let cfg_lines = build_prism_cfg_content(&instance);
+        std::io::Write::write_all(&mut zip_w, cfg_lines.as_bytes())?;
 
-    zip_w.start_file("mmc-pack.json", options)?;
-    let mmc_pack = build_mmc_pack_json(&instance)?;
-    std::io::Write::write_all(&mut zip_w, mmc_pack.as_bytes())?;
+        zip_w.start_file("mmc-pack.json", options)?;
+        let mmc_pack = build_mmc_pack_json(&instance)?;
+        std::io::Write::write_all(&mut zip_w, mmc_pack.as_bytes())?;
 
-    // pack.png — prefer the in-memory icon, fall back to the on-disk copy
-    // written by save_instance.
-    let icon_bytes: Option<Vec<u8>> = instance
-        .icon
-        .as_ref()
-        .and_then(|icon| icon.split(";base64,").nth(1))
-        .and_then(base64_decode)
-        .or_else(|| std::fs::read(instance_dir.join("pack.png")).ok());
-    if let Some(bytes) = icon_bytes {
-        zip_w.start_file("pack.png", options)?;
-        std::io::Write::write_all(&mut zip_w, &bytes)?;
-    }
+        // pack.png — prefer the in-memory icon, fall back to the on-disk copy
+        // written by save_instance.
+        let icon_bytes: Option<Vec<u8>> = instance
+            .icon
+            .as_ref()
+            .and_then(|icon| icon.split(";base64,").nth(1))
+            .and_then(base64_decode)
+            .or_else(|| std::fs::read(instance_dir.join("pack.png")).ok());
+        if let Some(bytes) = icon_bytes {
+            zip_w.start_file("pack.png", options)?;
+            std::io::Write::write_all(&mut zip_w, &bytes)?;
+        }
 
-    // Game directory: our `.minecraft/` → Prism `minecraft/`.
-    let mc_dir = instance.minecraft_dir(instances_dir);
-    if mc_dir.exists() {
-        add_minecraft_dir_to_zip(&mut zip_w, &mc_dir, "minecraft", options)?;
-    }
+        // Game directory: our `.minecraft/` → Prism `minecraft/`.
+        let mc_dir = instance.minecraft_dir(instances_dir);
+        if mc_dir.exists() {
+            add_minecraft_dir_to_zip(&mut zip_w, &mc_dir, "minecraft", options)?;
+        }
 
         let file = zip_w.finish()?;
         file.sync_all()?;
@@ -6486,7 +6486,11 @@ version = 'hIibTfxn'
         let instances_dir = dir.join("instances");
         let folder = instances_dir.join("FolderName");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("instance.cfg"), b"[General]\nname=Display Name\n").unwrap();
+        std::fs::write(
+            folder.join("instance.cfg"),
+            b"[General]\nname=Display Name\n",
+        )
+        .unwrap();
         std::fs::write(
             folder.join("mmc-pack.json"),
             br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"}],"formatVersion":1}"#,
@@ -6495,7 +6499,10 @@ version = 'hIibTfxn'
 
         let listed = list_instances(&instances_dir).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "FolderName", "directory identity stays stable");
+        assert_eq!(
+            listed[0].name, "FolderName",
+            "directory identity stays stable"
+        );
         assert_eq!(listed[0].display_name.as_deref(), Some("Display Name"));
 
         // The API key resolves the real physical folder, never a same-named
@@ -6504,10 +6511,9 @@ version = 'hIibTfxn'
         assert_eq!(resolved.name, "FolderName");
         assert_eq!(resolved.display_name.as_deref(), Some("Display Name"));
         assert!(get_instance(&instances_dir, "Display Name").is_err());
-        let persisted: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(folder.join("instance.json")).unwrap(),
-        )
-        .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("instance.json")).unwrap())
+                .unwrap();
         assert_eq!(persisted["name"], "FolderName");
         assert_eq!(persisted["display_name"], "Display Name");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6520,11 +6526,7 @@ version = 'hIibTfxn'
         for (folder, marker) in [("AlphaFolder", "alpha"), ("BetaFolder", "beta")] {
             let path = instances_dir.join(folder);
             std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(
-                path.join("instance.cfg"),
-                b"[General]\nname=Shared Name\n",
-            )
-            .unwrap();
+            std::fs::write(path.join("instance.cfg"), b"[General]\nname=Shared Name\n").unwrap();
             std::fs::write(path.join("marker.txt"), marker).unwrap();
             std::fs::write(
                 path.join("mmc-pack.json"),
@@ -6585,10 +6587,9 @@ version = 'hIibTfxn'
         assert_eq!(listed[0].display_name.as_deref(), Some("Display Name"));
         let resolved = get_instance(&instances_dir, "OldFolder").unwrap();
         assert_eq!(resolved.name, "OldFolder");
-        let repaired: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(folder.join("instance.json")).unwrap(),
-        )
-        .unwrap();
+        let repaired: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("instance.json")).unwrap())
+                .unwrap();
         assert_eq!(repaired["name"], "OldFolder");
         assert_eq!(repair_key(&repaired), "Display Name");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6803,12 +6804,9 @@ version = 'hIibTfxn'
         let existing_dir = dir.join("not-a-file");
         std::fs::create_dir_all(&existing_dir).unwrap();
         assert!(validate_export_target(&existing_dir).is_err());
-        assert!(export_instance(
-            &instances_dir,
-            "SafeExport",
-            existing_dir.to_str().unwrap()
-        )
-        .is_err());
+        assert!(
+            export_instance(&instances_dir, "SafeExport", existing_dir.to_str().unwrap()).is_err()
+        );
         assert!(existing_dir.is_dir());
 
         // Trailing-dot alias and relative paths are rejected.
@@ -6821,12 +6819,18 @@ version = 'hIibTfxn'
         std::fs::write(&out, b"old-output").unwrap();
         export_instance(&instances_dir, "SafeExport", out.to_str().unwrap()).unwrap();
         let bytes = std::fs::read(&out).unwrap();
-        assert!(bytes.starts_with(b"PK\x03\x04"), "valid zip must replace old file");
+        assert!(
+            bytes.starts_with(b"PK\x03\x04"),
+            "valid zip must replace old file"
+        );
         assert!(
             std::fs::read_dir(&dir)
                 .unwrap()
                 .flatten()
-                .all(|entry| !entry.file_name().to_string_lossy().contains(".voidlauncher-export-")),
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".voidlauncher-export-")),
             "export temp file must be cleaned up"
         );
 
