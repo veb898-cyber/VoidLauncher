@@ -354,7 +354,7 @@ impl PlaceholderContext<'_> {
                 "${auth_session}" => out.push_str(self.auth_session),
                 "${user_type}" => out.push_str(self.user_type),
                 "${version_type}" => out.push_str(self.version_type),
-                "${auth_xuid}" => out.push_str("0"),
+                "${auth_xuid}" => out.push('0'),
                 "${clientid}" => {}
                 "${user_properties}" => out.push_str("{}"),
                 "${resolution_width}" => out.push_str(self.resolution_width),

@@ -3223,7 +3223,7 @@ async fn download_to_folder_inner(
     let old_filename = resolve_replacement_filename(
         &dest_dir,
         content_type,
-        &resolved.provider,
+        resolved.provider,
         &resolved.project_id,
         old_filename.as_deref(),
     )?;
